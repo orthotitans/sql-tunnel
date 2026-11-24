@@ -242,4 +242,42 @@ describe('SessionsView', () => {
     expect(formatBytes(1536)).toBe('1.50 KiB');
     expect(formatDuration('2026-11-24T09:00:00Z', new Date('2026-11-24T10:02:05Z').getTime())).toBe('1h 2m 5s');
   });
+
+  it('traps Tab and Shift+Tab across Close, Cancel, and Confirm Terminate inside TerminateSessionModal', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.includes('/sessions')) {
+        return jsonResponse({ items: sampleSessions, nextCursor: null });
+      }
+      if (url.endsWith('/config')) {
+        return jsonResponse({ role: 'gateway', revision: 5, limits: { maxSessions: 100 } });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const client = new SqlTunnelApiClient({ fetchImpl: fetchMock });
+    render(<SessionsView role="gateway" status={makeStatus()} client={client} />);
+
+    await screen.findByTestId('session-row-11111111-1111-1111-1111-111111111111');
+    const triggerBtn = screen.getByRole('button', {
+      name: 'Terminate session 11111111-1111-1111-1111-111111111111',
+    });
+    fireEvent.click(triggerBtn);
+
+    const dialog = screen.getByRole('dialog');
+    const closeBtn = within(dialog).getByRole('button', { name: 'Close terminate dialog' });
+    const cancelBtn = within(dialog).getByRole('button', { name: 'Cancel' });
+    const confirmBtn = within(dialog).getByRole('button', { name: 'Confirm Terminate' });
+
+    expect(document.activeElement).toBe(cancelBtn);
+
+    // Shift+Tab from first (Close) wraps to Confirm Terminate
+    closeBtn.focus();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(confirmBtn);
+
+    // Tab from last (Confirm Terminate) wraps to Close
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(document.activeElement).toBe(closeBtn);
+  });
 });

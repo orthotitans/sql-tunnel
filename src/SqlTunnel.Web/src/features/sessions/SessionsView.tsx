@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiProblemError, SqlTunnelApiClient } from '../../api/client';
 import type { Session, Status } from '../../api/generated';
+import { useAdaptivePolling } from '../../shared/useAdaptivePolling';
 import { TerminateSessionModal } from './TerminateSessionModal';
 import { formatBytes, formatDuration, formatSessionTimestamp } from './formatters';
 import './sessions.css';
@@ -55,11 +56,8 @@ export function SessionsView({ role, status, onNavigate, client }: SessionsViewP
   const [correlationFilter, setCorrelationFilter] = useState('');
   const [stateFilter, setStateFilter] = useState<'all' | Session['state']>('all');
 
-  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [staleSince, setStaleSince] = useState<string | null>(null);
-  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
   const [adminAccessDenied, setAdminAccessDenied] = useState(false);
   const [permissionAlert, setPermissionAlert] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
@@ -68,87 +66,78 @@ export function SessionsView({ role, status, onNavigate, client }: SessionsViewP
   const [terminating, setTerminating] = useState(false);
   const [terminateError, setTerminateError] = useState<string | null>(null);
 
-  const inFlightRef = useRef(false);
-  const hasSnapshotRef = useRef(false);
-
   const canTerminate = Boolean((status?.canMutate ?? true) && !adminAccessDenied);
 
-  const loadSessions = useCallback(
-    async (
-      signal?: AbortSignal,
-      options: { cursor?: string; limit?: number; silent?: boolean } = {},
-    ) => {
-      if (inFlightRef.current) {
-        return;
-      }
-      inFlightRef.current = true;
-      if (!hasSnapshotRef.current && !options.silent) {
-        setLoading(true);
-      } else {
-        setRefreshing(true);
-      }
+  const fetchSessionsSnapshot = useCallback(
+    async (signal: AbortSignal) => {
+      const page = await api.listSessions({
+        limit: pageSize,
+        cursor: currentCursor,
+        signal,
+      });
 
-      const targetCursor = options.cursor !== undefined ? options.cursor : currentCursor;
-      const targetLimit = options.limit ?? pageSize;
+      let nextMaxSessions = maxSessions;
+      let nextDenied = adminAccessDenied;
 
-      try {
-        const page = await api.listSessions({
-          limit: targetLimit,
-          cursor: targetCursor,
-          signal,
-        });
-        setSessions(page.items);
-        setNextCursor(page.nextCursor);
-
-        if (status?.canMutate !== false && maxSessions === null && !adminAccessDenied) {
-          try {
-            const cfgRes = await api.getConfig(signal);
-            setMaxSessions(cfgRes.config.limits.maxSessions);
-          } catch (cfgErr) {
-            if (cfgErr instanceof ApiProblemError && cfgErr.httpStatus === 403) {
-              setAdminAccessDenied(true);
-            }
+      if (status?.canMutate !== false && maxSessions === null && !adminAccessDenied) {
+        try {
+          const cfgRes = await api.getConfig(signal);
+          nextMaxSessions = cfgRes.config.limits.maxSessions;
+        } catch (cfgErr) {
+          if (cfgErr instanceof ApiProblemError && cfgErr.httpStatus === 403) {
+            nextDenied = true;
           }
         }
-
-        hasSnapshotRef.current = true;
-        setError(null);
-        setStaleSince(null);
-        setLastUpdatedAt(new Date().toISOString());
-      } catch (err) {
-        if ((err as Error).name === 'AbortError') {
-          return;
-        }
-        const msg = formatProblemMessage(err);
-        setError(msg);
-        if (hasSnapshotRef.current) {
-          setStaleSince((prev) => prev ?? new Date().toISOString());
-        }
-      } finally {
-        inFlightRef.current = false;
-        setLoading(false);
-        setRefreshing(false);
       }
+
+      if (!signal.aborted) {
+        setSessions(page.items);
+        setNextCursor(page.nextCursor);
+        if (nextMaxSessions !== maxSessions) {
+          setMaxSessions(nextMaxSessions);
+        }
+        if (nextDenied !== adminAccessDenied) {
+          setAdminAccessDenied(nextDenied);
+        }
+      }
+
+      return page;
     },
     [api, currentCursor, pageSize, status?.canMutate, maxSessions, adminAccessDenied],
   );
 
+  const poll = useAdaptivePolling({
+    fetcher: fetchSessionsSnapshot,
+    enabled: true,
+    resetKey: `${currentCursor ?? ''}:${pageSize}`,
+  });
+
+  const hasSnapshot = poll.data !== null;
+  const loading = poll.loading && !hasSnapshot;
+  const error = poll.error ? formatProblemMessage(poll.error) : null;
+  const lastUpdatedAt = poll.lastUpdatedAt ? poll.lastUpdatedAt.toISOString() : null;
+
   useEffect(() => {
-    const controller = new AbortController();
-    void loadSessions(controller.signal);
+    if (poll.isStale && hasSnapshot) {
+      setStaleSince((prev) => prev ?? new Date().toISOString());
+    } else if (!poll.isStale) {
+      setStaleSince(null);
+    }
+  }, [poll.isStale, hasSnapshot]);
 
-    const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) {
-        return;
+  const loadSessions = useCallback(
+    async (_signal?: AbortSignal, options: { silent?: boolean } = {}) => {
+      if (!options.silent) {
+        setRefreshing(true);
       }
-      void loadSessions(controller.signal, { silent: true });
-    }, 5000);
-
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-    };
-  }, [loadSessions]);
+      try {
+        await poll.refresh();
+      } finally {
+        setRefreshing(false);
+      }
+    },
+    [poll.refresh],
+  );
 
   const filteredSessions = useMemo(() => {
     const rQ = routeFilter.trim().toLowerCase();
@@ -233,9 +222,9 @@ export function SessionsView({ role, status, onNavigate, client }: SessionsViewP
 
       <header className="st-sessions-header">
         <div>
-          <h1 id="sessions-view-heading" className="st-sessions-title">
+          <h2 id="sessions-view-heading" className="st-sessions-title">
             {role === 'gateway' ? 'Gateway Sessions' : 'Local Sessions'}
-          </h1>
+          </h2>
           <p className="st-sessions-subtitle">
             Active and connecting SQL relay sessions. Zero sessions does not indicate a disabled route.
             {lastUpdatedAt ? ` Last updated: ${formatSessionTimestamp(lastUpdatedAt)}` : ''}

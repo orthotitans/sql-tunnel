@@ -33,7 +33,10 @@ export function LogsView({
   apiClient,
   fetchImpl,
 }: LogsViewProps) {
-  const client = useMemo(() => apiClient ?? new SqlTunnelApiClient(), [apiClient]);
+  const client = useMemo(
+    () => apiClient ?? new SqlTunnelApiClient({ fetchImpl }),
+    [apiClient, fetchImpl],
+  );
 
   const [levelFilter, setLevelFilter] = useState<string>(initialParams?.level ?? '');
   const [routeIdFilter, setRouteIdFilter] = useState<string>(initialParams?.routeId ?? '');
@@ -214,7 +217,7 @@ export function LogsView({
     setExportingType(kind);
     setExportNotice(null);
     try {
-      const result = await exportZipBundle(client, endpoint, fallbackName, { fetchImpl });
+      const result = await exportZipBundle(client, endpoint, fallbackName);
       setExportNotice({
         kind: 'success',
         message: `Downloaded ${result.filename} (${result.sizeBytes} bytes). Review contents before external sharing.`,
@@ -404,8 +407,10 @@ export function LogsView({
         <div className="logs-banner logs-banner-stale" role="status">
           <span>
             [STALE] Refresh failed (
-            {typeof error === 'string' ? error : `${error.code}: ${error.detail}`}). Showing
-            snapshot from {lastLoadedAt ?? 'earlier'}.
+            {typeof error === 'string'
+              ? error
+              : `${error.code}: ${error.detail} (Correlation ID: ${error.correlationId})`}
+            ). Showing snapshot from {lastLoadedAt ?? 'earlier'}.
           </span>
           <button
             type="button"

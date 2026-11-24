@@ -207,4 +207,32 @@ describe('DiagnosticsView', () => {
     );
     expect((screen.getByRole('button', { name: /Run 7-Stage Diagnostic/i }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it('includes errorCode and correlationId in stale-snapshot banner when route refresh fails', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ items: ROUTES, nextCursor: null }))
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            type: 'urn:sqltunnel:error:INTERNAL_ERROR',
+            title: 'Backend unavailable',
+            status: 503,
+            detail: 'Host busy',
+            code: 'INTERNAL_ERROR',
+            correlationId: '55556666-7777-8888-9999-000011112222',
+          },
+          503,
+        ),
+      );
+
+    const client = new SqlTunnelApiClient({ fetchImpl: fetchMock });
+    render(<DiagnosticsView role="client" status={CLIENT_STATUS} apiClient={client} />);
+    await screen.findByLabelText(/Select Local Mapping/i);
+
+    fireEvent.click(screen.getByRole('button', { name: /Refresh Local Mappings/i }));
+    const staleBanner = await screen.findByText(/\[STALE\]/i);
+    expect(staleBanner.textContent).toContain('INTERNAL_ERROR');
+    expect(staleBanner.textContent).toContain('55556666-7777-8888-9999-000011112222');
+  });
 });

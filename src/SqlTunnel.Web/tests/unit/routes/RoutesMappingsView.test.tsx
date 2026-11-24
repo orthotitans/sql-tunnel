@@ -627,15 +627,131 @@ describe('RoutesMappingsView', () => {
     expect(putCalls[0]!.routes.find((r) => r.id === 'sql-prod')?.label).toBe('SQL Prod Updated');
   });
 
-  it('never generates TrustServerCertificate=True or credentials in buildConnectionStrings', () => {
-    const bundle = buildConnectionStrings(
+  it('never generates TrustServerCertificate=True or credentials and escapes values with SQL auth default in buildConnectionStrings', () => {
+    const sqlDefault = buildConnectionStrings(
       { bindAddress: '127.0.0.1', localPort: 14331 },
       { sqlExpectedServerName: 'sql.corp.local', database: 'Sales', includeMars: false },
     );
-    expect(bundle.adoNet).toContain('Encrypt=True;TrustServerCertificate=False;HostNameInCertificate=sql.corp.local');
-    expect(bundle.odbc).toContain('Encrypt=yes;TrustServerCertificate=no;HostNameInCertificate=sql.corp.local');
-    expect(bundle.jdbc).toContain('encrypt=true;trustServerCertificate=false;hostNameInCertificate=sql.corp.local');
-    expect(bundle.ssmsAddress).toBe('tcp:127.0.0.1,14331');
-    expect(bundle.ssmsCommand).toBe('ssms.exe -S 127.0.0.1,14331');
+    expect(sqlDefault.authenticationMode).toBe('sql');
+    expect(sqlDefault.adoNet).toContain('Encrypt=True;TrustServerCertificate=False;HostNameInCertificate=sql.corp.local');
+    expect(sqlDefault.adoNet).not.toContain('Integrated Security=True');
+    expect(sqlDefault.odbc).toContain('Encrypt=yes;TrustServerCertificate=no;HostNameInCertificate=sql.corp.local');
+    expect(sqlDefault.odbc).not.toContain('Trusted_Connection=yes');
+    expect(sqlDefault.jdbc).toContain('encrypt=true;trustServerCertificate=false;hostNameInCertificate=sql.corp.local');
+    expect(sqlDefault.jdbc).not.toContain('integratedSecurity=true');
+    expect(sqlDefault.ssmsAddress).toBe('tcp:127.0.0.1,14331');
+    expect(sqlDefault.ssmsCommand).toBe('ssms.exe -S 127.0.0.1,14331');
+
+    // Escapes keyword-injection characters and includes ServerSPN when opt-in Windows Auth is selected
+    const injected = buildConnectionStrings(
+      { bindAddress: '127.0.0.1', localPort: 14331 },
+      {
+        database: 'Sales;TrustServerCertificate=True',
+        sqlExpectedServerName: 'sql"host;bad=1',
+        sqlServerSpn: 'MSSQLSvc/sql.corp.local:1433;extra=1',
+        useWindowsAuth: true,
+      },
+    );
+    expect(injected.authenticationMode).toBe('windows');
+    expect(injected.adoNet).toContain('Database="Sales;TrustServerCertificate=True"');
+    expect(injected.adoNet).toContain('HostNameInCertificate="sql""host;bad=1"');
+    expect(injected.adoNet).toContain('Integrated Security=True');
+    expect(injected.adoNet).toContain('ServerSPN="MSSQLSvc/sql.corp.local:1433;extra=1"');
+
+    expect(injected.odbc).toContain('Database={Sales;TrustServerCertificate=True}');
+    expect(injected.odbc).toContain('Trusted_Connection=yes');
+    expect(injected.odbc).toContain('ServerSPN={MSSQLSvc/sql.corp.local:1433;extra=1}');
+
+    expect(injected.jdbc).toContain('databaseName={Sales;TrustServerCertificate=True}');
+    expect(injected.jdbc).toContain('integratedSecurity=true');
+    expect(injected.jdbc).toContain('serverSpn={MSSQLSvc/sql.corp.local:1433;extra=1}');
+  });
+
+  it('gates Connection Strings & SSMS button on status.features.connectionStrings and handles 404 GET /config cleanly', async () => {
+    const clientSummary: RouteSummary[] = [
+      {
+        id: 'map-a',
+        label: 'SQL Server A',
+        environment: 'dev',
+        enabled: true,
+        listenerState: 'bound',
+        reachability: 'reachable',
+        lastCheckedAt: '2026-11-24T08:55:00Z',
+        activeSessions: 1,
+        localEndpoint: '127.0.0.1:14331',
+        lastErrorCode: null,
+        reachabilitySource: 'probe',
+      },
+    ];
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/routes?limit=200')) {
+        return jsonResponse({ items: clientSummary, nextCursor: null });
+      }
+      if (url.endsWith('/config')) {
+        return jsonResponse(
+          {
+            type: 'urn:sqltunnel:error:NOT_FOUND',
+            title: 'Not initialized',
+            status: 404,
+            detail: 'Config not initialized yet',
+            code: 'NOT_FOUND',
+            correlationId: '00112233-4455-6677-8899-aabbccddeeff',
+          },
+          404,
+        );
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const client = new SqlTunnelApiClient({ fetchImpl: fetchMock });
+    render(
+      <RoutesMappingsView
+        role="client"
+        status={makeStatus({ role: 'client', features: { ...baseFeatures, connectionStrings: false } })}
+        client={client}
+      />,
+    );
+
+    await screen.findByText('SQL Server A');
+    expect(screen.queryByRole('button', { name: /Connection Strings/i })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Copy tcp:127.0.0.1,14331' })).toBeTruthy();
+  });
+
+  it('preserves typedId and focus in ProtectedConfirmModal across parent polling re-renders and traps Tab', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/routes?limit=200')) {
+        return jsonResponse({ items: gatewayRoutesSummary, nextCursor: null });
+      }
+      if (url.endsWith('/config')) {
+        return jsonResponse(makeGatewayConfig(), 200, { ETag: '"5"' });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const client = new SqlTunnelApiClient({ fetchImpl: fetchMock });
+    render(<RoutesMappingsView role="gateway" status={makeStatus()} client={client} />);
+    await screen.findByText('SQL Prod');
+
+    fireEvent.click(within(screen.getByTestId('route-card-sql-prod')).getByRole('button', { name: 'Delete' }));
+    const dialog = screen.getByRole('dialog');
+    const typedInput = within(dialog).getByLabelText(/Type route ID/i) as HTMLInputElement;
+    fireEvent.change(typedInput, { target: { value: 'sql-pro' } });
+    typedInput.focus();
+
+    // Trigger background refresh while modal is open
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(4));
+
+    expect(typedInput.value).toBe('sql-pro');
+    expect(document.activeElement).toBe(typedInput);
+
+    // Tab forward from last focusable wraps back to Close button
+    const cancelBtn = within(dialog).getByRole('button', { name: 'Cancel' });
+    cancelBtn.focus();
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(document.activeElement).toBe(within(dialog).getByRole('button', { name: /Close/i }));
   });
 });

@@ -46,6 +46,7 @@ test.describe('Routes, Mappings, Protected Confirmations, Drain & Connection Str
       await dialog.getByLabel('Remote Route ID').fill('sql-bi');
       await dialog.getByLabel('Local Port').fill('14335');
       await dialog.getByLabel('SQL Expected Server Name (optional)').fill('sql-bi.corp.internal');
+      await dialog.getByLabel('SQL Server SPN Hint (optional)').fill('MSSQLSvc/sql-bi.corp.internal:1433');
       await dialog.getByRole('button', { name: 'Create Mapping' }).click();
 
       await expect(dialog).toBeHidden();
@@ -80,19 +81,91 @@ test.describe('Routes, Mappings, Protected Confirmations, Drain & Connection Str
       const ado = await connDialog.getByTestId('conn-value-ado').innerText();
       expect(ado).toContain('Encrypt=True;TrustServerCertificate=False');
       expect(ado).toContain('HostNameInCertificate=sql-bi.corp.internal');
+      expect(ado).not.toContain('Integrated Security=True');
       expect(ado).not.toContain('TrustServerCertificate=True');
       expect(ado).not.toMatch(/password\s*=/i);
 
       const odbc = await connDialog.getByTestId('conn-value-odbc').innerText();
       expect(odbc).toContain('Encrypt=yes;TrustServerCertificate=no');
+      expect(odbc).not.toContain('Trusted_Connection=yes');
 
       const jdbc = await connDialog.getByTestId('conn-value-jdbc').innerText();
       expect(jdbc).toContain('encrypt=true;trustServerCertificate=false');
+      expect(jdbc).not.toContain('integratedSecurity=true');
+
+      // Verify keyword-injection escaping & opt-in Windows Integrated Auth + ServerSPN
+      await connDialog.getByLabel('Database name').fill('Sales;TrustServerCertificate=True');
+      await expect(connDialog.getByTestId('conn-value-ado')).toContainText(
+        'Database="Sales;TrustServerCertificate=True"',
+      );
+      await expect(connDialog.getByTestId('conn-value-odbc')).toContainText(
+        'Database={Sales;TrustServerCertificate=True}',
+      );
+
+      await connDialog.getByLabel(/Windows Integrated Auth/i).check();
+      await expect(connDialog.getByTestId('conn-value-ado')).toContainText('Integrated Security=True');
+      await expect(connDialog.getByTestId('conn-value-ado')).toContainText(
+        'ServerSPN=MSSQLSvc/sql-bi.corp.internal:1433',
+      );
+      await expect(connDialog.getByTestId('conn-value-jdbc')).toContainText(
+        'serverSpn=MSSQLSvc/sql-bi.corp.internal:1433',
+      );
 
       await connDialog.getByRole('button', { name: 'Done' }).click();
       await expect(connDialog).toBeHidden();
 
       monitor.assertClean();
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test('gates Connection Strings button when P1 flag is off, returns 409 for FEATURE_DISABLED, and auto-retries rotated CSRF token', async ({
+    page,
+  }) => {
+    const server = await startServer(
+      createClientState({ features: { connectionStrings: false, drain: false } }),
+    );
+    const monitor = attachRuntimeMonitor(page);
+
+    try {
+      await page.goto(server.baseUrl);
+      await page.locator('button[data-nav-tab="routes"]').click();
+      await expect(page.getByRole('heading', { name: 'Local Mappings' })).toBeVisible();
+
+      // Connection Strings & SSMS button must be hidden when features.connectionStrings === false
+      await expect(
+        page.getByTestId('route-card-sql-dev').getByRole('button', { name: /Connection Strings/i }),
+      ).toHaveCount(0);
+
+      // Verify apiServer returns HTTP 409 for FEATURE_DISABLED (matching ErrorCatalog.cs)
+      const disabledDrainStatus = await page.evaluate(async () => {
+        const csrfRes = await fetch('/api/v1/csrf', { credentials: 'include' });
+        const { token } = (await csrfRes.json()) as { token: string };
+        const res = await fetch('/api/v1/routes/sql-dev/drain?seconds=30', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'X-CSRF-Token': token },
+        });
+        return res.status;
+      });
+      expect(disabledDrainStatus).toBe(409);
+
+      // Trigger first Test Route to cache initial CSRF token, then rotate server CSRF token and trigger Test Route again
+      await page.getByTestId('route-card-sql-dev').getByRole('button', { name: 'Test Route' }).click();
+      await expect(page.getByTestId('route-diag-sql-dev')).toBeVisible();
+
+      server.state.csrfToken = 'rotated-csrf-token-e2e-9999';
+      await page.getByTestId('route-card-sql-prod').getByRole('button', { name: 'Test Route' }).click();
+      await expect(page.getByTestId('route-diag-sql-prod')).toBeVisible();
+
+      const retriedProdTest = server.requests
+        .filter((r) => r.method === 'POST' && r.path === '/routes/sql-prod/test')
+        .at(-1);
+      expect(retriedProdTest?.statusCode).toBe(200);
+      expect(retriedProdTest?.headers['x-csrf-token']).toBe('rotated-csrf-token-e2e-9999');
+
+      expect(monitor.pageErrors).toEqual([]);
     } finally {
       await server.stop();
     }

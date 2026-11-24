@@ -1,5 +1,5 @@
-import { ApiProblemError, SqlTunnelApiClient } from '../../api/client';
-import type { LogEvent, Problem } from '../../api/generated';
+import { SqlTunnelApiClient } from '../../api/client';
+import type { LogEvent } from '../../api/generated';
 
 const SENSITIVE_KEY_PATTERN = /(password|passwd|pwd|secret|token|privatekey|connectionstring|authorization|cookie|credential)/i;
 const INLINE_SECRET_PATTERN = /\b(password|pwd|secret|token)\s*=\s*[^;\s]+/gi;
@@ -49,19 +49,6 @@ export function extractCategory(event: LogEvent): string {
   return event.eventId;
 }
 
-export function resolveFetchAndBaseUrl(
-  client: SqlTunnelApiClient,
-  fetchOverride?: typeof fetch,
-): { fetchImpl: typeof fetch; baseUrl: string } {
-  const internal = client as unknown as { fetchImpl?: typeof fetch; baseUrl?: string };
-  const fetchImpl =
-    fetchOverride ??
-    internal.fetchImpl ??
-    globalThis.fetch.bind(globalThis);
-  const baseUrl = internal.baseUrl ?? '/api/v1';
-  return { fetchImpl, baseUrl };
-}
-
 export function extractFilenameFromDisposition(
   headerValue: string | null,
   fallbackFilename: string,
@@ -79,47 +66,15 @@ export async function exportZipBundle(
   client: SqlTunnelApiClient,
   endpointPath: '/support/export' | '/audit/export',
   fallbackFilename: string,
-  options: { fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ filename: string; sizeBytes: number }> {
-  const token = await client.ensureCsrf(options.signal);
-  const { fetchImpl, baseUrl } = resolveFetchAndBaseUrl(client, options.fetchImpl);
+  const result =
+    endpointPath === '/support/export'
+      ? await client.exportSupport(options.signal, fallbackFilename)
+      : await client.exportAudit(options.signal, fallbackFilename);
 
-  const response = await fetchImpl(`${baseUrl}${endpointPath}`, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/zip, application/problem+json',
-      'X-CSRF-Token': token,
-    },
-    credentials: 'include',
-    signal: options.signal,
-  });
-
-  if (!response.ok) {
-    const text = await response.text();
-    let problem: Problem;
-    try {
-      problem = JSON.parse(text) as Problem;
-    } catch {
-      problem = {
-        type: 'urn:sqltunnel:error:INTERNAL_ERROR',
-        title: response.statusText || 'Export failed',
-        status: response.status,
-        detail: text || `HTTP ${response.status}`,
-        code: 'INTERNAL_ERROR',
-        correlationId: '00000000-0000-0000-0000-000000000000',
-      };
-    }
-    throw new ApiProblemError(problem, response.status);
-  }
-
-  const blob = await response.blob();
-  const filename = extractFilenameFromDisposition(
-    response.headers.get('Content-Disposition'),
-    fallbackFilename,
-  );
-
-  triggerBlobDownload(blob, filename);
-  return { filename, sizeBytes: blob.size };
+  triggerBlobDownload(result.blob, result.filename);
+  return { filename: result.filename, sizeBytes: result.sizeBytes };
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {

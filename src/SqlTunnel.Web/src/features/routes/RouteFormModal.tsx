@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ClientConfig, Config, GatewayConfig } from '../../api/generated';
+import { useFocusTrap } from '../../shared/useFocusTrap';
 import type { ClientMappingConfig, GatewayRouteConfig, RouteEnvironment } from './types';
 
 const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -239,9 +240,9 @@ export function RouteFormModal({
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [needsProtectedTyping, setNeedsProtectedTyping] = useState(false);
   const [typedConfirmId, setTypedConfirmId] = useState('');
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const firstInputRef = useRef<HTMLInputElement | null>(null);
   const labelInputRef = useRef<HTMLInputElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) {
@@ -255,20 +256,6 @@ export function RouteFormModal({
     setConfirmDiscard(false);
     setNeedsProtectedTyping(false);
     setTypedConfirmId('');
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
-    const timer = window.setTimeout(() => {
-      if (mode === 'create') {
-        firstInputRef.current?.focus();
-      } else {
-        labelInputRef.current?.focus();
-      }
-    }, 0);
-
-    return () => {
-      window.clearTimeout(timer);
-      previousFocusRef.current?.focus();
-    };
     // Intentionally reset only when modal opens or target item changes; keep draft across config 412 refresh!
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mode, initialGatewayRoute?.id, initialClientMapping?.id]);
@@ -293,20 +280,13 @@ export function RouteFormModal({
     onClose();
   };
 
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) {
-        e.preventDefault();
-        requestClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, submitting, isDirty, confirmDiscard]);
+  useFocusTrap({
+    open,
+    containerRef: dialogRef,
+    initialFocusRef: mode === 'create' ? firstInputRef : labelInputRef,
+    onEscape: requestClose,
+    canEscape: !submitting,
+  });
 
   if (!open) {
     return null;
@@ -423,10 +403,12 @@ export function RouteFormModal({
       }}
     >
       <div
+        ref={dialogRef}
         className="st-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="route-form-title"
+        tabIndex={-1}
       >
         <div className="st-modal-header">
           <h2 id="route-form-title" className="st-modal-title">

@@ -230,4 +230,32 @@ describe('LogsView', () => {
     expect(String(fetchMock.mock.calls[3]?.[0])).toContain('/support/export');
     expect(String(fetchMock.mock.calls[4]?.[0])).toContain('/audit/export');
   });
+
+  it('includes errorCode and correlationId in stale-snapshot banner when log refresh fails', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ items: PAGE1_EVENTS, nextCursor: null }))
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            type: 'urn:sqltunnel:error:INTERNAL_ERROR',
+            title: 'Log store busy',
+            status: 503,
+            detail: 'Temporary log read error',
+            code: 'INTERNAL_ERROR',
+            correlationId: '77778888-9999-0000-1111-222233334444',
+          },
+          503,
+        ),
+      );
+
+    const client = new SqlTunnelApiClient({ fetchImpl: fetchMock });
+    render(<LogsView role="gateway" status={BASE_STATUS} apiClient={client} />);
+    await screen.findByText('tls.handshake.failed');
+
+    fireEvent.change(screen.getByLabelText(/Severity Level/i), { target: { value: 'error' } });
+    const staleBanner = await screen.findByText(/\[STALE\]/i);
+    expect(staleBanner.textContent).toContain('INTERNAL_ERROR');
+    expect(staleBanner.textContent).toContain('77778888-9999-0000-1111-222233334444');
+  });
 });

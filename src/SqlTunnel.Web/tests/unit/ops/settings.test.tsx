@@ -347,4 +347,99 @@ describe('SettingsView', () => {
     fireEvent.click(screen.getByRole('tab', { name: /Profile Import \/ Export/i }));
     expect(screen.getByText(/FEATURE DISABLED/i)).toBeTruthy();
   });
+
+  it('allows clearing numeric inputs cleanly, disables Save when !isDirty, and surfaces 409/428 errors and confirmProduction on Profile Import', async () => {
+    const importedCandidate: ClientConfig = {
+      ...SAMPLE_CLIENT_CONFIG,
+      features: { ...BASE_FEATURES, productionProtection: true },
+      limits: { ...SAMPLE_CLIENT_CONFIG.limits, maxSessions: 175 },
+    };
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(SAMPLE_CLIENT_CONFIG, 200, { ETag: '"3"' }))
+      .mockResolvedValueOnce(jsonResponse({ token: 'csrf-token-0123456789' }))
+      .mockResolvedValueOnce(jsonResponse({ valid: true, fieldErrors: [], candidate: importedCandidate }))
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            type: 'urn:sqltunnel:error:PRECONDITION_REQUIRED',
+            title: 'Production confirmation required',
+            status: 428,
+            detail: 'Confirm production-protected changes.',
+            code: 'PRECONDITION_REQUIRED',
+            correlationId: '42800000-1111-2222-3333-444455556666',
+          },
+          428,
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            type: 'urn:sqltunnel:error:CONFLICT',
+            title: 'Conflict',
+            status: 409,
+            detail: 'Revision conflict on import.',
+            code: 'CONFLICT',
+            correlationId: '40900000-1111-2222-3333-444455556666',
+          },
+          409,
+        ),
+      )
+      .mockResolvedValueOnce(jsonResponse({ ...SAMPLE_CLIENT_CONFIG, revision: 4 }, 200, { ETag: '"4"' }))
+      .mockResolvedValueOnce(jsonResponse({ ...importedCandidate, revision: 5 }, 200, { ETag: '"5"' }));
+
+    const client = new SqlTunnelApiClient({ fetchImpl: fetchMock });
+    render(<SettingsView role="client" status={BASE_STATUS} apiClient={client} />);
+
+    const maxSessionsInput = (await screen.findByLabelText(/Max Concurrent Sessions/i)) as HTMLInputElement;
+    const saveBtn = screen.getByRole('button', { name: /Save Configuration/i }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+
+    // Clear numeric input to "" cleanly
+    fireEvent.change(maxSessionsInput, { target: { value: '' } });
+    expect(maxSessionsInput.value).toBe('');
+    expect(saveBtn.disabled).toBe(true);
+
+    // Restore original value -> still !isDirty
+    fireEvent.change(maxSessionsInput, { target: { value: '100' } });
+    expect(saveBtn.disabled).toBe(true);
+
+    // Switch to Profile Import / Export
+    fireEvent.click(screen.getByRole('tab', { name: /Profile Import \/ Export/i }));
+    fireEvent.change(screen.getByLabelText(/Profile JSON Candidate/i), {
+      target: { value: JSON.stringify(importedCandidate) },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Preview Import/i }));
+    await screen.findByTestId('import-diff-section');
+
+    fireEvent.click(screen.getByLabelText(/I have reviewed the diff/i));
+    fireEvent.click(screen.getByRole('button', { name: /Apply Imported Configuration/i }));
+
+    // 428 Precondition Required error renders visibly with correlationId
+    const saveErrBanner = await screen.findByTestId('import-save-error-banner');
+    expect(saveErrBanner.textContent).toContain('PRECONDITION_REQUIRED');
+    expect(saveErrBanner.textContent).toContain('42800000-1111-2222-3333-444455556666');
+
+    // Check confirmProduction and retry -> hits 409 Conflict with Reload action
+    const confirmProdCheckbox = screen
+      .getByTestId('import-confirm-production-row')
+      .querySelector('input[type="checkbox"]') as HTMLInputElement;
+    fireEvent.click(confirmProdCheckbox);
+    fireEvent.click(screen.getByRole('button', { name: /Apply Imported Configuration/i }));
+
+    const conflictBanner = await screen.findByTestId('import-conflict-banner');
+    expect(conflictBanner.textContent).toContain('CONFLICT');
+    expect(conflictBanner.textContent).toContain('40900000-1111-2222-3333-444455556666');
+
+    // Verify X-Confirm-Production: true was sent
+    const putHeaders = fetchMock.mock.calls[4]?.[1]?.headers as Record<string, string>;
+    expect(putHeaders['X-Confirm-Production']).toBe('true');
+
+    // Reload Latest Config and re-apply
+    fireEvent.click(screen.getByRole('button', { name: /Reload Latest Config/i }));
+    await waitFor(() => expect(screen.getByText(/"4"/)).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: /Apply Imported Configuration/i }));
+    await screen.findByText(/Imported configuration committed successfully/i);
+  });
 });
