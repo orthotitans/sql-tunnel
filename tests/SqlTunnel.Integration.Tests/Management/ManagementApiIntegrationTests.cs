@@ -1,0 +1,595 @@
+namespace SqlTunnel.Integration.Tests.Management;
+
+using System.IO.Compression;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using SqlTunnel.Core.Configuration.Models;
+using SqlTunnel.Core.Contracts;
+using SqlTunnel.Core.Errors;
+using SqlTunnel.Management.Contracts;
+using Xunit;
+
+public sealed class ManagementApiIntegrationTests
+{
+    private const string AdminSid = "S-1-5-21-9001";
+    private const string OperatorSid = "S-1-5-21-9002";
+    private const string AdminRole = "SqlTunnelAdmins";
+    private const string OperatorRole = "SqlTunnelOperators";
+
+    [Fact]
+    public async Task Operator_CanReadStatusCsrfSummaryRoutesSessionsCertsLogs_WithoutSecrets()
+    {
+        await using var harness = await ManagementTestHarness.CreateAsync();
+
+        // 1. getStatus
+        using HttpRequestMessage statusReq = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/status", OperatorSid, OperatorRole);
+        using HttpResponseMessage statusResp = await harness.Client.SendAsync(statusReq);
+        Assert.Equal(HttpStatusCode.OK, statusResp.StatusCode);
+        AssertSecurityHeaders(statusResp);
+        StatusDto? status = JsonSerializer.Deserialize<StatusDto>(await statusResp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+        Assert.NotNull(status);
+        Assert.Equal(TunnelRole.Gateway, status.Role);
+        Assert.Equal(1, status.Revision);
+        Assert.Equal(ServiceState.Running, status.ServiceState);
+        Assert.Equal(2, status.ActiveSessions);
+        Assert.Equal(1, status.PendingSessions);
+
+        // 2. getCsrf
+        string csrfToken = await harness.FetchCsrfTokenAsync(OperatorSid, OperatorRole);
+        Assert.InRange(csrfToken.Length, 16, 512);
+
+        // 3. getConfigSummary
+        using HttpRequestMessage summaryReq = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/config/summary", OperatorSid, OperatorRole);
+        using HttpResponseMessage summaryResp = await harness.Client.SendAsync(summaryReq);
+        Assert.Equal(HttpStatusCode.OK, summaryResp.StatusCode);
+        ConfigSummaryDto? summary = JsonSerializer.Deserialize<ConfigSummaryDto>(await summaryResp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+        Assert.NotNull(summary);
+        Assert.Equal(3, summary.Routes.Count);
+        Assert.Equal(["sql-a", "sql-b", "sql-disabled"], summary.Routes.Select(r => r.Id).ToArray());
+        Assert.All(summary.Routes, r => Assert.Null(r.LocalEndpoint));
+
+        // 4. listRoutes
+        using HttpRequestMessage routesReq = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/routes?limit=2", OperatorSid, OperatorRole);
+        using HttpResponseMessage routesResp = await harness.Client.SendAsync(routesReq);
+        Assert.Equal(HttpStatusCode.OK, routesResp.StatusCode);
+        RoutePageDto? routePage1 = JsonSerializer.Deserialize<RoutePageDto>(await routesResp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+        Assert.NotNull(routePage1);
+        Assert.Equal(2, routePage1.Items.Count);
+        Assert.NotNull(routePage1.NextCursor);
+
+        // 5. listSessions (ordered startedAt asc then id asc)
+        using HttpRequestMessage sessionsReq = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/sessions", OperatorSid, OperatorRole);
+        using HttpResponseMessage sessionsResp = await harness.Client.SendAsync(sessionsReq);
+        Assert.Equal(HttpStatusCode.OK, sessionsResp.StatusCode);
+        SessionPageDto? sessionPage = JsonSerializer.Deserialize<SessionPageDto>(await sessionsResp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+        Assert.NotNull(sessionPage);
+        Assert.Equal(3, sessionPage.Items.Count);
+        Assert.Equal(Guid.Parse("11111111-1111-1111-1111-111111111111"), sessionPage.Items[0].Id);
+        Assert.Equal(Guid.Parse("22222222-2222-2222-2222-222222222222"), sessionPage.Items[1].Id);
+        Assert.Equal(Guid.Parse("33333333-3333-3333-3333-333333333333"), sessionPage.Items[2].Id);
+
+        // 6. listCertificates (operator sees configured only)
+        using HttpRequestMessage certsReq = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/certificates", OperatorSid, OperatorRole);
+        using HttpResponseMessage certsResp = await harness.Client.SendAsync(certsReq);
+        Assert.Equal(HttpStatusCode.OK, certsResp.StatusCode);
+        CertificatePageDto? certPage = JsonSerializer.Deserialize<CertificatePageDto>(await certsResp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+        Assert.NotNull(certPage);
+        Assert.Single(certPage.Items);
+        Assert.Equal(new string('A', 64), certPage.Items[0].FingerprintSha256);
+
+        // 7. listLogs (ordered timestamp desc then seq desc)
+        using HttpRequestMessage logsReq = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/logs", OperatorSid, OperatorRole);
+        using HttpResponseMessage logsResp = await harness.Client.SendAsync(logsReq);
+        Assert.Equal(HttpStatusCode.OK, logsResp.StatusCode);
+        LogPageDto? logPage = JsonSerializer.Deserialize<LogPageDto>(await logsResp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+        Assert.NotNull(logPage);
+        Assert.Equal(4, logPage.Items.Count);
+        Assert.Equal("EVT-004", logPage.Items[0].EventId);
+        Assert.Equal("EVT-001", logPage.Items[^1].EventId);
+    }
+
+    [Fact]
+    public async Task Operator_IsDenied_AllAdminOperations_WithRfc9457Problem()
+    {
+        var p1Enabled = new FeaturesConfig(
+            Drain: true,
+            ProfileImportExport: true,
+            SupportBundle: true,
+            AuditExport: true);
+        await using var harness = await ManagementTestHarness.CreateAsync(p1Enabled);
+        string opCsrf = await harness.FetchCsrfTokenAsync(OperatorSid, OperatorRole);
+        string candidateJson = JsonSerializer.Serialize<TunnelConfig>(
+            ManagementTestHarness.CreateSampleGatewayConfig(p1Enabled),
+            TunnelJsonOptions.Default);
+
+        (HttpMethod Method, string Path, string? Body)[] adminCalls =
+        [
+            (HttpMethod.Get, "/api/v1/config", null),
+            (HttpMethod.Put, "/api/v1/config", candidateJson),
+            (HttpMethod.Post, "/api/v1/config/validate", candidateJson),
+            (HttpMethod.Post, "/api/v1/routes/sql-a/drain?seconds=30", null),
+            (HttpMethod.Post, "/api/v1/sessions/11111111-1111-1111-1111-111111111111/terminate", null),
+            (HttpMethod.Post, "/api/v1/profiles/import-preview", candidateJson),
+            (HttpMethod.Get, "/api/v1/profiles/export", null),
+            (HttpMethod.Post, "/api/v1/audit/export", null)
+        ];
+
+        foreach ((HttpMethod method, string path, string? body) in adminCalls)
+        {
+            HttpContent? content = body is null ? null : new StringContent(body, Encoding.UTF8, "application/json");
+            using HttpRequestMessage req = harness.CreateAuthorizedRequest(method, path, OperatorSid, OperatorRole, opCsrf, content);
+            if (method == HttpMethod.Put)
+            {
+                req.Headers.TryAddWithoutValidation("If-Match", "\"1\"");
+            }
+
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.Forbidden, ErrorCode.AccessDenied);
+        }
+    }
+
+    [Fact]
+    public async Task FeatureGatedOperations_ReturnFeatureDisabled_WhenOff()
+    {
+        await using var harness = await ManagementTestHarness.CreateAsync(FeaturesConfig.DefaultP0);
+        string adminCsrf = await harness.FetchCsrfTokenAsync(AdminSid, AdminRole);
+        string candidateJson = JsonSerializer.Serialize<TunnelConfig>(
+            ManagementTestHarness.CreateSampleGatewayConfig(FeaturesConfig.DefaultP0),
+            TunnelJsonOptions.Default);
+
+        (HttpMethod Method, string Path, string? Body)[] featureCalls =
+        [
+            (HttpMethod.Post, "/api/v1/routes/sql-a/drain?seconds=60", null),
+            (HttpMethod.Post, "/api/v1/profiles/import-preview", candidateJson),
+            (HttpMethod.Get, "/api/v1/profiles/export", null),
+            (HttpMethod.Post, "/api/v1/support/export", null),
+            (HttpMethod.Post, "/api/v1/audit/export", null)
+        ];
+
+        foreach ((HttpMethod method, string path, string? body) in featureCalls)
+        {
+            HttpContent? content = body is null ? null : new StringContent(body, Encoding.UTF8, "application/json");
+            using HttpRequestMessage req = harness.CreateAuthorizedRequest(method, path, AdminSid, AdminRole, adminCsrf, content);
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.Conflict, ErrorCode.FeatureDisabled);
+        }
+    }
+
+    [Fact]
+    public async Task ConfigReadValidateAndPut_EnforceIfMatchConcurrencyAndAudit()
+    {
+        var features = new FeaturesConfig(ProductionProtection: true);
+        await using var harness = await ManagementTestHarness.CreateAsync(features);
+        string adminCsrf = await harness.FetchCsrfTokenAsync(AdminSid, AdminRole);
+
+        // GET /config returns ETag "1"
+        using HttpRequestMessage getReq = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/config", AdminSid, AdminRole);
+        using HttpResponseMessage getResp = await harness.Client.SendAsync(getReq);
+        Assert.Equal(HttpStatusCode.OK, getResp.StatusCode);
+        Assert.Equal("\"1\"", getResp.Headers.ETag?.Tag);
+
+        GatewayConfig candidate = ManagementTestHarness.CreateSampleGatewayConfig(features) with
+        {
+            ProbeIntervalSeconds = 120
+        };
+        string validJson = JsonSerializer.Serialize<TunnelConfig>(candidate, TunnelJsonOptions.Default);
+
+        // Missing If-Match -> 428 PRECONDITION_REQUIRED
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Put, "/api/v1/config", AdminSid, AdminRole, adminCsrf,
+            new StringContent(validJson, Encoding.UTF8, "application/json")))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await AssertProblemResponseAsync(resp, (HttpStatusCode)428, ErrorCode.PreconditionRequired);
+        }
+
+        // Malformed If-Match -> 400 INVALID_REQUEST
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Put, "/api/v1/config", AdminSid, AdminRole, adminCsrf,
+            new StringContent(validJson, Encoding.UTF8, "application/json")))
+        {
+            req.Headers.TryAddWithoutValidation("If-Match", "1");
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.BadRequest, ErrorCode.InvalidRequest);
+        }
+
+        // Stale If-Match -> 412 REVISION_MISMATCH
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Put, "/api/v1/config", AdminSid, AdminRole, adminCsrf,
+            new StringContent(validJson, Encoding.UTF8, "application/json")))
+        {
+            req.Headers.TryAddWithoutValidation("If-Match", "\"99\"");
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.PreconditionFailed, ErrorCode.RevisionMismatch);
+        }
+
+        // Unknown field -> 400 INVALID_CONFIG with fieldErrors
+        string unknownFieldJson = validJson[..^1] + ",\"unexpectedKey\":true}";
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Put, "/api/v1/config", AdminSid, AdminRole, adminCsrf,
+            new StringContent(unknownFieldJson, Encoding.UTF8, "application/json")))
+        {
+            req.Headers.TryAddWithoutValidation("If-Match", "\"1\"");
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            TunnelProblem problem = await AssertProblemResponseAsync(resp, HttpStatusCode.BadRequest, ErrorCode.InvalidConfig);
+            Assert.NotNull(problem.FieldErrors);
+            Assert.NotEmpty(problem.FieldErrors);
+        }
+
+        // validateConfig -> 200 ImportPreview valid=false on domain error without changing revision
+        GatewayConfig invalidDomain = candidate with
+        {
+            Routes = [candidate.Routes[0] with { Port = 99999 }]
+        };
+        string invalidDomainJson = JsonSerializer.Serialize<TunnelConfig>(invalidDomain, TunnelJsonOptions.Default);
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/config/validate", AdminSid, AdminRole, adminCsrf,
+            new StringContent(invalidDomainJson, Encoding.UTF8, "application/json")))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            ImportPreviewDto? preview = JsonSerializer.Deserialize<ImportPreviewDto>(await resp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+            Assert.NotNull(preview);
+            Assert.False(preview.Valid);
+            Assert.Null(preview.Candidate);
+            Assert.NotEmpty(preview.FieldErrors);
+            Assert.Equal(1, harness.ConfigStore.CurrentRevision);
+        }
+
+        // validateConfig -> 200 ImportPreview valid=true
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/config/validate", AdminSid, AdminRole, adminCsrf,
+            new StringContent(validJson, Encoding.UTF8, "application/json")))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            ImportPreviewDto? preview = JsonSerializer.Deserialize<ImportPreviewDto>(await resp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+            Assert.NotNull(preview);
+            Assert.True(preview.Valid);
+            Assert.NotNull(preview.Candidate);
+            Assert.Empty(preview.FieldErrors);
+        }
+
+        // Activation conflict in store -> 409 CONFLICT
+        harness.ConfigStore.NextForcedOutcome = new ConfigCommitOutcome(
+            false, null, 1, ErrorCode.Conflict, "Activation conflict; existing config preserved.");
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Put, "/api/v1/config", AdminSid, AdminRole, adminCsrf,
+            new StringContent(validJson, Encoding.UTF8, "application/json")))
+        {
+            req.Headers.TryAddWithoutValidation("If-Match", "\"1\"");
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.Conflict, ErrorCode.Conflict);
+        }
+
+        // Protected route edit without X-Confirm-Production -> 409 CONFLICT
+        GatewayConfig protectedEdit = candidate with
+        {
+            Routes =
+            [
+                candidate.Routes[0] with { Label = "Updated Prod SQL" },
+                candidate.Routes[1],
+                candidate.Routes[2]
+            ]
+        };
+        string protectedEditJson = JsonSerializer.Serialize<TunnelConfig>(protectedEdit, TunnelJsonOptions.Default);
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Put, "/api/v1/config", AdminSid, AdminRole, adminCsrf,
+            new StringContent(protectedEditJson, Encoding.UTF8, "application/json")))
+        {
+            req.Headers.TryAddWithoutValidation("If-Match", "\"1\"");
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.Conflict, ErrorCode.Conflict);
+        }
+
+        // Protected route edit WITH X-Confirm-Production: true -> 200 and new ETag "2"
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Put, "/api/v1/config", AdminSid, AdminRole, adminCsrf,
+            new StringContent(protectedEditJson, Encoding.UTF8, "application/json")))
+        {
+            req.Headers.TryAddWithoutValidation("If-Match", "\"1\"");
+            req.Headers.TryAddWithoutValidation("X-Confirm-Production", "true");
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            Assert.Equal("\"2\"", resp.Headers.ETag?.Tag);
+            Assert.Equal(2, harness.ConfigStore.CurrentRevision);
+        }
+
+        // Verify audit events recorded
+        Assert.Contains(harness.AuditSink.Events, e => e.Action == "putConfig:outcome" && e.Outcome == "completed" && e.Revision == 2);
+    }
+
+    [Fact]
+    public async Task TestRoute_EnforcesExistsEnabledAnd10SecondThrottle()
+    {
+        await using var harness = await ManagementTestHarness.CreateAsync();
+        string opCsrf = await harness.FetchCsrfTokenAsync(OperatorSid, OperatorRole);
+
+        // Missing route -> 404
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/routes/missing-route/test", OperatorSid, OperatorRole, opCsrf))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.NotFound, ErrorCode.NotFound);
+        }
+
+        // Disabled route -> 403 ROUTE_DENIED
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/routes/sql-disabled/test", OperatorSid, OperatorRole, opCsrf))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.Forbidden, ErrorCode.RouteDenied);
+        }
+
+        // Enabled route -> 200 with 7 stages
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/routes/sql-a/test", OperatorSid, OperatorRole, opCsrf))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            DiagnosticDto? diag = JsonSerializer.Deserialize<DiagnosticDto>(await resp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+            Assert.NotNull(diag);
+            Assert.Equal("sql-a", diag.RouteId);
+            Assert.Equal(7, diag.Stages.Count);
+            Assert.Equal(DiagnosticStageId.LocalListener, diag.Stages[0].Id);
+            Assert.Equal(DiagnosticStageId.SqlAuth, diag.Stages[6].Id);
+        }
+
+        // Immediate repeat -> 429 RATE_LIMITED
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/routes/sql-a/test", OperatorSid, OperatorRole, opCsrf))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.TooManyRequests, ErrorCode.RateLimited);
+        }
+
+        // Advance clock past 10s cooldown -> 200 again
+        harness.Clock.Advance(TimeSpan.FromSeconds(11));
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/routes/sql-a/test", OperatorSid, OperatorRole, opCsrf))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        }
+
+        Assert.Equal(2, harness.DiagnosticProbe.ProbeCallCount);
+    }
+
+    [Fact]
+    public async Task DrainAndTerminateSession_WorkWhenAuthorizedAndAudited()
+    {
+        var features = new FeaturesConfig(Drain: true);
+        await using var harness = await ManagementTestHarness.CreateAsync(features);
+        string adminCsrf = await harness.FetchCsrfTokenAsync(AdminSid, AdminRole);
+
+        // Drain route
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/routes/sql-a/drain?seconds=120", AdminSid, AdminRole, adminCsrf))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            ActionResultDto? action = JsonSerializer.Deserialize<ActionResultDto>(await resp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+            Assert.NotNull(action);
+            Assert.Equal(ActionOutcome.Completed, action.Outcome);
+        }
+
+        Assert.True(harness.RouteRegistry.GetRoute("sql-a")?.Draining);
+
+        // Terminate existing session
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/sessions/22222222-2222-2222-2222-222222222222/terminate", AdminSid, AdminRole, adminCsrf))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        }
+
+        // Terminate missing session -> 404
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/sessions/22222222-2222-2222-2222-222222222222/terminate", AdminSid, AdminRole, adminCsrf))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.NotFound, ErrorCode.NotFound);
+        }
+
+        Assert.Contains(harness.AuditSink.Events, e => e.Action == "drainRoute" && e.Target == "sql-a");
+        Assert.Contains(harness.AuditSink.Events, e => e.Action == "terminateSession" && e.Target == "22222222-2222-2222-2222-222222222222");
+    }
+
+    [Fact]
+    public async Task P1ExportsAndProfileImportPreview_ReturnValidPayloadsAndHeaders()
+    {
+        var features = new FeaturesConfig(
+            ProfileImportExport: true,
+            SupportBundle: true,
+            AuditExport: true);
+        await using var harness = await ManagementTestHarness.CreateAsync(features);
+        string adminCsrf = await harness.FetchCsrfTokenAsync(AdminSid, AdminRole);
+        string opCsrf = await harness.FetchCsrfTokenAsync(OperatorSid, OperatorRole);
+
+        // Admin certificates includes eligible local certs
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/certificates", AdminSid, AdminRole))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            CertificatePageDto? certs = JsonSerializer.Deserialize<CertificatePageDto>(await resp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+            Assert.NotNull(certs);
+            Assert.Equal(2, certs.Items.Count);
+        }
+
+        // exportProfiles
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/profiles/export", AdminSid, AdminRole))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            TunnelConfig? exported = JsonSerializer.Deserialize<TunnelConfig>(await resp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+            Assert.NotNull(exported);
+            Assert.Equal("default", exported.InstanceId);
+        }
+
+        // previewImport normalizes revision to current revision without writing
+        GatewayConfig importCandidate = ManagementTestHarness.CreateSampleGatewayConfig(features) with { Revision = 42 };
+        string importJson = JsonSerializer.Serialize<TunnelConfig>(importCandidate, TunnelJsonOptions.Default);
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/profiles/import-preview", AdminSid, AdminRole, adminCsrf,
+            new StringContent(importJson, Encoding.UTF8, "application/json")))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            ImportPreviewDto? preview = JsonSerializer.Deserialize<ImportPreviewDto>(await resp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+            Assert.NotNull(preview);
+            Assert.True(preview.Valid);
+            Assert.NotNull(preview.Candidate);
+            Assert.Equal(1, preview.Candidate.Revision);
+        }
+
+        // exportSupport (operator allowed, ZIP + Content-Disposition)
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/support/export", OperatorSid, OperatorRole, opCsrf))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            Assert.Equal("application/zip", resp.Content.Headers.ContentType?.MediaType);
+            ContentDispositionHeaderValue? disp = resp.Content.Headers.ContentDisposition;
+            Assert.NotNull(disp);
+            Assert.Equal("attachment", disp.DispositionType);
+            Assert.Contains("sqltunnel-support", disp.FileName, StringComparison.Ordinal);
+
+            byte[] zipBytes = await resp.Content.ReadAsByteArrayAsync();
+            using var ms = new MemoryStream(zipBytes);
+            using var zip = new ZipArchive(ms, ZipArchiveMode.Read);
+            Assert.NotNull(zip.GetEntry("status.json"));
+        }
+
+        // exportAudit (admin, ZIP + Content-Disposition + audited)
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/audit/export", AdminSid, AdminRole, adminCsrf))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            Assert.Equal("application/zip", resp.Content.Headers.ContentType?.MediaType);
+            ContentDispositionHeaderValue? disp = resp.Content.Headers.ContentDisposition;
+            Assert.NotNull(disp);
+            Assert.Equal("attachment", disp.DispositionType);
+            Assert.Contains("sqltunnel-audit", disp.FileName, StringComparison.Ordinal);
+
+            byte[] zipBytes = await resp.Content.ReadAsByteArrayAsync();
+            using var ms = new MemoryStream(zipBytes);
+            using var zip = new ZipArchive(ms, ZipArchiveMode.Read);
+            Assert.NotNull(zip.GetEntry("manifest.json"));
+            Assert.NotNull(zip.GetEntry("audit.jsonl"));
+        }
+
+        Assert.Contains(harness.AuditSink.Events, e => e.Action == "exportAudit");
+    }
+
+    [Fact]
+    public async Task CursorPaginationAndLogFilters_EnforceBindingExpiryAndWindow()
+    {
+        await using var harness = await ManagementTestHarness.CreateAsync();
+
+        // Traverse routes across pages with limit=2
+        using HttpRequestMessage page1Req = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/routes?limit=2", OperatorSid, OperatorRole);
+        using HttpResponseMessage page1Resp = await harness.Client.SendAsync(page1Req);
+        RoutePageDto page1 = JsonSerializer.Deserialize<RoutePageDto>(await page1Resp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default)!;
+        Assert.Equal(2, page1.Items.Count);
+        Assert.NotNull(page1.NextCursor);
+
+        // Wrong actor cannot reuse cursor
+        using (HttpRequestMessage wrongActorReq = harness.CreateAuthorizedRequest(
+            HttpMethod.Get, $"/api/v1/routes?limit=2&cursor={Uri.EscapeDataString(page1.NextCursor)}", AdminSid, AdminRole))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(wrongActorReq);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.BadRequest, ErrorCode.InvalidRequest);
+        }
+
+        // Wrong endpoint cannot reuse cursor
+        using (HttpRequestMessage wrongOpReq = harness.CreateAuthorizedRequest(
+            HttpMethod.Get, $"/api/v1/sessions?limit=2&cursor={Uri.EscapeDataString(page1.NextCursor)}", OperatorSid, OperatorRole))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(wrongOpReq);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.BadRequest, ErrorCode.InvalidRequest);
+        }
+
+        // Tampered cursor rejected
+        using (HttpRequestMessage tamperedReq = harness.CreateAuthorizedRequest(
+            HttpMethod.Get, $"/api/v1/routes?limit=2&cursor={Uri.EscapeDataString(page1.NextCursor + "x")}", OperatorSid, OperatorRole))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(tamperedReq);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.BadRequest, ErrorCode.InvalidRequest);
+        }
+
+        // Valid page 2
+        using (HttpRequestMessage page2Req = harness.CreateAuthorizedRequest(
+            HttpMethod.Get, $"/api/v1/routes?limit=2&cursor={Uri.EscapeDataString(page1.NextCursor)}", OperatorSid, OperatorRole))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(page2Req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            RoutePageDto page2 = JsonSerializer.Deserialize<RoutePageDto>(await resp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default)!;
+            Assert.Single(page2.Items);
+            Assert.Null(page2.NextCursor);
+        }
+
+        // Expired cursor (> 5 min) rejected
+        harness.Clock.Advance(TimeSpan.FromMinutes(6));
+        using (HttpRequestMessage expiredReq = harness.CreateAuthorizedRequest(
+            HttpMethod.Get, $"/api/v1/routes?limit=2&cursor={Uri.EscapeDataString(page1.NextCursor)}", OperatorSid, OperatorRole))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(expiredReq);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.BadRequest, ErrorCode.InvalidRequest);
+        }
+
+        // Log filtering + >14d window rejection
+        using (HttpRequestMessage filteredLogs = harness.CreateAuthorizedRequest(
+            HttpMethod.Get, "/api/v1/logs?level=error&routeId=sql-a", OperatorSid, OperatorRole))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(filteredLogs);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            LogPageDto logs = JsonSerializer.Deserialize<LogPageDto>(await resp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default)!;
+            Assert.Single(logs.Items);
+            Assert.Equal("EVT-003", logs.Items[0].EventId);
+        }
+
+        string from = Uri.EscapeDataString(harness.Clock.UtcNow.AddDays(-20).ToString("O"));
+        string to = Uri.EscapeDataString(harness.Clock.UtcNow.ToString("O"));
+        using (HttpRequestMessage windowTooWide = harness.CreateAuthorizedRequest(
+            HttpMethod.Get, $"/api/v1/logs?from={from}&to={to}", OperatorSid, OperatorRole))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(windowTooWide);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.BadRequest, ErrorCode.InvalidRequest);
+        }
+    }
+
+    internal static async Task<TunnelProblem> AssertProblemResponseAsync(
+        HttpResponseMessage response,
+        HttpStatusCode expectedStatus,
+        ErrorCode expectedCode)
+    {
+        Assert.Equal(expectedStatus, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        AssertSecurityHeaders(response);
+
+        string json = await response.Content.ReadAsStringAsync();
+        TunnelProblem? problem = JsonSerializer.Deserialize<TunnelProblem>(json, TunnelJsonOptions.Default);
+        Assert.NotNull(problem);
+        Assert.Equal($"urn:sqltunnel:error:{ErrorCatalog.Get(expectedCode).CodeString}", problem.Type);
+        Assert.Equal((int)expectedStatus, problem.Status);
+        Assert.Equal(expectedCode, problem.Code);
+        Assert.NotEqual(Guid.Empty, problem.CorrelationId);
+        Assert.False(string.IsNullOrWhiteSpace(problem.Title));
+        return problem;
+    }
+
+    internal static void AssertSecurityHeaders(HttpResponseMessage response)
+    {
+        Assert.True(response.Headers.Contains("X-Correlation-ID"));
+        Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
+        Assert.True(response.Headers.Contains("Content-Security-Policy"));
+        Assert.Contains("frame-ancestors 'none'", response.Headers.GetValues("Content-Security-Policy").First());
+        Assert.Equal("nosniff", response.Headers.GetValues("X-Content-Type-Options").First());
+        Assert.Equal("no-referrer", response.Headers.GetValues("Referrer-Policy").First());
+        Assert.Equal("DENY", response.Headers.GetValues("X-Frame-Options").First());
+        Assert.DoesNotContain(response.Headers, h => h.Key.StartsWith("Access-Control-", StringComparison.OrdinalIgnoreCase));
+    }
+}
