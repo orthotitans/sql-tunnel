@@ -1,11 +1,14 @@
 namespace SqlTunnel.Transport.Relay;
 
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using SqlTunnel.Core.Abstractions;
+using SqlTunnel.Core.Audit;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Core.Protocol;
+using SqlTunnel.Transport.Tls;
 
 public sealed record GatewayForwardingOptions
 {
@@ -18,6 +21,8 @@ public sealed record GatewayForwardingOptions
     public TimeSpan? SetupDeadlineOverride { get; init; }
 
     public TimeSpan? RequestDeadlineOverride { get; init; }
+
+    public IAuditSink? AuditSink { get; init; }
 }
 
 public sealed class GatewayForwardingEngine
@@ -30,6 +35,7 @@ public sealed class GatewayForwardingEngine
     private readonly BoundedDuplexRelay _relay;
     private readonly IClock _clock;
     private readonly ILogEventStore? _logStore;
+    private readonly IAuditSink? _auditSink;
     private readonly GatewayForwardingOptions _options;
 
     public GatewayForwardingEngine(
@@ -41,7 +47,8 @@ public sealed class GatewayForwardingEngine
         BoundedDuplexRelay relay,
         IClock? clock = null,
         ILogEventStore? logStore = null,
-        GatewayForwardingOptions? options = null)
+        GatewayForwardingOptions? options = null,
+        IAuditSink? auditSink = null)
     {
         ArgumentNullException.ThrowIfNull(policyStore);
         ArgumentNullException.ThrowIfNull(sessionRegistry);
@@ -59,6 +66,7 @@ public sealed class GatewayForwardingEngine
         _clock = clock ?? SystemClock.Instance;
         _logStore = logStore;
         _options = options ?? new GatewayForwardingOptions();
+        _auditSink = auditSink ?? _options.AuditSink;
     }
 
     public async Task HandleConnectionAsync(IAuthenticatedDuplex duplex, CancellationToken cancellationToken)
@@ -68,13 +76,27 @@ public sealed class GatewayForwardingEngine
         LimitsConfig? limits = _policyStore.CurrentConfig?.Limits;
         TimeSpan setupDeadline = _options.SetupDeadlineOverride
             ?? TimeSpan.FromSeconds(limits?.GatewaySetupSeconds ?? Stg1Constants.DefaultGatewaySetupSeconds);
+        if (duplex is TlsAuthenticatedDuplex tlsDuplex &&
+            tlsDuplex.HandshakeElapsed > TimeSpan.Zero &&
+            setupDeadline != Timeout.InfiniteTimeSpan)
+        {
+            setupDeadline -= tlsDuplex.HandshakeElapsed;
+        }
+
         TimeSpan requestDeadline = _options.RequestDeadlineOverride
             ?? TimeSpan.FromSeconds(limits?.RequestSeconds ?? Stg1Constants.DefaultRequestSeconds);
 
         using var setupCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (setupDeadline > TimeSpan.Zero && setupDeadline != Timeout.InfiniteTimeSpan)
+        if (setupDeadline != Timeout.InfiniteTimeSpan)
         {
-            setupCts.CancelAfter(setupDeadline);
+            if (setupDeadline <= TimeSpan.Zero)
+            {
+                setupCts.Cancel();
+            }
+            else
+            {
+                setupCts.CancelAfter(setupDeadline);
+            }
         }
 
         ISessionLease? sessionLease = null;
@@ -143,8 +165,9 @@ public sealed class GatewayForwardingEngine
                 activeLimits = policySnapshot?.Config.Limits ?? limits;
                 circuitBreakerEnabled = policySnapshot?.EffectiveFeatures.CircuitBreaker == true;
 
+                bool isRevokedPeer = normalizedFingerprint is not null && _policyStore.IsFingerprintRevoked(normalizedFingerprint);
                 if (normalizedFingerprint is null ||
-                    _policyStore.IsFingerprintRevoked(normalizedFingerprint) ||
+                    isRevokedPeer ||
                     !_policyStore.IsRouteEnabled(routeId) ||
                     !_policyStore.TryAuthorizeIdentity(normalizedFingerprint, routeId, out string? identityId) ||
                     !_policyStore.TryGetRouteTarget(routeId, out targetSnapshot) ||
@@ -152,6 +175,17 @@ public sealed class GatewayForwardingEngine
                 {
                     await TryWriteResponseAsync(duplex.Stream, (byte)Stg1Status.Denied, (byte)Stg1Reason.Denied, setupCts.Token).ConfigureAwait(false);
                     Log(LogSeverity.Warning, "GW_ROUTE_DENIED", "Gateway denied route authorization.", routeId, correlationId, ErrorCode.RouteDenied);
+                    await TryAuditAsync(
+                        correlationId,
+                        duplex.PeerIdentityId ?? normalizedFingerprint ?? "anonymous",
+                        isRevokedPeer ? AuditActions.CertificateRevoked : AuditActions.PolicyDenied,
+                        $"route:{routeId}",
+                        "denied",
+                        reservedPolicyGeneration,
+                        ErrorCode.RouteDenied,
+                        isRevokedPeer
+                            ? "Peer certificate fingerprint is revoked."
+                            : "Gateway denied route authorization.").ConfigureAwait(false);
                     return;
                 }
 
@@ -186,11 +220,35 @@ public sealed class GatewayForwardingEngine
                 }
             }
 
+            async Task RejectPolicyChangedAsync(bool revoked)
+            {
+                await TryWriteResponseAsync(duplex.Stream, (byte)Stg1Status.Denied, (byte)Stg1Reason.Denied, setupCts.Token).ConfigureAwait(false);
+                Log(LogSeverity.Warning, "GW_POLICY_CHANGED", "Gateway revoked session during target setup.", routeId, correlationId, ErrorCode.RouteDenied);
+                await TryAuditAsync(
+                    correlationId,
+                    duplex.PeerIdentityId ?? normalizedFingerprint,
+                    revoked ? AuditActions.CertificateRevoked : AuditActions.PolicyDenied,
+                    $"route:{routeId}",
+                    "revoked",
+                    reservedPolicyGeneration,
+                    ErrorCode.RouteDenied,
+                    "Gateway revoked session during target setup.").ConfigureAwait(false);
+            }
+
             // 3. Dial destination outside the policy barrier using validated IP literals.
             TargetDialResult dialResult;
             using (var dialCts = CancellationTokenSource.CreateLinkedTokenSource(setupCts.Token, sessionLease.SessionToken))
             {
-                dialResult = await _targetDialer.DialAsync(targetSnapshot, activeLimits, dialCts.Token).ConfigureAwait(false);
+                try
+                {
+                    dialResult = await _targetDialer.DialAsync(targetSnapshot, activeLimits, dialCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (sessionLease.SessionToken.IsCancellationRequested && !setupCts.IsCancellationRequested)
+                {
+                    bool revokedDuringDial = _policyStore.IsFingerprintRevoked(normalizedFingerprint);
+                    await RejectPolicyChangedAsync(revokedDuringDial).ConfigureAwait(false);
+                    return;
+                }
             }
 
             if (!dialResult.Succeeded || dialResult.Socket is null)
@@ -216,9 +274,10 @@ public sealed class GatewayForwardingEngine
             // 4. Reacquire policy barrier before ACK to ensure no security/revocation race occurred during dial.
             using (await _policyStore.AcquireReadBarrierAsync(setupCts.Token).ConfigureAwait(false))
             {
+                bool revokedDuringDial = _policyStore.IsFingerprintRevoked(normalizedFingerprint);
                 bool stillValid =
                     !sessionLease.SessionToken.IsCancellationRequested &&
-                    !_policyStore.IsFingerprintRevoked(normalizedFingerprint) &&
+                    !revokedDuringDial &&
                     _policyStore.IsRouteEnabled(routeId) &&
                     _policyStore.TryAuthorizeIdentity(normalizedFingerprint, routeId, out _) &&
                     !_sessionRegistry.IsRouteDraining(routeId, _clock.UtcNow) &&
@@ -226,8 +285,7 @@ public sealed class GatewayForwardingEngine
 
                 if (!stillValid)
                 {
-                    await TryWriteResponseAsync(duplex.Stream, (byte)Stg1Status.Denied, (byte)Stg1Reason.Denied, setupCts.Token).ConfigureAwait(false);
-                    Log(LogSeverity.Warning, "GW_POLICY_CHANGED", "Gateway revoked session during target setup.", routeId, correlationId, ErrorCode.RouteDenied);
+                    await RejectPolicyChangedAsync(revokedDuringDial).ConfigureAwait(false);
                     return;
                 }
 
@@ -246,6 +304,9 @@ public sealed class GatewayForwardingEngine
                 return;
             }
 
+            // Setup succeeded; release the pre-TLS pending slot upon entering relay.
+            (duplex as TlsAuthenticatedDuplex)?.ReleasePendingLease();
+
             // 6. Start active credential revalidation hook (60s default) alongside bounded duplex relay.
             using var relayMonitorCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, sessionLease.SessionToken);
             Task revalidationTask = RunActiveCredentialRevalidationAsync(
@@ -255,21 +316,27 @@ public sealed class GatewayForwardingEngine
                 sessionLease,
                 relayMonitorCts);
 
-            RelayOptions relayOptions = _options.RelayOptions ?? new RelayOptions
+            RelayResult relayResult;
+            try
             {
-                HalfCloseDrainTimeout = TimeSpan.FromSeconds(activeLimits?.HalfCloseDrainSeconds ?? Stg1Constants.DefaultHalfCloseDrainSeconds),
-                StopDrainTimeout = TimeSpan.FromSeconds(activeLimits?.StopDrainSeconds ?? Stg1Constants.DefaultStopDrainSeconds)
-            };
+                RelayOptions relayOptions = _options.RelayOptions ?? new RelayOptions
+                {
+                    HalfCloseDrainTimeout = TimeSpan.FromSeconds(activeLimits?.HalfCloseDrainSeconds ?? Stg1Constants.DefaultHalfCloseDrainSeconds),
+                    StopDrainTimeout = TimeSpan.FromSeconds(activeLimits?.StopDrainSeconds ?? Stg1Constants.DefaultStopDrainSeconds)
+                };
 
-            RelayResult relayResult = await _relay.RelayAsync(
-                duplex,
-                targetSocket,
-                sessionLease,
-                relayOptions,
-                cancellationToken).ConfigureAwait(false);
-
-            await relayMonitorCts.CancelAsync().ConfigureAwait(false);
-            await revalidationTask.ConfigureAwait(false);
+                relayResult = await _relay.RelayAsync(
+                    duplex,
+                    targetSocket,
+                    sessionLease,
+                    relayOptions,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                await relayMonitorCts.CancelAsync().ConfigureAwait(false);
+                await revalidationTask.ConfigureAwait(false);
+            }
 
             Log(
                 LogSeverity.Info,
@@ -333,13 +400,22 @@ public sealed class GatewayForwardingEngine
                         routeId,
                         sessionLease.CorrelationId,
                         ErrorCode.RouteDenied);
+                    await TryAuditAsync(
+                        sessionLease.CorrelationId,
+                        "system:revalidation",
+                        AuditActions.CertificateRevoked,
+                        $"session:{sessionLease.SessionId}:route:{routeId}",
+                        "revoked",
+                        _policyStore.CurrentConfig?.Revision,
+                        ErrorCode.RouteDenied,
+                        "Active credential revalidation failed; terminated active session.").ConfigureAwait(false);
                     await _sessionRegistry.TerminateSessionAsync(sessionLease.SessionId, "system:revalidation", CancellationToken.None).ConfigureAwait(false);
                     duplex.Abort();
                     break;
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or CryptographicException)
         {
         }
     }
@@ -385,5 +461,41 @@ public sealed class GatewayForwardingEngine
             routeId,
             correlationId,
             errorCode));
+    }
+
+    private async Task TryAuditAsync(
+        Guid correlationId,
+        string actorSid,
+        string action,
+        string target,
+        string outcome,
+        long? revision,
+        ErrorCode? errorCode,
+        string detail)
+    {
+        if (_auditSink is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _auditSink.WriteAsync(
+                new AuditEvent(
+                    Guid.NewGuid(),
+                    correlationId,
+                    _clock.UtcNow,
+                    actorSid,
+                    action,
+                    target,
+                    outcome,
+                    revision,
+                    errorCode,
+                    detail),
+                CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is AuditUnavailableException or IOException or ObjectDisposedException)
+        {
+        }
     }
 }

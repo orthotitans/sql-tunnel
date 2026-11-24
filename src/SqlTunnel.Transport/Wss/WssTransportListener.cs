@@ -27,6 +27,7 @@ public sealed class WssTransportListener : ITransportListener
     private Socket? _listenSocket;
     private CancellationTokenSource? _stopCts;
     private Task? _acceptLoopTask;
+    private int _stopped;
     private int _disposed;
 
     public WssTransportListener(
@@ -136,6 +137,7 @@ public sealed class WssTransportListener : ITransportListener
                 throw;
             }
 
+            _stopped = 0;
             _stopCts = new CancellationTokenSource();
             _acceptLoopTask = AcceptLoopAsync(_listenSocket, serverCert, onAccepted, _stopCts.Token);
         }
@@ -151,6 +153,7 @@ public sealed class WssTransportListener : ITransportListener
 
         lock (_lifecycleLock)
         {
+            _stopped = 1;
             acceptLoop = _acceptLoopTask;
             listenSocket = _listenSocket;
             stopCts = _stopCts;
@@ -161,29 +164,39 @@ public sealed class WssTransportListener : ITransportListener
             BoundEndpoint = null;
         }
 
-        if (stopCts is not null)
+        try
         {
-            await stopCts.CancelAsync().ConfigureAwait(false);
+            if (stopCts is not null)
+            {
+                await stopCts.CancelAsync().ConfigureAwait(false);
+            }
+
+            listenSocket?.Dispose();
+
+            if (acceptLoop is not null)
+            {
+                await acceptLoop.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (!_activeConnections.IsEmpty)
+            {
+                await Task.WhenAll(_activeConnections.Values).WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
-
-        listenSocket?.Dispose();
-
-        if (acceptLoop is not null)
+        finally
         {
-            await acceptLoop.WaitAsync(cancellationToken).ConfigureAwait(false);
+            stopCts?.Dispose();
         }
-
-        if (!_activeConnections.IsEmpty)
-        {
-            await Task.WhenAll(_activeConnections.Values).WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        stopCts?.Dispose();
     }
 
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        if (Volatile.Read(ref _stopped) != 0)
         {
             return;
         }
@@ -204,6 +217,8 @@ public sealed class WssTransportListener : ITransportListener
         Func<IAuthenticatedDuplex, CancellationToken, Task> onAccepted,
         CancellationToken stopToken)
     {
+        IClock clock = _options.Clock ?? SystemClock.Instance;
+
         while (!stopToken.IsCancellationRequested)
         {
             Socket clientSocket;
@@ -228,8 +243,64 @@ public sealed class WssTransportListener : ITransportListener
                 continue;
             }
 
+            long acceptedTimestamp = clock.GetTimestamp();
+
+            IPEndPoint? remoteEndPoint;
+            try
+            {
+                remoteEndPoint = clientSocket.RemoteEndPoint as IPEndPoint;
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+            {
+                SocketConfiguration.AbortSocket(clientSocket);
+                continue;
+            }
+
+            if (remoteEndPoint is null)
+            {
+                SocketConfiguration.AbortSocket(clientSocket);
+                continue;
+            }
+
+            IPAddress normalizedRemoteIp = SourceCidrFilter.NormalizeAddress(remoteEndPoint.Address);
+            if (!_cidrFilter.IsAllowed(normalizedRemoteIp))
+            {
+                _options.OnPreTlsRejected?.Invoke(normalizedRemoteIp);
+                SocketConfiguration.AbortSocket(clientSocket);
+                continue;
+            }
+
+            IDisposable? pendingLease = null;
+            if (_options.TryAdmitPendingConnection is not null)
+            {
+                try
+                {
+                    pendingLease = _options.TryAdmitPendingConnection(normalizedRemoteIp);
+                }
+                catch
+                {
+                    SocketConfiguration.AbortSocket(clientSocket);
+                    continue;
+                }
+
+                if (pendingLease is null)
+                {
+                    _options.OnPendingRejected?.Invoke(normalizedRemoteIp);
+                    SocketConfiguration.AbortSocket(clientSocket);
+                    continue;
+                }
+            }
+
             Guid connectionId = Guid.NewGuid();
-            Task connectionTask = HandleAcceptedSocketAsync(connectionId, clientSocket, serverCert, onAccepted, stopToken);
+            Task connectionTask = HandleAcceptedSocketAsync(
+                connectionId,
+                clientSocket,
+                serverCert,
+                onAccepted,
+                pendingLease,
+                clock,
+                acceptedTimestamp,
+                stopToken);
             _activeConnections[connectionId] = connectionTask;
             _ = connectionTask.ContinueWith(
                 static (t, state) =>
@@ -241,6 +312,10 @@ public sealed class WssTransportListener : ITransportListener
                 CancellationToken.None,
                 TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
+            if (connectionTask.IsCompleted)
+            {
+                _activeConnections.TryRemove(connectionId, out _);
+            }
         }
     }
 
@@ -249,27 +324,17 @@ public sealed class WssTransportListener : ITransportListener
         Socket clientSocket,
         X509Certificate2 serverCert,
         Func<IAuthenticatedDuplex, CancellationToken, Task> onAccepted,
+        IDisposable? pendingLease,
+        IClock clock,
+        long acceptedTimestamp,
         CancellationToken stopToken)
     {
         TlsAuthenticatedDuplex? duplex = null;
         TlsHandshakeHelper.TlsSessionResult? session = null;
         WebSocket? webSocket = null;
+        bool ownershipTransferred = false;
         try
         {
-            if (clientSocket.RemoteEndPoint is not IPEndPoint remoteEndPoint)
-            {
-                SocketConfiguration.AbortSocket(clientSocket);
-                return;
-            }
-
-            IPAddress normalizedRemoteIp = SourceCidrFilter.NormalizeAddress(remoteEndPoint.Address);
-            if (!_cidrFilter.IsAllowed(normalizedRemoteIp))
-            {
-                _options.OnPreTlsRejected?.Invoke(normalizedRemoteIp);
-                SocketConfiguration.AbortSocket(clientSocket);
-                return;
-            }
-
             session = await TlsHandshakeHelper.AuthenticateServerAsync(
                 clientSocket,
                 serverCert,
@@ -288,6 +353,7 @@ public sealed class WssTransportListener : ITransportListener
                 stopToken).ConfigureAwait(false);
 
             var frameStream = new WssBinaryFrameStream(webSocket, session.SslStream);
+            TimeSpan handshakeElapsed = clock.GetElapsedTime(acceptedTimestamp);
             duplex = new TlsAuthenticatedDuplex(
                 connectionId,
                 clientSocket,
@@ -299,7 +365,10 @@ public sealed class WssTransportListener : ITransportListener
                 TransportKind.WebSocket,
                 session.NegotiatedProtocol,
                 Stg1Constants.WebSocketSubprotocol,
-                frameStream.CompleteWritesAsync);
+                frameStream.CompleteWritesAsync,
+                pendingLease,
+                handshakeElapsed);
+            ownershipTransferred = true;
 
             await onAccepted(duplex, stopToken).ConfigureAwait(false);
         }
@@ -319,6 +388,13 @@ public sealed class WssTransportListener : ITransportListener
                 }
 
                 clientSocket.Dispose();
+            }
+        }
+        finally
+        {
+            if (!ownershipTransferred)
+            {
+                pendingLease?.Dispose();
             }
         }
     }

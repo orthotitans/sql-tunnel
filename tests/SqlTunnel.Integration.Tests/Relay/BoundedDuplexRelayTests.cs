@@ -287,6 +287,53 @@ public sealed class BoundedDuplexRelayTests
         }
     }
 
+    [Fact]
+    public async Task Stg1WireCodec_PartialStg2HeaderWithoutLength_FailsImmediatelyWith4_9()
+    {
+        await using var blockingStream = new PartialHeaderBlockingStream("STG2"u8.ToArray());
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+
+        Stg1ReadResult result = await Stg1WireCodec.ReadRequestAsync(blockingStream, timeoutCts.Token);
+        Assert.Equal(Stg1ReadOutcome.Invalid, result.Outcome);
+        Assert.Equal((byte)Stg1Status.ProtocolError, result.FailureStatus);
+        Assert.Equal((byte)Stg1Reason.UnsupportedVersion, result.FailureReason);
+        Assert.Equal(ErrorCode.ProtocolUnsupported, result.ErrorCode);
+    }
+
+    [Fact]
+    public async Task Relay_RapidCompletionDuringDrainArming_DoesNotThrowObjectDisposed()
+    {
+        for (int i = 0; i < 20; i++)
+        {
+            (SocketAuthenticatedDuplex c, SocketAuthenticatedDuplex l) = await SocketAuthenticatedDuplex.CreateConnectedPairAsync();
+            (SocketAuthenticatedDuplex r, SocketAuthenticatedDuplex s) = await SocketAuthenticatedDuplex.CreateConnectedPairAsync();
+            await using (c)
+            await using (l)
+            await using (r)
+            await using (s)
+            {
+                using var stopCts = new CancellationTokenSource();
+                var relay = new BoundedDuplexRelay();
+                Task<RelayResult> relayTask = relay.RelayAsync(
+                    RelayEndpoint.FromDuplex(l),
+                    RelayEndpoint.FromDuplex(r),
+                    options: new RelayOptions
+                    {
+                        HalfCloseDrainTimeout = TimeSpan.FromMilliseconds(5),
+                        StopDrainTimeout = TimeSpan.FromMilliseconds(5)
+                    },
+                    cancellationToken: stopCts.Token);
+
+                await c.CompleteWritesAsync(CancellationToken.None);
+                await s.CompleteWritesAsync(CancellationToken.None);
+                await stopCts.CancelAsync();
+
+                RelayResult result = await relayTask.WaitAsync(TimeSpan.FromSeconds(3));
+                Assert.Null(result.Fault);
+            }
+        }
+    }
+
     private static async Task CopyStreamExactAsync(Stream source, Stream destination)
     {
         byte[] buffer = new byte[16 * 1024];
@@ -323,6 +370,39 @@ public sealed class BoundedDuplexRelayTests
             payload.AsSpan(_offset, count).CopyTo(buffer.Span);
             _offset += count;
             return ValueTask.FromResult(count);
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) =>
+            ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class PartialHeaderBlockingStream(byte[] initialBytes) : Stream
+    {
+        private int _sent;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_sent < initialBytes.Length)
+            {
+                int count = Math.Min(buffer.Length, initialBytes.Length - _sent);
+                initialBytes.AsSpan(_sent, count).CopyTo(buffer.Span);
+                _sent += count;
+                return count;
+            }
+
+            await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+            return 0;
         }
 
         public override int Read(byte[] buffer, int offset, int count) =>

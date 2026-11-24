@@ -1,5 +1,6 @@
 namespace SqlTunnel.Transport.Relay;
 
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Text;
 using SqlTunnel.Core.Errors;
@@ -37,7 +38,7 @@ public static class Stg1WireCodec
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(routeId);
 
-        if (!Stg1Constants.RouteIdRegex().IsMatch(routeId))
+        if (!IsValidRouteIdChars(routeId.AsSpan()))
         {
             throw new ArgumentException("Route ID does not satisfy STG1 ASCII constraints.", nameof(routeId));
         }
@@ -91,85 +92,82 @@ public static class Stg1WireCodec
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        byte[] header = new byte[Stg1Constants.MagicLength + Stg1Constants.RouteIdLengthFieldSize];
-        int headerRead = await ReadAtMostAsync(stream, header, cancellationToken).ConfigureAwait(false);
-        if (headerRead == 0)
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(Stg1Constants.MaxRequestLength);
+        try
         {
-            return Stg1ReadResult.Eof();
-        }
+            // 1. Read 4-byte magic first so unsupported versions (e.g. STG2) fail immediately with 4/9.
+            int magicRead = await ReadAtMostAsync(stream, buffer.AsMemory(0, Stg1Constants.MagicLength), cancellationToken).ConfigureAwait(false);
+            if (magicRead == 0)
+            {
+                return Stg1ReadResult.Eof();
+            }
 
-        if (headerRead < header.Length)
-        {
-            // Check if the partial header already indicates an unsupported version (e.g. STG2).
-            if (headerRead >= Stg1Constants.MagicLength &&
-                header[0] == (byte)'S' &&
-                header[1] == (byte)'T' &&
-                header[2] == (byte)'G' &&
-                header[3] != (byte)'1')
+            if (magicRead < Stg1Constants.MagicLength)
+            {
+                return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
+            }
+
+            if (buffer[0] != (byte)'S' || buffer[1] != (byte)'T' || buffer[2] != (byte)'G')
+            {
+                return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
+            }
+
+            if (buffer[3] != (byte)'1')
             {
                 return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.UnsupportedVersion, ErrorCode.ProtocolUnsupported);
             }
 
-            return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
-        }
-
-        if (header[0] != (byte)'S' || header[1] != (byte)'T' || header[2] != (byte)'G')
-        {
-            return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
-        }
-
-        if (header[3] != (byte)'1')
-        {
-            return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.UnsupportedVersion, ErrorCode.ProtocolUnsupported);
-        }
-
-        ushort routeIdLength = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(Stg1Constants.MagicLength, Stg1Constants.RouteIdLengthFieldSize));
-        if (routeIdLength is < Stg1Constants.MinRouteIdLength or > Stg1Constants.MaxRouteIdLength)
-        {
-            return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
-        }
-
-        int remainderLength = routeIdLength + Stg1Constants.CorrelationIdLength;
-        byte[] remainder = new byte[remainderLength];
-        int remainderRead = await ReadAtMostAsync(stream, remainder, cancellationToken).ConfigureAwait(false);
-        if (remainderRead < remainderLength)
-        {
-            return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
-        }
-
-        ReadOnlySpan<byte> routeBytes = remainder.AsSpan(0, routeIdLength);
-        for (int i = 0; i < routeBytes.Length; i++)
-        {
-            if (routeBytes[i] > 0x7F)
+            // 2. Read 2-byte big-endian route ID length.
+            int lengthRead = await ReadAtMostAsync(stream, buffer.AsMemory(0, Stg1Constants.RouteIdLengthFieldSize), cancellationToken).ConfigureAwait(false);
+            if (lengthRead < Stg1Constants.RouteIdLengthFieldSize)
             {
                 return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
             }
-        }
 
-        string routeId = Encoding.ASCII.GetString(routeBytes);
-        if (!Stg1Constants.RouteIdRegex().IsMatch(routeId))
-        {
-            return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
-        }
-
-        ReadOnlySpan<byte> correlationBytes = remainder.AsSpan(routeIdLength, Stg1Constants.CorrelationIdLength);
-        bool allZero = true;
-        for (int i = 0; i < correlationBytes.Length; i++)
-        {
-            if (correlationBytes[i] != 0)
+            ushort routeIdLength = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(0, Stg1Constants.RouteIdLengthFieldSize));
+            if (routeIdLength is < Stg1Constants.MinRouteIdLength or > Stg1Constants.MaxRouteIdLength)
             {
-                allZero = false;
-                break;
+                return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
             }
-        }
 
-        if (allZero)
+            // 3. Read exact route ID + 16-byte correlation ID.
+            int remainderLength = routeIdLength + Stg1Constants.CorrelationIdLength;
+            int remainderRead = await ReadAtMostAsync(stream, buffer.AsMemory(0, remainderLength), cancellationToken).ConfigureAwait(false);
+            if (remainderRead < remainderLength)
+            {
+                return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
+            }
+
+            ReadOnlySpan<byte> routeBytes = buffer.AsSpan(0, routeIdLength);
+            if (!IsValidRouteIdBytes(routeBytes))
+            {
+                return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
+            }
+
+            ReadOnlySpan<byte> correlationBytes = buffer.AsSpan(routeIdLength, Stg1Constants.CorrelationIdLength);
+            bool allZero = true;
+            for (int i = 0; i < correlationBytes.Length; i++)
+            {
+                if (correlationBytes[i] != 0)
+                {
+                    allZero = false;
+                    break;
+                }
+            }
+
+            if (allZero)
+            {
+                return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
+            }
+
+            string routeId = Encoding.ASCII.GetString(routeBytes);
+            var correlationId = new Guid(correlationBytes, bigEndian: true);
+            return Stg1ReadResult.Ok(new Stg1ParsedRequest(routeId, correlationId));
+        }
+        finally
         {
-            return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
-
-        var correlationId = new Guid(correlationBytes, bigEndian: true);
-        return Stg1ReadResult.Ok(new Stg1ParsedRequest(routeId, correlationId));
     }
 
     public static async ValueTask<(bool Success, byte Status, byte Reason)> ReadResponseAsync(
@@ -179,7 +177,7 @@ public static class Stg1WireCodec
         ArgumentNullException.ThrowIfNull(stream);
 
         byte[] response = new byte[Stg1Constants.ResponseLength];
-        int read = await ReadAtMostAsync(stream, response, cancellationToken).ConfigureAwait(false);
+        int read = await ReadAtMostAsync(stream, response.AsMemory(), cancellationToken).ConfigureAwait(false);
         if (read < Stg1Constants.ResponseLength)
         {
             return (false, (byte)Stg1Status.ProtocolError, (byte)Stg1Reason.Malformed);
@@ -188,12 +186,12 @@ public static class Stg1WireCodec
         return (true, response[0], response[1]);
     }
 
-    private static async ValueTask<int> ReadAtMostAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken)
+    private static async ValueTask<int> ReadAtMostAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
     {
         int totalRead = 0;
         while (totalRead < buffer.Length)
         {
-            int read = await stream.ReadAsync(buffer.AsMemory(totalRead, buffer.Length - totalRead), cancellationToken).ConfigureAwait(false);
+            int read = await stream.ReadAsync(buffer.Slice(totalRead), cancellationToken).ConfigureAwait(false);
             if (read == 0)
             {
                 break;
@@ -203,5 +201,55 @@ public static class Stg1WireCodec
         }
 
         return totalRead;
+    }
+
+    private static bool IsValidRouteIdChars(ReadOnlySpan<char> chars)
+    {
+        if (chars.Length is < Stg1Constants.MinRouteIdLength or > Stg1Constants.MaxRouteIdLength)
+        {
+            return false;
+        }
+
+        char first = chars[0];
+        if (first is not ((>= 'a' and <= 'z') or (>= '0' and <= '9')))
+        {
+            return false;
+        }
+
+        for (int i = 1; i < chars.Length; i++)
+        {
+            char c = chars[i];
+            if (c is not ((>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '-'))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsValidRouteIdBytes(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length is < Stg1Constants.MinRouteIdLength or > Stg1Constants.MaxRouteIdLength)
+        {
+            return false;
+        }
+
+        byte first = bytes[0];
+        if (first is not ((>= (byte)'a' and <= (byte)'z') or (>= (byte)'0' and <= (byte)'9')))
+        {
+            return false;
+        }
+
+        for (int i = 1; i < bytes.Length; i++)
+        {
+            byte b = bytes[i];
+            if (b is not ((>= (byte)'a' and <= (byte)'z') or (>= (byte)'0' and <= (byte)'9') or (byte)'_' or (byte)'-'))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }

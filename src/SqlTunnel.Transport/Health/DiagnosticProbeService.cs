@@ -10,7 +10,9 @@ using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Core.Protocol;
+using SqlTunnel.Transport.Protocol;
 using SqlTunnel.Transport.Relay;
+using SqlTunnel.Transport.Tls;
 
 public sealed class DiagnosticProbeException : Exception
 {
@@ -112,9 +114,10 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
             }
 
             _lastProbeByRoute[routeId] = now;
-            Task<DiagnosticResult> probeTask = ExecuteProbeAndCleanupAsync(config, routeId, effectiveCorrelationId, cancellationToken);
-            _inFlightProbes[routeId] = probeTask;
-            return probeTask;
+            var tcs = new TaskCompletionSource<DiagnosticResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _inFlightProbes[routeId] = tcs.Task;
+            _ = ExecuteProbeAndCleanupAsync(config, routeId, effectiveCorrelationId, tcs, cancellationToken);
+            return tcs.Task;
         }
     }
 
@@ -193,7 +196,16 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
                 await ProbeRouteAsync(id, Guid.NewGuid(), cancellationToken).ConfigureAwait(false);
                 executed++;
             }
-            catch (DiagnosticProbeException ex) when (ex.ErrorCode is ErrorCode.RateLimited or ErrorCode.RouteDenied or ErrorCode.NotFound)
+            catch (DiagnosticProbeException)
+            {
+            }
+            catch (TransportException)
+            {
+            }
+            catch (Stg1ProtocolException)
+            {
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
             }
         }
@@ -211,10 +223,11 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
         await StopPeriodicProbingAsync().ConfigureAwait(false);
     }
 
-    private async Task<DiagnosticResult> ExecuteProbeAndCleanupAsync(
+    private async Task ExecuteProbeAndCleanupAsync(
         TunnelConfig config,
         string routeId,
         Guid correlationId,
+        TaskCompletionSource<DiagnosticResult> tcs,
         CancellationToken cancellationToken)
     {
         try
@@ -225,16 +238,25 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
                 timeoutCts.CancelAfter(_options.ProbeTimeout);
             }
 
-            return config switch
+            DiagnosticResult result = config switch
             {
                 GatewayConfig gw => await ProbeGatewayRouteAsync(gw, routeId, correlationId, timeoutCts.Token).ConfigureAwait(false),
                 ClientConfig cl => await ProbeClientMappingAsync(cl, routeId, correlationId, timeoutCts.Token).ConfigureAwait(false),
                 _ => throw new DiagnosticProbeException(ErrorCode.InvalidConfig, correlationId, "Unsupported configuration role.")
             };
+
+            _inFlightProbes.TryRemove(routeId, out _);
+            tcs.TrySetResult(result);
         }
-        finally
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
         {
             _inFlightProbes.TryRemove(routeId, out _);
+            tcs.TrySetCanceled(ex.CancellationToken);
+        }
+        catch (Exception ex)
+        {
+            _inFlightProbes.TryRemove(routeId, out _);
+            tcs.TrySetException(ex);
         }
     }
 
@@ -425,24 +447,46 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
         {
             if (IPAddress.TryParse(profile.Host.Trim(), out IPAddress? literal))
             {
-                resolvedGatewayIp = literal;
+                IPAddress normalizedLiteral = SourceCidrFilter.NormalizeAddress(literal);
+                if (normalizedLiteral.AddressFamily == AddressFamily.InterNetworkV6 && !config.Features.Ipv6)
+                {
+                    long failMs = ToDurationMs(_clock.GetElapsedTime(s2Start));
+                    stages.Add(new DiagnosticStageResult(DiagnosticStageId.GatewayTcp, DiagnosticStageState.Failed, failMs, ErrorCode.FeatureDisabled, "IPv6 gateway endpoint is disabled because features.ipv6 is false."));
+                    AddSkippedStages(stages, DiagnosticStageId.Tls);
+                    _routeRegistry.UpdateReachability(mappingId, ReachabilityState.Unavailable, ReachabilitySource.Probe, _clock.UtcNow, ErrorCode.FeatureDisabled);
+                    return new DiagnosticResult(correlationId, mappingId, _clock.UtcNow, stages);
+                }
+
+                resolvedGatewayIp = normalizedLiteral;
             }
             else
             {
                 IPAddress[] addrs = await _dnsResolver.ResolveAsync(profile.Host.Trim().ToLowerInvariant(), cancellationToken).ConfigureAwait(false);
-                if (addrs.Length == 0)
+                for (int i = 0; i < addrs.Length; i++)
+                {
+                    IPAddress candidate = SourceCidrFilter.NormalizeAddress(addrs[i]);
+                    if (candidate.AddressFamily == AddressFamily.InterNetwork ||
+                        (config.Features.Ipv6 && candidate.AddressFamily == AddressFamily.InterNetworkV6))
+                    {
+                        resolvedGatewayIp = candidate;
+                        break;
+                    }
+                }
+
+                if (resolvedGatewayIp is null)
                 {
                     long failMs = ToDurationMs(_clock.GetElapsedTime(s2Start));
-                    stages.Add(new DiagnosticStageResult(DiagnosticStageId.GatewayTcp, DiagnosticStageState.Failed, failMs, ErrorCode.GatewayUnreachable, "Gateway DNS resolution returned no addresses."));
+                    string detail = addrs.Length == 0
+                        ? "Gateway DNS resolution returned no addresses."
+                        : "Gateway DNS resolution returned no permitted addresses.";
+                    stages.Add(new DiagnosticStageResult(DiagnosticStageId.GatewayTcp, DiagnosticStageState.Failed, failMs, ErrorCode.GatewayUnreachable, detail));
                     AddSkippedStages(stages, DiagnosticStageId.Tls);
                     _routeRegistry.UpdateReachability(mappingId, ReachabilityState.Unavailable, ReachabilitySource.Probe, _clock.UtcNow, ErrorCode.GatewayUnreachable);
                     return new DiagnosticResult(correlationId, mappingId, _clock.UtcNow, stages);
                 }
-
-                resolvedGatewayIp = addrs[0];
             }
         }
-        catch (SocketException)
+        catch (Exception ex) when (ex is SocketException or OperationCanceledException or TimeoutException)
         {
             long failMs = ToDurationMs(_clock.GetElapsedTime(s2Start));
             stages.Add(new DiagnosticStageResult(DiagnosticStageId.GatewayTcp, DiagnosticStageState.Failed, failMs, ErrorCode.GatewayUnreachable, "Gateway DNS resolution failed."));
@@ -458,6 +502,33 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
             long connectMs = ToDurationMs(_clock.GetElapsedTime(s2Start));
             stages.Add(new DiagnosticStageResult(DiagnosticStageId.GatewayTcp, DiagnosticStageState.Passed, connectMs, null, "Gateway TCP endpoint reachable."));
             stages.Add(new DiagnosticStageResult(DiagnosticStageId.Tls, DiagnosticStageState.Passed, 0, null, "TLS/mTLS handshake and ALPN succeeded."));
+        }
+        catch (TransportException ex)
+        {
+            long failMs = ToDurationMs(_clock.GetElapsedTime(s2Start));
+            if (ex.ErrorCode is ErrorCode.TlsValidationFailed or ErrorCode.ProtocolInvalid or ErrorCode.ProtocolUnsupported or ErrorCode.OriginDenied)
+            {
+                stages.Add(new DiagnosticStageResult(DiagnosticStageId.GatewayTcp, DiagnosticStageState.Passed, failMs, null, "Gateway TCP endpoint reachable."));
+                stages.Add(new DiagnosticStageResult(DiagnosticStageId.Tls, DiagnosticStageState.Failed, 0, ex.ErrorCode, ex.Message));
+                AddSkippedStages(stages, DiagnosticStageId.Authorization);
+            }
+            else
+            {
+                stages.Add(new DiagnosticStageResult(DiagnosticStageId.GatewayTcp, DiagnosticStageState.Failed, failMs, ex.ErrorCode, ex.Message));
+                AddSkippedStages(stages, DiagnosticStageId.Tls);
+            }
+
+            _routeRegistry.UpdateReachability(mappingId, ReachabilityState.Unavailable, ReachabilitySource.Probe, _clock.UtcNow, ex.ErrorCode);
+            return new DiagnosticResult(correlationId, mappingId, _clock.UtcNow, stages);
+        }
+        catch (Stg1ProtocolException ex)
+        {
+            long failMs = ToDurationMs(_clock.GetElapsedTime(s2Start));
+            stages.Add(new DiagnosticStageResult(DiagnosticStageId.GatewayTcp, DiagnosticStageState.Passed, failMs, null, "Gateway TCP endpoint reachable."));
+            stages.Add(new DiagnosticStageResult(DiagnosticStageId.Tls, DiagnosticStageState.Failed, 0, ex.ErrorCode, ex.Message));
+            AddSkippedStages(stages, DiagnosticStageId.Authorization);
+            _routeRegistry.UpdateReachability(mappingId, ReachabilityState.Unavailable, ReachabilitySource.Probe, _clock.UtcNow, ex.ErrorCode);
+            return new DiagnosticResult(correlationId, mappingId, _clock.UtcNow, stages);
         }
         catch (Exception ex) when (ex is AuthenticationException or CryptographicException)
         {
@@ -478,9 +549,9 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
         }
 
         // Stage 4..6: Send STG1 probe and infer gateway stages from response, then close cleanly without SQL bytes.
+        long s4Start = _clock.GetTimestamp();
         try
         {
-            long s4Start = _clock.GetTimestamp();
             byte[] requestBytes = Stg1WireCodec.EncodeRequest(mapping.RouteId, correlationId);
             await duplex.Stream.WriteAsync(requestBytes, cancellationToken).ConfigureAwait(false);
             await duplex.Stream.FlushAsync(cancellationToken).ConfigureAwait(false);
@@ -559,6 +630,30 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
 
             return new DiagnosticResult(correlationId, mappingId, _clock.UtcNow, stages);
         }
+        catch (Stg1ProtocolException ex)
+        {
+            long failMs = ToDurationMs(_clock.GetElapsedTime(s4Start));
+            stages.Add(new DiagnosticStageResult(DiagnosticStageId.Authorization, DiagnosticStageState.Failed, failMs, ex.ErrorCode, ex.Message));
+            AddSkippedStages(stages, DiagnosticStageId.DestinationDns);
+            _routeRegistry.UpdateReachability(mappingId, ReachabilityState.Unavailable, ReachabilitySource.Probe, _clock.UtcNow, ex.ErrorCode);
+            return new DiagnosticResult(correlationId, mappingId, _clock.UtcNow, stages);
+        }
+        catch (TransportException ex)
+        {
+            long failMs = ToDurationMs(_clock.GetElapsedTime(s4Start));
+            stages.Add(new DiagnosticStageResult(DiagnosticStageId.Authorization, DiagnosticStageState.Failed, failMs, ex.ErrorCode, ex.Message));
+            AddSkippedStages(stages, DiagnosticStageId.DestinationDns);
+            _routeRegistry.UpdateReachability(mappingId, ReachabilityState.Unavailable, ReachabilitySource.Probe, _clock.UtcNow, ex.ErrorCode);
+            return new DiagnosticResult(correlationId, mappingId, _clock.UtcNow, stages);
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or TimeoutException or OperationCanceledException)
+        {
+            long failMs = ToDurationMs(_clock.GetElapsedTime(s4Start));
+            stages.Add(new DiagnosticStageResult(DiagnosticStageId.Authorization, DiagnosticStageState.Failed, failMs, ErrorCode.ProtocolInvalid, "Gateway connection failed during STG1 probe."));
+            AddSkippedStages(stages, DiagnosticStageId.DestinationDns);
+            _routeRegistry.UpdateReachability(mappingId, ReachabilityState.Unavailable, ReachabilitySource.Probe, _clock.UtcNow, ErrorCode.ProtocolInvalid);
+            return new DiagnosticResult(correlationId, mappingId, _clock.UtcNow, stages);
+        }
         finally
         {
             await duplex.DisposeAsync().ConfigureAwait(false);
@@ -609,7 +704,18 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
                 break;
             }
 
-            await RunPeriodicProbeCycleAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await RunPeriodicProbeCycleAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception)
+            {
+                // Keep periodic probe loop alive across unexpected transient probe failures.
+            }
         }
     }
 

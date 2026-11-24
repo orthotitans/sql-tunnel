@@ -320,6 +320,41 @@ public sealed class InMemorySslAndWssTests
         await serverPipe.DisposeAsync();
     }
 
+    [Fact]
+    public async Task WssHttpUpgrade_ConnectClientWebSocketAsync_BracketsIpv6LiteralHostHeader()
+    {
+        (Stream clientPipe, Stream serverPipe) = ConnectedDuplexStream.CreatePair();
+
+        Task<WebSocket> clientTask = WssHttpUpgrade.ConnectClientWebSocketAsync(
+            clientPipe,
+            "::1",
+            7443,
+            Stg1Constants.WebSocketPath,
+            TimeSpan.FromSeconds(3),
+            CancellationToken.None);
+
+        byte[] buf = new byte[2048];
+        int total = 0;
+        string requestText = string.Empty;
+        while (!requestText.Contains("\r\n\r\n", StringComparison.Ordinal))
+        {
+            int read = await serverPipe.ReadAsync(buf.AsMemory(total));
+            Assert.True(read > 0);
+            total += read;
+            requestText = Encoding.ASCII.GetString(buf, 0, total);
+        }
+
+        Assert.Contains("Host: [::1]:7443\r\n", requestText, StringComparison.Ordinal);
+
+        await serverPipe.WriteAsync("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray());
+        await serverPipe.FlushAsync();
+
+        await Assert.ThrowsAsync<TransportException>(() => clientTask);
+
+        await clientPipe.DisposeAsync();
+        await serverPipe.DisposeAsync();
+    }
+
     private sealed class ConnectedDuplexStream : Stream
     {
         private readonly PipeReader _reader;

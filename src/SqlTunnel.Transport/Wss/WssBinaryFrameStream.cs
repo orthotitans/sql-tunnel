@@ -8,15 +8,18 @@ using SqlTunnel.Transport.Protocol;
 
 public sealed class WssBinaryFrameStream : Stream
 {
+    private const int MaxReceiveBufferLength = Stg1Constants.WssMaxFrameLength + 1;
+
     private readonly WebSocket _webSocket;
     private readonly Stream? _underlyingStream;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
-    private readonly byte[] _receiveBuffer = new byte[Stg1Constants.WssMaxFrameLength + 1];
+    private byte[]? _receiveBuffer = ArrayPool<byte>.Shared.Rent(MaxReceiveBufferLength);
 
     private int _readOffset;
     private int _readCount;
     private bool _remoteFinReceived;
     private bool _localFinSent;
+    private int _readInProgress;
     private int _disposed;
 
     public WssBinaryFrameStream(WebSocket webSocket, Stream? underlyingStream = null)
@@ -66,131 +69,144 @@ public sealed class WssBinaryFrameStream : Stream
         Memory<byte> buffer,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (buffer.IsEmpty)
+        Interlocked.Exchange(ref _readInProgress, 1);
+        try
         {
-            return 0;
-        }
-
-        if (_readCount > 0)
-        {
-            return CopyBufferedBytes(buffer.Span);
-        }
-
-        if (_remoteFinReceived &&
-            _webSocket.State is WebSocketState.CloseReceived or WebSocketState.Closed or WebSocketState.Aborted)
-        {
-            return 0;
-        }
-
-        int totalReceived = 0;
-        while (true)
-        {
-            int remainingCapacity = _receiveBuffer.Length - totalReceived;
-            if (remainingCapacity <= 0)
+            byte[]? receiveBuffer = Volatile.Read(ref _receiveBuffer);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0 || receiveBuffer is null, this);
+            if (buffer.IsEmpty)
             {
-                await AbortOnProtocolViolationAsync().ConfigureAwait(false);
-                throw new Stg1ProtocolException(
-                    ErrorCode.ProtocolInvalid,
-                    $"WSS frame exceeded maximum allowed size of {Stg1Constants.WssMaxFrameLength} bytes.");
+                return 0;
             }
 
-            ValueWebSocketReceiveResult result;
-            try
+            if (_readCount > 0)
             {
-                result = await _webSocket.ReceiveAsync(
-                    _receiveBuffer.AsMemory(totalReceived, remainingCapacity),
-                    cancellationToken).ConfigureAwait(false);
-            }
-            catch (WebSocketException ex)
-            {
-                throw new IOException($"WebSocket receive failed: {ex.Message}", ex);
+                return CopyBufferedBytes(receiveBuffer, buffer.Span);
             }
 
-            if (result.MessageType == WebSocketMessageType.Close)
+            if (_remoteFinReceived &&
+                _webSocket.State is WebSocketState.CloseReceived or WebSocketState.Closed or WebSocketState.Aborted)
             {
-                if (_remoteFinReceived && totalReceived == 0)
+                return 0;
+            }
+
+            int totalReceived = 0;
+            while (true)
+            {
+                int remainingCapacity = MaxReceiveBufferLength - totalReceived;
+                if (remainingCapacity <= 0)
                 {
-                    return 0;
+                    await AbortOnProtocolViolationAsync().ConfigureAwait(false);
+                    throw new Stg1ProtocolException(
+                        ErrorCode.ProtocolInvalid,
+                        $"WSS frame exceeded maximum allowed size of {Stg1Constants.WssMaxFrameLength} bytes.");
                 }
 
-                throw new IOException("WebSocket closed before WSS FIN frame was received.");
+                ValueWebSocketReceiveResult result;
+                try
+                {
+                    result = await _webSocket.ReceiveAsync(
+                        receiveBuffer.AsMemory(totalReceived, remainingCapacity),
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (WebSocketException ex)
+                {
+                    throw new IOException($"WebSocket receive failed: {ex.Message}", ex);
+                }
+
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    if (_remoteFinReceived && totalReceived == 0)
+                    {
+                        return 0;
+                    }
+
+                    throw new IOException("WebSocket closed before WSS FIN frame was received.");
+                }
+
+                if (result.MessageType != WebSocketMessageType.Binary)
+                {
+                    await AbortOnProtocolViolationAsync().ConfigureAwait(false);
+                    throw new Stg1ProtocolException(
+                        ErrorCode.ProtocolInvalid,
+                        $"Unexpected WebSocket message type '{result.MessageType}'; only Binary frames are allowed.");
+                }
+
+                totalReceived += result.Count;
+                if (totalReceived > Stg1Constants.WssMaxFrameLength)
+                {
+                    await AbortOnProtocolViolationAsync().ConfigureAwait(false);
+                    throw new Stg1ProtocolException(
+                        ErrorCode.ProtocolInvalid,
+                        $"WSS frame exceeded maximum allowed size of {Stg1Constants.WssMaxFrameLength} bytes.");
+                }
+
+                if (result.EndOfMessage)
+                {
+                    break;
+                }
             }
 
-            if (result.MessageType != WebSocketMessageType.Binary)
+            if (_remoteFinReceived)
             {
                 await AbortOnProtocolViolationAsync().ConfigureAwait(false);
                 throw new Stg1ProtocolException(
                     ErrorCode.ProtocolInvalid,
-                    $"Unexpected WebSocket message type '{result.MessageType}'; only Binary frames are allowed.");
+                    "Received WSS frame after peer FIN frame.");
             }
 
-            totalReceived += result.Count;
-            if (totalReceived > Stg1Constants.WssMaxFrameLength)
+            if (totalReceived == 0)
             {
                 await AbortOnProtocolViolationAsync().ConfigureAwait(false);
                 throw new Stg1ProtocolException(
                     ErrorCode.ProtocolInvalid,
-                    $"WSS frame exceeded maximum allowed size of {Stg1Constants.WssMaxFrameLength} bytes.");
+                    "Received empty WSS binary message without frame opcode.");
             }
 
-            if (result.EndOfMessage)
+            byte opcode = receiveBuffer[0];
+            if (opcode == Stg1Constants.WssFinFrameType)
             {
-                break;
-            }
-        }
+                if (totalReceived != 1)
+                {
+                    await AbortOnProtocolViolationAsync().ConfigureAwait(false);
+                    throw new Stg1ProtocolException(
+                        ErrorCode.ProtocolInvalid,
+                        $"WSS FIN frame must have 0 payload bytes, got {totalReceived - 1}.");
+                }
 
-        if (_remoteFinReceived)
-        {
+                _remoteFinReceived = true;
+                return 0;
+            }
+
+            if (opcode == Stg1Constants.WssDataFrameType)
+            {
+                int payloadLength = totalReceived - 1;
+                if (payloadLength is < 1 or > Stg1Constants.WssMaxDataPayloadBytes)
+                {
+                    await AbortOnProtocolViolationAsync().ConfigureAwait(false);
+                    throw new Stg1ProtocolException(
+                        ErrorCode.ProtocolInvalid,
+                        $"WSS DATA frame payload length {payloadLength} must be 1..{Stg1Constants.WssMaxDataPayloadBytes}.");
+                }
+
+                _readOffset = 1;
+                _readCount = payloadLength;
+                return CopyBufferedBytes(receiveBuffer, buffer.Span);
+            }
+
             await AbortOnProtocolViolationAsync().ConfigureAwait(false);
             throw new Stg1ProtocolException(
                 ErrorCode.ProtocolInvalid,
-                "Received WSS frame after peer FIN frame.");
+                $"Invalid WSS frame opcode 0x{opcode:X2}.");
         }
-
-        if (totalReceived == 0)
+        finally
         {
-            await AbortOnProtocolViolationAsync().ConfigureAwait(false);
-            throw new Stg1ProtocolException(
-                ErrorCode.ProtocolInvalid,
-                "Received empty WSS binary message without frame opcode.");
-        }
-
-        byte opcode = _receiveBuffer[0];
-        if (opcode == Stg1Constants.WssFinFrameType)
-        {
-            if (totalReceived != 1)
+            Volatile.Write(ref _readInProgress, 0);
+            if (Volatile.Read(ref _disposed) != 0)
             {
-                await AbortOnProtocolViolationAsync().ConfigureAwait(false);
-                throw new Stg1ProtocolException(
-                    ErrorCode.ProtocolInvalid,
-                    $"WSS FIN frame must have 0 payload bytes, got {totalReceived - 1}.");
+                ReturnReceiveBuffer();
             }
-
-            _remoteFinReceived = true;
-            return 0;
         }
-
-        if (opcode == Stg1Constants.WssDataFrameType)
-        {
-            int payloadLength = totalReceived - 1;
-            if (payloadLength is < 1 or > Stg1Constants.WssMaxDataPayloadBytes)
-            {
-                await AbortOnProtocolViolationAsync().ConfigureAwait(false);
-                throw new Stg1ProtocolException(
-                    ErrorCode.ProtocolInvalid,
-                    $"WSS DATA frame payload length {payloadLength} must be 1..{Stg1Constants.WssMaxDataPayloadBytes}.");
-            }
-
-            _readOffset = 1;
-            _readCount = payloadLength;
-            return CopyBufferedBytes(buffer.Span);
-        }
-
-        await AbortOnProtocolViolationAsync().ConfigureAwait(false);
-        throw new Stg1ProtocolException(
-            ErrorCode.ProtocolInvalid,
-            $"Invalid WSS frame opcode 0x{opcode:X2}.");
     }
 
     public override void Write(byte[] buffer, int offset, int count)
@@ -238,7 +254,7 @@ public sealed class WssBinaryFrameStream : Stream
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(rented);
+                ArrayPool<byte>.Shared.Return(rented, clearArray: true);
             }
         }
         finally
@@ -280,6 +296,10 @@ public sealed class WssBinaryFrameStream : Stream
             _webSocket.Dispose();
             _underlyingStream?.Dispose();
             _writeLock.Dispose();
+            if (Volatile.Read(ref _readInProgress) == 0)
+            {
+                ReturnReceiveBuffer();
+            }
         }
 
         base.Dispose(disposing);
@@ -296,15 +316,28 @@ public sealed class WssBinaryFrameStream : Stream
             }
 
             _writeLock.Dispose();
+            if (Volatile.Read(ref _readInProgress) == 0)
+            {
+                ReturnReceiveBuffer();
+            }
         }
 
         await base.DisposeAsync().ConfigureAwait(false);
     }
 
-    private int CopyBufferedBytes(Span<byte> destination)
+    private void ReturnReceiveBuffer()
+    {
+        byte[]? buf = Interlocked.Exchange(ref _receiveBuffer, null);
+        if (buf is not null)
+        {
+            ArrayPool<byte>.Shared.Return(buf, clearArray: true);
+        }
+    }
+
+    private int CopyBufferedBytes(byte[] receiveBuffer, Span<byte> destination)
     {
         int toCopy = Math.Min(destination.Length, _readCount);
-        _receiveBuffer.AsSpan(_readOffset, toCopy).CopyTo(destination);
+        receiveBuffer.AsSpan(_readOffset, toCopy).CopyTo(destination);
         _readOffset += toCopy;
         _readCount -= toCopy;
         return toCopy;
