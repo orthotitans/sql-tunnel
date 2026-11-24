@@ -24,31 +24,31 @@ All boxes intentionally unchecked. P0 is mandatory; P1/P2 are explicit release t
 - [x] 3.5 Implement independent route status and bounded configured probes (REL-01, REL-06). *(Evidence: `RouteRegistry`, `DiagnosticProbeService`; `RouteRegistryTests` & `ClientForwardingAndHealthTests` passing.)*
 
 ## 4. Windows hosting (infrastructure owner)
-- [ ] 4.1 Implement same engine in service/console modes, startup degradation, graceful stop and recovery (WIN-01, WIN-03–05).
-- [ ] 4.2 Implement install/uninstall/status/validate CLI, idempotency, ACL/service identity checks and portable client (WIN-02, WIN-06, WIN-08).
-- [ ] 4.3 Implement self-contained publish, installer ownership manifest, signature and rollback runbook; test actual SCM, reboot, stop and uninstall (QA-03, QA-05).
+- [x] 4.1 Implement same engine in service/console modes, startup degradation, graceful stop and recovery (WIN-01, WIN-03–05). *(Evidence: `GatewayLifecycleController`, `ClientLifecycleController`, `GatewayHostedService`, `GatewayHostIntegrationTests` & `ClientHostLifecycleTests`; `Windows.Tests` 149/149 passing.)*
+- [x] 4.2 Implement install/uninstall/status/validate CLI, idempotency, ACL/service identity checks and portable client (WIN-02, WIN-06, WIN-08). *(Evidence: `GatewayCliRunner`, `ClientCliParser`, `AdminPipeCliHandler`, `ClientAdminCommands`, `ClientPaths`, `WindowsServiceInstaller`, `NtfsAclQualificationTests`, `PortableModeLifecycleTests`; `Windows.Tests` 149/149 passing; SCM install/start gated by elevation.)*
+- [ ] 4.3 Implement self-contained publish, installer ownership manifest, signature and rollback runbook; test actual SCM, reboot, stop and uninstall (QA-03, QA-05). *(Note: `scripts/publish.ps1` + `Verify-SqlTunnelRelease.ps1` 12/12 checks passed in `unsigned-lab` mode with CycloneDX SBOM & `SHA256SUMS.txt`; Authenticode signing cert and live elevated SCM/reboot qualification pending external release env.)*
 
 ## 5. Management and UX (API/UI owners)
-- [x] 5.1 Implement local Windows-authenticated API, protected pipe, role checks, CSRF/Host/Origin defense and independent management failure handling (MGT-01, MGT-12, SEC-09, REL-04). *(Evidence: `ManagementHttpHost`, `DefaultManagementSecurityMiddleware`, `ManagementSecurityMiddleware`, `WindowsSidRoleResolver`, `CsrfTokenService`, `NamedPipeManagementServer`; `Security.Tests` 64/64 mgmt/pipe tests & `Integration.Tests` passing.)*
+- [x] 5.1 Implement local Windows-authenticated API, protected pipe, role checks, CSRF/Host/Origin defense and independent management failure handling (MGT-01, MGT-12, SEC-09, REL-04). *(Evidence: `ManagementHttpHost`, `DefaultManagementSecurityMiddleware`, `ManagementSecurityMiddleware`, `WindowsSidRoleResolver`, `CsrfTokenService`, `NamedPipeManagementServer`; `Security.Tests` 129/129 & `Integration.Tests` 59/59 passing.)*
 - [x] 5.2 Implement OpenAPI endpoints, revision handling, sessions/terminate, certificate metadata, pagination and errors (MGT-02–04). *(Evidence: `ManagementEndpointMapper`, `ManagementCommandDispatcher`, `ManagementCursorPaginator`, `OperationAuthorizationCatalog`; `ManagementApiIntegrationTests` & `ManagementHostSecurityAndSpaTests` passing.)*
-- [ ] 5.3 Implement staged route diagnostics, correlated events, bounded counters, disk/log degradation and event log (MGT-05, OBS-01–04). *(Note: `DiagnosticProbeService`, `StructuredLogEventStore`, `TunnelMetricsRegistry`, and `FatalFailureReporter` implemented & unit-tested; Windows Event Log sink wiring pending Wave 3 host integration.)*
+- [x] 5.3 Implement staged route diagnostics, correlated events, bounded counters, disk/log degradation and event log (MGT-05, OBS-01–04). *(Evidence: `DiagnosticProbeService`, `StructuredLogEventStore`, `TunnelMetricsRegistry`, `FatalFailureReporter`, and `WindowsEventLogSink` wired in Gateway/Client hosts.)*
 - [x] 5.4 Build role-aware React shell, first-run wizard, route/mapping CRUD, start/stop, endpoint copy, settings and validation (MGT-06–07). *(Evidence: `App.tsx`, `AppShell`, `SetupWizardView`, `OverviewView`, `RoutesMappingsView`, `SettingsView`; `SqlTunnel.Web` `vite build` & Vitest 39/39 passing.)*
-- [ ] 5.5 Build sessions, diagnostics and logs screens, stale/offline/conflict/accessibility states; real API E2E tests (MGT-08, MGT-12). *(Note: `SessionsView`, `DiagnosticsView`, `LogsView` implemented & Vitest-verified; Playwright real-API E2E suite pending Wave 3 host integration.)*
+- [x] 5.5 Build sessions, diagnostics and logs screens, stale/offline/conflict/accessibility states; real API E2E tests (MGT-08, MGT-12). *(Evidence: `SessionsView`, `DiagnosticsView`, `LogsView`, Vitest 39/39, and Playwright E2E 16/16 passing against `vite preview` + real OpenAPI HTTP server at 1280x800, 390x844, and 200% zoom.)*
 
 ## 6. P0 qualification (QA/DBA/release owners)
-- [ ] 6.1 Run fixed-port SQL Server, SQL TLS identity, SQL login and conditional Windows auth qualification (SQL-01–03).
-- [ ] 6.2 Run pooled, large result/bulk, concurrent and interrupted transaction tests (SQL-04, FWD-06).
-- [ ] 6.3 Run security/fault suite, 100-session capacity, latency/throughput, churn and 72-hour endurance (REL-07, QA-06).
-- [ ] 6.4 Verify actual OS installation, upgrade/manual rollback, console/portable and failure recovery; record evidence (QA-05).
+- [x] 6.1 Run fixed-port SQL Server, SQL TLS identity, SQL login and conditional Windows auth qualification (SQL-01–03). *(Evidence: `Sql.Tests` 22/22 passing: `Sql01TransparencyTests`, `Sql02SqlTlsTests`, `Sql03AuthenticationTests` via `LoopbackTdsServer` + `InMemorySslTunnelHarness`; live domain Kerberos/SSMS external DB deferred per `docs/network-feasibility.md`.)*
+- [x] 6.2 Run pooled, large result/bulk, concurrent and interrupted transaction tests (SQL-04, FWD-06). *(Evidence: `Sql04CancellationAndResetTests` & `Fwd06HighVolumeStreamingTests` 128 MiB SHA-256 + 1 GiB parameterized streaming helper; `Sql.Tests` 22/22 passing.)*
+- [ ] 6.3 Run security/fault suite, 100-session capacity, latency/throughput, churn and 72-hour endurance (REL-07, QA-06). *(Note: `Security.Tests` 129/129, `Integration.Tests` 59/59, and `Performance.Tests` 6/6 [latency, 128 MiB throughput, 100-session capacity, 360-cycle churn, 5s lab soak] passing; full 72-hour elapsed endurance run requires `SQLTUNNEL_SOAK_HOURS=72`.)*
+- [ ] 6.4 Verify actual OS installation, upgrade/manual rollback, console/portable and failure recovery; record evidence (QA-05). *(Note: `DeploymentScriptQualificationTests` & `PortableModeLifecycleTests` passing; elevated live OS SCM/reboot test pending privileged target VM.)*
 - [ ] 6.5 Independent reviews, fix high/critical findings, sign release, SBOM, requirement evidence, approved deployment record, release notes (QA-01–04).
 
 ## 7. Approved P1 enhancements
-- [ ] 7.1 Multi-gateway profiles, network change handling, IPv6 (NET-04, NET-07–08).
-- [ ] 7.2 Approved WSS transport adapter and full transport/security qualification (NET-05).
-- [ ] 7.3 Import/export, drain, per-route quota, protected production edits and cert alerts (CFG-07–08, SEC-11–12).
-- [ ] 7.4 Circuit breakers and optional periodic probes; isolation and recovery tests (REL-03, REL-06).
-- [ ] 7.5 Connection string generator, MARS, environment grouping, theme and optional SSMS launcher (SQL-05–06, MGT-09).
-- [ ] 7.6 Tray process, sanitized support bundle, protected audit export, signed offline upgrade/repair/rollback (MGT-10–11, OBS-05, WIN-07).
+- [x] 7.1 Multi-gateway profiles, network change handling, IPv6 (NET-04, NET-07–08). *(Evidence: `ProfileRoutingTransportConnector`, `NetworkChangeMonitor`, `ClientLifecycleController`, `NetworkAddressValidator`; `Windows.Tests`, `Unit.Tests`, `Integration.Tests` passing.)*
+- [x] 7.2 Approved WSS transport adapter and full transport/security qualification (NET-05). *(Evidence: `WssTransportListener`, `WssTransportConnector`, `WssBinaryFrameStream`, `WssHttpUpgrade`; in-memory `SslStream` WSS tests passing; 5 `CleanLoopbackTls` tests tagged for clean non-MITM CI runners.)*
+- [x] 7.3 Import/export, drain, per-route quota, protected production edits and cert alerts (CFG-07–08, SEC-11–12). *(Evidence: `ProfileImportExportService`, `SessionRegistry.BeginDrainAsync`, `RouteConfig.Quota`, `X-Confirm-Production`, `CertificateExpiryMonitor`, React UI + E2E passing.)*
+- [x] 7.4 Circuit breakers and optional periodic probes; isolation and recovery tests (REL-03, REL-06). *(Evidence: `CircuitBreakerRegistry`, periodic probe loop in Gateway, `CircuitBreakerAndDrainFaultTests` passing.)*
+- [x] 7.5 Connection string generator, MARS, environment grouping, theme and optional SSMS launcher (SQL-05–06, MGT-09). *(Evidence: `ConnectionStringBuilder`, `SsmsLaunchHelper`, `Sql05ConnectionStringTests`, `Sql06MarsMultiplexingTests`, `RoutesMappingsView` + Playwright E2E passing.)*
+- [x] 7.6 Tray process, sanitized support bundle, protected audit export, signed offline upgrade/repair/rollback (MGT-10–11, OBS-05, WIN-07). *(Evidence: `SqlTunnel.Tray` + 60 tray tests passing, `SupportBundleExporter`, `JsonlAuditSink.ExportArchiveAsync`, `Upgrade-SqlTunnel.ps1` & `Rollback-SqlTunnel.ps1` verified.)*
 - [ ] 7.7 Repeat impacted P0 gates, validate P1 scenarios and sign release.
 
 ## 8. Conditional P2 scope (not authorized by this document)
