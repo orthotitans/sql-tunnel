@@ -9,7 +9,7 @@ $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
 Push-Location $RepoRoot
 try {
     Write-Host '=== 1. Validating OpenSpec (strict) ==='
-    & npx --yes @fission-ai/openspec@latest validate build-sql-tunnel-v2 --strict
+    & npx --yes @fission-ai/openspec@2.1.1 validate build-sql-tunnel-v2 --strict
     if ($LASTEXITCODE -ne 0) {
         throw "OpenSpec strict validation failed with exit code $LASTEXITCODE"
     }

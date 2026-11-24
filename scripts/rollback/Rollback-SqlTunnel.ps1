@@ -5,10 +5,11 @@
 .DESCRIPTION
     Locates the specified or latest rollback directory containing rollback-manifest.json,
     verifies backup binary and configuration SHA-256 hashes before mutating the live system,
-    stops the SCM service, restores prior binaries and compatible settings.json (preserving
-    logs and audit trails), validates configuration with the restored binary, re-applies strict
-    NTFS ACLs, starts the service (unless -NoStart), and verifies readiness within
-    -ReadinessTimeoutSeconds.
+    stops the SCM service, restores prior binaries and compatible live configuration
+    (`config.json`, `config.lkg.json`, `intent-journal.json`, and optional `settings.json`,
+    preserving logs and audit trails), validates configuration with the restored binary,
+    re-applies strict NTFS ACLs, starts the service (unless -NoStart), and verifies readiness
+    within -ReadinessTimeoutSeconds.
 .PARAMETER Role
     Target role: Gateway or Client.
 .PARAMETER InstanceId
@@ -23,7 +24,7 @@
 .PARAMETER ServiceName
     SCM service name. Defaults to SqlTunnelGateway or SqlTunnelClient (or with -<InstanceId>).
 .PARAMETER KeepCurrentConfig
-    Restores binaries only and keeps the current <DataRoot>\settings.json.
+    Restores binaries only and keeps the current live configuration in DataRoot.
 .PARAMETER ReadinessTimeoutSeconds
     Maximum seconds to wait for service readiness after rollback. Defaults to 30.
 .PARAMETER NoStart
@@ -94,7 +95,7 @@ if (-not $IsWindows) {
 $IsSimulation = $DryRun.IsPresent -or $WhatIfPreference
 $elevated = Test-IsElevated
 if (-not $elevated -and -not $IsSimulation) {
-    Write-Error 'Administrator privileges are required to roll back SQL Tunnel. No changes were made.'
+    [Console]::Error.WriteLine('Administrator privileges are required to roll back SQL Tunnel. No changes were made.')
     exit 3
 }
 
@@ -104,6 +105,34 @@ if (-not $InstallRoot) { $InstallRoot = Join-Path $env:ProgramFiles "SqlTunnel\$
 if (-not $DataRoot) { $DataRoot = Join-Path $env:ProgramData "SqlTunnel\$Role$suffix" }
 $ServiceAccount = "NT SERVICE\$ServiceName"
 $ExeName = "SqlTunnel.$Role.exe"
+
+function Resolve-ActiveValidationConfigPath {
+    param([string]$Root)
+    foreach ($candidate in @('config.json', 'config.lkg.json', 'settings.json')) {
+        $p = Join-Path $Root $candidate
+        if (Test-Path -LiteralPath $p) { return $p }
+    }
+    return $null
+}
+
+function Set-RestrictedDataAndInstallAcls {
+    $rx = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
+    $modify = [System.Security.AccessControl.FileSystemRights]::Modify
+    Set-RestrictedDirectoryAcl -Path $InstallRoot -ServiceAccountName $ServiceAccount -ServiceRights $rx
+    if (Test-Path -LiteralPath $DataRoot) {
+        Set-RestrictedDirectoryAcl -Path $DataRoot -ServiceAccountName $ServiceAccount -ServiceRights $modify
+    }
+    foreach ($sub in @('state', 'logs', 'audit')) {
+        $subPath = Join-Path $DataRoot $sub
+        if (Test-Path -LiteralPath $subPath) {
+            Set-RestrictedDirectoryAcl -Path $subPath -ServiceAccountName $ServiceAccount -ServiceRights $modify
+        }
+    }
+    $rbDir = Join-Path $DataRoot 'rollback'
+    if (Test-Path -LiteralPath $rbDir) {
+        Set-RestrictedDirectoryAcl -Path $rbDir -ServiceAccountName $ServiceAccount -ServiceRights $rx
+    }
+}
 
 if (-not $RollbackDir) {
     $rbRoot = Join-Path $DataRoot 'rollback'
@@ -139,7 +168,8 @@ if ($Manifest.role -ne $Role) {
 }
 
 $BackupBinDir = Join-Path $RollbackDir 'binaries'
-$BackupCfgFile = Join-Path $RollbackDir 'config\settings.json'
+$BackupCfgDir = Join-Path $RollbackDir 'config'
+$BackupCfgFile = Join-Path $BackupCfgDir 'settings.json'
 
 # Verify backup binary integrity
 foreach ($prop in $Manifest.binaryHashes.PSObject.Properties) {
@@ -153,13 +183,36 @@ foreach ($prop in $Manifest.binaryHashes.PSObject.Properties) {
     }
 }
 
+$hasConfigHashesMap = ($null -ne $Manifest.PSObject.Properties['configHashes'] -and $null -ne $Manifest.configHashes -and @($Manifest.configHashes.PSObject.Properties).Count -gt 0)
+$verifiedConfigFiles = [System.Collections.Generic.List[string]]::new()
+
 if (-not $KeepCurrentConfig) {
-    if (-not (Test-Path -LiteralPath $BackupCfgFile)) {
-        throw "Backed-up settings.json missing at '$BackupCfgFile'."
+    if ($hasConfigHashesMap) {
+        foreach ($prop in $Manifest.configHashes.PSObject.Properties) {
+            $cfgName = [string]$prop.Name
+            $cfgFile = Join-Path $BackupCfgDir $cfgName
+            if (-not (Test-Path -LiteralPath $cfgFile)) {
+                throw "Backed-up config file '$cfgName' missing at '$cfgFile'."
+            }
+            $cfgActual = (Get-FileHash -LiteralPath $cfgFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($cfgActual -ne [string]$prop.Value) {
+                throw "Backed-up $cfgName SHA-256 mismatch: expected $($prop.Value), got $cfgActual"
+            }
+            $verifiedConfigFiles.Add($cfgName)
+        }
+        if (-not ($verifiedConfigFiles | Where-Object { $_ -in @('config.json', 'config.lkg.json', 'settings.json') })) {
+            throw "Rollback snapshot '$RollbackDir' contains no restorable configuration (expected config.json, config.lkg.json, or settings.json)."
+        }
     }
-    $cfgActual = (Get-FileHash -LiteralPath $BackupCfgFile -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($cfgActual -ne [string]$Manifest.configSha256) {
-        throw "Backed-up settings.json SHA-256 mismatch: expected $($Manifest.configSha256), got $cfgActual"
+    else {
+        if (-not (Test-Path -LiteralPath $BackupCfgFile)) {
+            throw "Backed-up settings.json missing at '$BackupCfgFile'."
+        }
+        $cfgActual = (Get-FileHash -LiteralPath $BackupCfgFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($cfgActual -ne [string]$Manifest.configSha256) {
+            throw "Backed-up settings.json SHA-256 mismatch: expected $($Manifest.configSha256), got $cfgActual"
+        }
+        $verifiedConfigFiles.Add('settings.json')
     }
 }
 
@@ -198,27 +251,51 @@ if ($PSCmdlet.ShouldProcess($InstallRoot, "Restore binaries from $BackupBinDir")
 }
 
 # 3. Restore compatible configuration (preserving logs and audit trail)
-$SettingsPath = Join-Path $DataRoot 'settings.json'
 if (-not $KeepCurrentConfig) {
-    if ($PSCmdlet.ShouldProcess($SettingsPath, "Restore compatible settings.json from $BackupCfgFile")) {
-        Copy-Item -LiteralPath $BackupCfgFile -Destination $SettingsPath -Force
+    if ($PSCmdlet.ShouldProcess($DataRoot, "Restore compatible configuration files ($($verifiedConfigFiles -join ', '))")) {
+        foreach ($cfgName in $verifiedConfigFiles) {
+            $srcCfg = Join-Path $BackupCfgDir $cfgName
+            $dstCfg = Join-Path $DataRoot $cfgName
+            Copy-Item -LiteralPath $srcCfg -Destination $dstCfg -Force
+        }
+        if ($hasConfigHashesMap) {
+            foreach ($liveName in @('config.json', 'config.lkg.json', 'intent-journal.json')) {
+                if ($verifiedConfigFiles -notcontains $liveName) {
+                    $stalePath = Join-Path $DataRoot $liveName
+                    if (Test-Path -LiteralPath $stalePath) {
+                        Remove-Item -LiteralPath $stalePath -Force
+                    }
+                }
+            }
+        }
+        $backupStateDir = Join-Path $BackupCfgDir 'state'
+        if (Test-Path -LiteralPath $backupStateDir) {
+            $dstStateDir = Join-Path $DataRoot 'state'
+            if (-not (Test-Path -LiteralPath $dstStateDir)) {
+                $null = New-Item -ItemType Directory -Path $dstStateDir -Force
+            }
+            Copy-Item -Path (Join-Path $backupStateDir '*') -Destination $dstStateDir -Recurse -Force
+        }
     }
 }
 
 # 4. Validate restored configuration with restored binary
 $TargetExe = Join-Path $InstallRoot $ExeName
-if ($PSCmdlet.ShouldProcess($SettingsPath, 'Validate restored configuration')) {
-    & $TargetExe --validate-config --config $SettingsPath --data-root $DataRoot
+$ValidationConfigPath = Resolve-ActiveValidationConfigPath -Root $DataRoot
+if (-not $ValidationConfigPath) {
+    throw "No configuration file found in '$DataRoot' after rollback (checked config.json, config.lkg.json, and settings.json)."
+}
+if ($PSCmdlet.ShouldProcess($ValidationConfigPath, 'Validate restored configuration')) {
+    & $TargetExe --validate-config --config $ValidationConfigPath --data-root $DataRoot
     if ($LASTEXITCODE -ne 0) {
         throw "Restored configuration failed validation (exit $LASTEXITCODE). Leave service stopped and follow manual recovery runbook."
     }
 }
 
 # 5. Re-apply strict NTFS ACLs and update install-manifest.json
-$rx = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
 $InstallManifestPath = Join-Path $DataRoot 'install-manifest.json'
 if ($PSCmdlet.ShouldProcess($InstallRoot, 'Re-apply strict NTFS ACLs and update install-manifest.json')) {
-    Set-RestrictedDirectoryAcl -Path $InstallRoot -ServiceAccountName $ServiceAccount -ServiceRights $rx
+    Set-RestrictedDataAndInstallAcls
     $backupInstallManifest = Join-Path $RollbackDir 'config\install-manifest.json'
     if (Test-Path -LiteralPath $backupInstallManifest) {
         Copy-Item -LiteralPath $backupInstallManifest -Destination $InstallManifestPath -Force
@@ -237,7 +314,7 @@ if (-not $NoStart -and $svc) {
         while ((Get-Date) -lt $deadline) {
             $svc.Refresh()
             if ($svc.Status -eq 'Running') {
-                & $TargetExe --status --config $SettingsPath --data-root $DataRoot *> $null
+                & $TargetExe --status --config $ValidationConfigPath --data-root $DataRoot *> $null
                 if ($LASTEXITCODE -eq 0) {
                     $ready = $true
                     break
@@ -249,7 +326,7 @@ if (-not $NoStart -and $svc) {
             Start-Sleep -Seconds 1
         }
         if (-not $ready) {
-            Write-Error "ROLLBACK_FAILED: Service '$ServiceName' did not reach ready state within ${ReadinessTimeoutSeconds}s after rollback. Follow docs/deployment-guide.md manual recovery."
+            [Console]::Error.WriteLine("ROLLBACK_FAILED: Service '$ServiceName' did not reach ready state within ${ReadinessTimeoutSeconds}s after rollback. Follow docs/deployment-guide.md manual recovery.")
             exit 7
         }
     }

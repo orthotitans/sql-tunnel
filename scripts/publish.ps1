@@ -126,6 +126,7 @@ function ConvertTo-HexFromBase64 {
 function New-CycloneDxSbom {
     param(
         [string]$RepoRoot,
+        [string]$ReleaseDir,
         [string]$ReleaseVersion
     )
 
@@ -228,14 +229,109 @@ function New-CycloneDxSbom {
                     purl    = $purl
                 }
                 if ($pkgInfo.ContainsKey('license') -and $pkgInfo['license']) {
-                    $comp['licenses'] = @(
-                        [ordered]@{ license = [ordered]@{ id = [string]$pkgInfo['license'] } }
-                    )
+                    $lic = ([string]$pkgInfo['license']).Trim()
+                    if ($lic -match '\s(OR|AND|WITH)\s' -or $lic.StartsWith('(')) {
+                        $comp['licenses'] = @(
+                            [ordered]@{ expression = $lic }
+                        )
+                    }
+                    else {
+                        $comp['licenses'] = @(
+                            [ordered]@{ license = [ordered]@{ id = $lic } }
+                        )
+                    }
                 }
                 if ($hashes.Count -gt 0) {
                     $comp['hashes'] = $hashes
                 }
                 $componentMap[$purl] = $comp
+            }
+        }
+    }
+
+    # 3. Shipped self-contained .NET runtime packs and RID-specific runtime targets from published *.deps.json
+    $depsFiles = if ($ReleaseDir -and (Test-Path -LiteralPath $ReleaseDir)) {
+        Get-ChildItem -Path $ReleaseDir -Filter '*.deps.json' -Recurse -File
+    }
+    else {
+        @()
+    }
+
+    foreach ($depsFile in $depsFiles) {
+        $depsJson = Get-Content -LiteralPath $depsFile.FullName -Raw | ConvertFrom-Json -AsHashtable
+        $libraries = if ($depsJson.ContainsKey('libraries') -and $depsJson['libraries']) { $depsJson['libraries'] } else { @{} }
+        $targets = if ($depsJson.ContainsKey('targets') -and $depsJson['targets']) { $depsJson['targets'] } else { @{} }
+
+        foreach ($tfmEntry in $targets.GetEnumerator()) {
+            $tfmName = [string]$tfmEntry.Key
+            $targetMap = $tfmEntry.Value
+            if (-not $targetMap) { continue }
+
+            foreach ($libTargetEntry in $targetMap.GetEnumerator()) {
+                $libKey = [string]$libTargetEntry.Key
+                $libTargetInfo = $libTargetEntry.Value
+                if (-not $libTargetInfo) { continue }
+
+                $runtimeCount = if ($libTargetInfo.ContainsKey('runtime') -and $libTargetInfo['runtime']) { $libTargetInfo['runtime'].Count } else { 0 }
+                $nativeCount = if ($libTargetInfo.ContainsKey('native') -and $libTargetInfo['native']) { $libTargetInfo['native'].Count } else { 0 }
+                if (($runtimeCount + $nativeCount) -eq 0) { continue }
+
+                $slashIdx = $libKey.LastIndexOf('/')
+                if ($slashIdx -le 0) { continue }
+                $rawName = $libKey.Substring(0, $slashIdx)
+                $libVer = $libKey.Substring($slashIdx + 1)
+                $libMeta = if ($libraries.ContainsKey($libKey)) { $libraries[$libKey] } else { $null }
+                $libType = if ($libMeta -and $libMeta.ContainsKey('type')) { [string]$libMeta['type'] } else { '' }
+
+                if ($libType -eq 'runtimepack' -or $rawName.StartsWith('runtimepack.', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $packName = $rawName -replace '^runtimepack\.', ''
+                    $purl = "pkg:nuget/$packName@$libVer"
+                    if (-not $componentMap.ContainsKey($purl)) {
+                        $componentMap[$purl] = [ordered]@{
+                            type       = 'framework'
+                            name       = $packName
+                            version    = $libVer
+                            scope      = 'required'
+                            purl       = $purl
+                            properties = @(
+                                [ordered]@{ name = 'sqltunnel:componentKind'; value = 'dotnet-runtime-pack' },
+                                [ordered]@{ name = 'sqltunnel:runtimeTarget'; value = $tfmName },
+                                [ordered]@{ name = 'sqltunnel:shippedAssembliesCount'; value = [string]($runtimeCount + $nativeCount) }
+                            )
+                        }
+                    }
+                }
+                elseif ($libType -eq 'package') {
+                    $purl = "pkg:nuget/$rawName@$libVer"
+                    if (-not $componentMap.ContainsKey($purl)) {
+                        $hashes = @()
+                        if ($libMeta -and $libMeta.ContainsKey('sha512') -and $libMeta['sha512']) {
+                            $rawSha = [string]$libMeta['sha512']
+                            if ($rawSha.StartsWith('sha512-', [System.StringComparison]::OrdinalIgnoreCase)) {
+                                try {
+                                    $hashes += [ordered]@{
+                                        alg     = 'SHA-512'
+                                        content = ConvertTo-HexFromBase64 -Base64 $rawSha.Substring(7)
+                                    }
+                                }
+                                catch {
+                                    Write-Warning "Skipping unparseable sha512 for runtime target package $rawName@$libVer"
+                                }
+                            }
+                        }
+                        $comp = [ordered]@{
+                            type    = 'library'
+                            name    = $rawName
+                            version = $libVer
+                            scope   = 'required'
+                            purl    = $purl
+                        }
+                        if ($hashes.Count -gt 0) {
+                            $comp['hashes'] = $hashes
+                        }
+                        $componentMap[$purl] = $comp
+                    }
+                }
             }
         }
     }
@@ -426,6 +522,8 @@ try {
                 '--self-contained', 'true',
                 "-p:Version=$Version",
                 '-p:RestoreLockedMode=false',
+                '-p:DebugType=none',
+                '-p:DebugSymbols=false',
                 '-o', $outDir
             )
             if ($SingleFile) {
@@ -434,6 +532,10 @@ try {
             & dotnet @pubArgs
             if ($LASTEXITCODE -ne 0) {
                 throw "dotnet publish failed for $($target.Name) with exit code $LASTEXITCODE"
+            }
+            $leakedPdbs = @(Get-ChildItem -LiteralPath $outDir -Filter '*.pdb' -Recurse -File)
+            if ($leakedPdbs.Count -gt 0) {
+                throw "Unexpected .pdb files found in '$outDir': $($leakedPdbs.Name -join ', ')"
             }
             $exePath = Join-Path $outDir "$($target.Name).exe"
             if (-not (Test-Path -LiteralPath $exePath)) {
@@ -476,7 +578,7 @@ if ($PSCmdlet.ShouldProcess($ReleaseDir, 'Stage config examples and operational 
 $SbomPath = Join-Path $ReleaseDir 'sbom.cdx.json'
 if ($PSCmdlet.ShouldProcess($SbomPath, 'Generate CycloneDX 1.5 JSON SBOM')) {
     Write-Host '=== Generating CycloneDX 1.5 SBOM (sbom.cdx.json) ==='
-    $sbom = New-CycloneDxSbom -RepoRoot $RepoRoot -ReleaseVersion $Version
+    $sbom = New-CycloneDxSbom -RepoRoot $RepoRoot -ReleaseDir $ReleaseDir -ReleaseVersion $Version
     $sbom | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $SbomPath -Encoding UTF8
 }
 
@@ -548,25 +650,42 @@ if ($PSCmdlet.ShouldProcess($ManifestPath, 'Write release-manifest.json')) {
         }
     }
 
+    $knownLimitations = [System.Collections.Generic.List[string]]::new()
+    if (-not $signingRecord.signed) {
+        $knownLimitations.Add('Unsigned lab build (mode: unsigned-lab); production deployment blocked per QA-03 until Authenticode-signed.')
+    }
+    $knownLimitations.Add('P2 features (QUIC transport, HTTP/2/3 fallback, cloud-keyed HSM, non-Windows hosts) are excluded from this release.')
+    $knownLimitations.Add('P1 features default to disabled and require explicit opt-in configuration.')
+    $knownLimitations.Add('Elevated Windows SCM install/reboot/stop-drain and multi-host 72h endurance qualification require dedicated lab hosts per docs/acceptance.md.')
+
     $manifest = [ordered]@{
-        schemaVersion = 1
-        product       = 'SQL Tunnel Gateway'
-        version       = $Version
-        configuration = $Configuration
-        runtime       = $Runtime
-        framework     = 'net10.0-windows'
-        builtAtUtc    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        source        = $gitMeta
-        signing       = $signingRecord
-        releaseTier   = 'P0+P1-lab-gated'
-        features      = [ordered]@{
+        schemaVersion    = 1
+        product          = 'SQL Tunnel Gateway'
+        version          = $Version
+        configuration    = $Configuration
+        runtime          = $Runtime
+        framework        = 'net10.0-windows'
+        builtAtUtc       = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        source           = $gitMeta
+        signing          = $signingRecord
+        releaseTier      = 'P0+P1-lab-gated'
+        features         = [ordered]@{
             p0Enabled    = $true
             p1DefaultOff = $true
             p2Excluded   = $true
         }
-        components    = $componentRecords
-        sbom          = 'sbom.cdx.json'
-        checksumsFile = 'SHA256SUMS.txt'
+        knownLimitations = @($knownLimitations)
+        evidence         = [ordered]@{
+            traceabilityMatrix = 'docs/traceability.csv'
+            acceptanceGates    = 'docs/acceptance.md'
+            networkFeasibility = 'docs/network-feasibility.md'
+            deploymentGuide    = 'docs/deployment-guide.md'
+            sbom               = 'sbom.cdx.json'
+            checksums          = 'SHA256SUMS.txt'
+        }
+        components       = $componentRecords
+        sbom             = 'sbom.cdx.json'
+        checksumsFile    = 'SHA256SUMS.txt'
     }
     $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $ManifestPath -Encoding UTF8
 }

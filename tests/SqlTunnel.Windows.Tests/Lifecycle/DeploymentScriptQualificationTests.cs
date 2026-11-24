@@ -71,6 +71,8 @@ Write-Output ""PARSED=$($files.Count)""
 
         Assert.True(gwInstall.ExitCode == 0, gwInstall.CombinedOutput);
         Assert.Contains("SqlTunnelGateway", gwInstall.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("EventLogSource    : SqlTunnelGateway", gwInstall.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("What if: Performing the operation \"Register Windows Event Log source in 'Application' log\" on target \"SqlTunnelGateway\"", gwInstall.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("10.20.0.10:7443 from 10.30.0.0/24", gwInstall.StandardOutput, StringComparison.Ordinal);
         Assert.DoesNotContain("3389", gwInstall.StandardOutput, StringComparison.Ordinal);
         Assert.DoesNotContain("0.0.0.0", gwInstall.StandardOutput, StringComparison.Ordinal);
@@ -84,6 +86,8 @@ Write-Output ""PARSED=$($files.Count)""
 
         Assert.True(cliInstall.ExitCode == 0, cliInstall.CombinedOutput);
         Assert.Contains("SqlTunnelClient", cliInstall.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("EventLogSource    : SqlTunnelClient", cliInstall.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("What if: Performing the operation \"Register Windows Event Log source in 'Application' log\" on target \"SqlTunnelClient\"", cliInstall.StandardOutput, StringComparison.Ordinal);
         Assert.DoesNotContain("3389", cliInstall.StandardOutput, StringComparison.Ordinal);
 
         // 3. Reject wildcard firewall CIDR and port 3389 even in -WhatIf
@@ -236,6 +240,112 @@ Write-Output ""PARSED=$($files.Count)""
     }
 
     [Fact]
+    public async Task UpgradeAndRollbackLiveConfig_SucceedWithoutSettingsJsonAndVerifyAllLiveConfigHashes()
+    {
+        string upgradeScript = Path.Combine(_repoRoot, "scripts", "upgrade", "Upgrade-SqlTunnel.ps1");
+        string rollbackScript = Path.Combine(_repoRoot, "scripts", "rollback", "Rollback-SqlTunnel.ps1");
+
+        string labRoot = Path.Combine(_tempRoot, "lab-live-config-no-settings");
+        string installRoot = Path.Combine(labRoot, "install");
+        string dataRoot = Path.Combine(labRoot, "data");
+        string release110Dir = Path.Combine(labRoot, "release-1.1.0");
+        string rollbackSnapshotDir = Path.Combine(dataRoot, "rollback", "20261124T130000Z-1.0.0-to-1.1.0");
+
+        // Seed Client installation with live config.json, config.lkg.json, and intent-journal.json ONLY (no settings.json)
+        SeedActiveLiveInstallationWithoutSettings(installRoot, dataRoot, version: "1.0.0");
+        SeedLiveRollbackSnapshotWithoutSettings(installRoot, dataRoot, rollbackSnapshotDir, previousVersion: "1.0.0", targetVersion: "1.1.0");
+        SeedStagedReleaseBundle(release110Dir, version: "1.1.0", _repoRoot, includeWebAndAllRoles: true);
+
+        Assert.False(File.Exists(Path.Combine(dataRoot, "settings.json")));
+
+        // 1. Upgrade -DryRun succeeds without settings.json and resolves live config.json
+        ProcessExecutionResult upgradeDryRun = await LifecycleTestFixture.RunPwshFileAsync(
+            upgradeScript,
+            [
+                "-Role", "Client",
+                "-ReleaseDir", release110Dir,
+                "-InstallRoot", Path.Combine(installRoot, "Client"),
+                "-DataRoot", dataRoot,
+                "-AllowUnsignedLab",
+                "-DryRun"
+            ],
+            _repoRoot);
+
+        Assert.True(upgradeDryRun.ExitCode == 0, upgradeDryRun.CombinedOutput);
+        Assert.Contains(Path.Combine(dataRoot, "config.json"), upgradeDryRun.StandardOutput, StringComparison.Ordinal);
+
+        // 2. Rollback -DryRun verifies config.json, config.lkg.json, and intent-journal.json without settings.json
+        ProcessExecutionResult rollbackDryRun = await LifecycleTestFixture.RunPwshFileAsync(
+            rollbackScript,
+            [
+                "-Role", "Client",
+                "-RollbackDir", rollbackSnapshotDir,
+                "-InstallRoot", Path.Combine(installRoot, "Client"),
+                "-DataRoot", dataRoot,
+                "-DryRun"
+            ],
+            _repoRoot);
+
+        Assert.True(rollbackDryRun.ExitCode == 0, rollbackDryRun.CombinedOutput);
+        Assert.Contains("Rollback snapshot integrity verified", rollbackDryRun.StandardOutput, StringComparison.Ordinal);
+
+        // 3. Tampering with any of config.json, config.lkg.json, or intent-journal.json is rejected
+        foreach (string liveFile in new[] { "config.json", "config.lkg.json", "intent-journal.json" })
+        {
+            string backupFile = Path.Combine(rollbackSnapshotDir, "config", liveFile);
+            byte[] original = await File.ReadAllBytesAsync(backupFile);
+            try
+            {
+                await File.WriteAllBytesAsync(backupFile, Encoding.UTF8.GetBytes("{\"tampered\":true}"));
+                ProcessExecutionResult tamperedRollback = await LifecycleTestFixture.RunPwshFileAsync(
+                    rollbackScript,
+                    [
+                        "-Role", "Client",
+                        "-RollbackDir", rollbackSnapshotDir,
+                        "-InstallRoot", Path.Combine(installRoot, "Client"),
+                        "-DataRoot", dataRoot,
+                        "-DryRun"
+                    ],
+                    _repoRoot);
+
+                Assert.NotEqual(0, tamperedRollback.ExitCode);
+                Assert.Contains("SHA-256 mismatch", tamperedRollback.CombinedOutput, StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                await File.WriteAllBytesAsync(backupFile, original);
+            }
+        }
+
+        // 4. Verify non-elevated invocations return exact documented exit code 3 (without Write-Error masking)
+        if (!LifecycleTestFixture.IsCurrentProcessElevated())
+        {
+            ProcessExecutionResult nonElevUpgrade = await LifecycleTestFixture.RunPwshFileAsync(
+                upgradeScript,
+                [
+                    "-Role", "Client",
+                    "-ReleaseDir", release110Dir,
+                    "-InstallRoot", Path.Combine(installRoot, "Client"),
+                    "-DataRoot", dataRoot,
+                    "-AllowUnsignedLab"
+                ],
+                _repoRoot);
+            Assert.Equal(3, nonElevUpgrade.ExitCode);
+
+            ProcessExecutionResult nonElevRollback = await LifecycleTestFixture.RunPwshFileAsync(
+                rollbackScript,
+                [
+                    "-Role", "Client",
+                    "-RollbackDir", rollbackSnapshotDir,
+                    "-InstallRoot", Path.Combine(installRoot, "Client"),
+                    "-DataRoot", dataRoot
+                ],
+                _repoRoot);
+            Assert.Equal(3, nonElevRollback.ExitCode);
+        }
+    }
+
+    [Fact]
     public async Task VerifySqlTunnelRelease_ValidatesBundleLayoutSbomChecksumsAndRequireSignedGate()
     {
         string verifyScript = Path.Combine(_repoRoot, "scripts", "verify", "Verify-SqlTunnelRelease.ps1");
@@ -268,7 +378,29 @@ Write-Output ""PARSED=$($files.Count)""
         Assert.NotEqual(0, prodBlocked.ExitCode);
         Assert.Contains("BLOCKED (QA-03)", prodBlocked.CombinedOutput, StringComparison.Ordinal);
 
-        // 3. Tampered file fails SHA256SUMS.txt verification
+        // 3. Unlisted file on disk fails SHA256SUMS.txt verification
+        string unlistedFile = Path.Combine(releaseDir, "Gateway", "unlisted-extra.txt");
+        await File.WriteAllTextAsync(unlistedFile, "unlisted");
+        ProcessExecutionResult unlistedVerify = await LifecycleTestFixture.RunPwshFileAsync(
+            verifyScript,
+            ["-ReleaseDir", releaseDir, "-SkipSmokeTests"],
+            _repoRoot);
+        Assert.NotEqual(0, unlistedVerify.ExitCode);
+        Assert.Contains("Unlisted file on disk", unlistedVerify.CombinedOutput, StringComparison.Ordinal);
+        File.Delete(unlistedFile);
+
+        // 4. Debug symbol (.pdb) file in bundle fails NoDebugSymbols check
+        string pdbFile = Path.Combine(releaseDir, "Gateway", "SqlTunnel.Gateway.pdb");
+        await File.WriteAllTextAsync(pdbFile, "pdb-placeholder");
+        ProcessExecutionResult pdbVerify = await LifecycleTestFixture.RunPwshFileAsync(
+            verifyScript,
+            ["-ReleaseDir", releaseDir, "-SkipSmokeTests"],
+            _repoRoot);
+        Assert.NotEqual(0, pdbVerify.ExitCode);
+        Assert.Contains("NoDebugSymbols", pdbVerify.CombinedOutput, StringComparison.Ordinal);
+        File.Delete(pdbFile);
+
+        // 5. Tampered file fails SHA256SUMS.txt verification
         string targetFile = Path.Combine(releaseDir, "Gateway", "wwwroot", "index.html");
         await File.WriteAllTextAsync(targetFile, "<html>tampered</html>");
 
@@ -279,6 +411,13 @@ Write-Output ""PARSED=$($files.Count)""
 
         Assert.NotEqual(0, tamperedVerify.ExitCode);
         Assert.Contains("Sha256Checksums", tamperedVerify.CombinedOutput, StringComparison.Ordinal);
+
+        // 6. Tray executable --version smoke test works headlessly
+        ProcessExecutionResult trayVersion = await LifecycleTestFixture.RunProcessAsync(
+            Path.Combine(AppContext.BaseDirectory, "SqlTunnel.Tray.exe"),
+            ["--version"],
+            _repoRoot);
+        Assert.Equal(0, trayVersion.ExitCode);
     }
 
     private static void CopyCompiledRoleBinaries(string targetDir, string roleName)
@@ -379,6 +518,99 @@ Write-Output ""PARSED=$($files.Count)""
             JsonSerializer.Serialize(rollbackManifest, IndentedJsonOptions));
     }
 
+    private static void SeedActiveLiveInstallationWithoutSettings(string installRoot, string dataRoot, string version)
+    {
+        string cliDir = Path.Combine(installRoot, "Client");
+        CopyCompiledRoleBinaries(cliDir, "Client");
+        Directory.CreateDirectory(dataRoot);
+        Directory.CreateDirectory(Path.Combine(dataRoot, "state"));
+        Directory.CreateDirectory(Path.Combine(dataRoot, "logs"));
+        Directory.CreateDirectory(Path.Combine(dataRoot, "audit"));
+        Directory.CreateDirectory(Path.Combine(dataRoot, "rollback"));
+
+        byte[] exeBytes = File.ReadAllBytes(Path.Combine(cliDir, "SqlTunnel.Client.exe"));
+        byte[] dllBytes = File.ReadAllBytes(Path.Combine(cliDir, "SqlTunnel.Client.dll"));
+
+        File.WriteAllText(Path.Combine(dataRoot, "config.json"), "{\"schemaVersion\":1,\"role\":\"client\",\"revision\":3}");
+        File.WriteAllText(Path.Combine(dataRoot, "config.lkg.json"), "{\"schemaVersion\":1,\"role\":\"client\",\"revision\":2}");
+        File.WriteAllText(Path.Combine(dataRoot, "intent-journal.json"), "{\"state\":\"committed\",\"revision\":3}");
+
+        var manifest = new
+        {
+            schemaVersion = 1,
+            role = "Client",
+            instanceId = "default",
+            version,
+            serviceName = "SqlTunnelClient",
+            installRoot = cliDir,
+            dataRoot,
+            files = new Dictionary<string, string>
+            {
+                ["SqlTunnel.Client.exe"] = ComputeSha256Hex(exeBytes),
+                ["SqlTunnel.Client.dll"] = ComputeSha256Hex(dllBytes)
+            }
+        };
+        File.WriteAllText(
+            Path.Combine(dataRoot, "install-manifest.json"),
+            JsonSerializer.Serialize(manifest, IndentedJsonOptions));
+    }
+
+    private static void SeedLiveRollbackSnapshotWithoutSettings(
+        string installRoot,
+        string dataRoot,
+        string rollbackSnapshotDir,
+        string previousVersion,
+        string targetVersion)
+    {
+        string cliDir = Path.Combine(installRoot, "Client");
+        string binBackupDir = Path.Combine(rollbackSnapshotDir, "binaries");
+        string cfgBackupDir = Path.Combine(rollbackSnapshotDir, "config");
+        Directory.CreateDirectory(binBackupDir);
+        Directory.CreateDirectory(cfgBackupDir);
+
+        var binaryHashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string file in Directory.GetFiles(cliDir, "*", SearchOption.AllDirectories))
+        {
+            string rel = Path.GetRelativePath(cliDir, file).Replace('\\', '/');
+            string dest = Path.Combine(binBackupDir, rel.Replace('/', '\\'));
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            File.Copy(file, dest, overwrite: true);
+            binaryHashes[rel] = ComputeSha256Hex(File.ReadAllBytes(dest));
+        }
+
+        var configHashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string cfgName in new[] { "config.json", "config.lkg.json", "intent-journal.json" })
+        {
+            string src = Path.Combine(dataRoot, cfgName);
+            string dst = Path.Combine(cfgBackupDir, cfgName);
+            File.Copy(src, dst, overwrite: true);
+            configHashes[cfgName] = ComputeSha256Hex(File.ReadAllBytes(dst));
+        }
+        File.Copy(Path.Combine(dataRoot, "install-manifest.json"), Path.Combine(cfgBackupDir, "install-manifest.json"), overwrite: true);
+
+        var rollbackManifest = new
+        {
+            schemaVersion = 1,
+            role = "Client",
+            instanceId = "default",
+            serviceName = "SqlTunnelClient",
+            serviceAccount = "NT SERVICE\\SqlTunnelClient",
+            installRoot = cliDir,
+            dataRoot,
+            previousVersion,
+            targetVersion,
+            previousWasRunning = false,
+            createdAtUtc = "2026-11-24T13:00:00Z",
+            configSha256 = configHashes["config.json"],
+            configHashes,
+            binaryHashes
+        };
+
+        File.WriteAllText(
+            Path.Combine(rollbackSnapshotDir, "rollback-manifest.json"),
+            JsonSerializer.Serialize(rollbackManifest, IndentedJsonOptions));
+    }
+
     private static void SeedStagedReleaseBundle(string releaseDir, string version, string repoRoot, bool includeWebAndAllRoles)
     {
         string gwDir = Path.Combine(releaseDir, "Gateway");
@@ -465,6 +697,18 @@ Write-Output ""PARSED=$($files.Count)""
                 mode = "unsigned-lab",
                 productionAllowed = false,
                 reason = "Lab simulation bundle"
+            },
+            knownLimitations = new[]
+            {
+                "Unsigned lab build (mode: unsigned-lab); production deployment blocked per QA-03."
+            },
+            evidence = new
+            {
+                traceabilityMatrix = "docs/traceability.csv",
+                acceptanceGates = "docs/acceptance.md",
+                deploymentGuide = "docs/deployment-guide.md",
+                sbom = "sbom.cdx.json",
+                checksums = "SHA256SUMS.txt"
             },
             components = new[]
             {

@@ -94,18 +94,24 @@ $manifest = $null
 if (Test-Path -LiteralPath $manifestPath) {
     try {
         $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-        $ok = ($manifest.schemaVersion -eq 1 -and -not [string]::IsNullOrWhiteSpace($manifest.version) -and $null -ne $manifest.signing)
-        Add-CheckResult -Check 'ReleaseManifest' -Passed $ok -Detail "version=$($manifest.version), mode=$($manifest.signing.mode), commit=$($manifest.source.commit)"
+        $hasLimitations = ($null -ne $manifest.PSObject.Properties['knownLimitations'] -and @($manifest.knownLimitations).Count -gt 0)
+        $hasEvidence = ($null -ne $manifest.PSObject.Properties['evidence'] -and $null -ne $manifest.evidence)
+        $ok = ($manifest.schemaVersion -eq 1 -and -not [string]::IsNullOrWhiteSpace($manifest.version) -and $null -ne $manifest.signing -and $hasLimitations -and $hasEvidence)
+        Add-CheckResult -Check 'ReleaseManifest' -Passed $ok -Detail "version=$($manifest.version), mode=$($manifest.signing.mode), commit=$($manifest.source.commit), limitations=$hasLimitations, evidence=$hasEvidence"
     }
     catch {
         Add-CheckResult -Check 'ReleaseManifest' -Passed $false -Detail $_.Exception.Message
     }
 }
 
-# 2. SHA256SUMS.txt verification
+$pdbFiles = @(Get-ChildItem -LiteralPath $ReleaseDir -Filter '*.pdb' -Recurse -File)
+Add-CheckResult -Check 'NoDebugSymbols' -Passed ($pdbFiles.Count -eq 0) -Detail $(if ($pdbFiles.Count -eq 0) { 'Zero .pdb files in release bundle' } else { "Found $($pdbFiles.Count) .pdb file(s): $($pdbFiles.Name -join ', ')" })
+
+# 2. SHA256SUMS.txt verification (exact coverage: no missing, tampered, or unlisted files)
 if (Test-Path -LiteralPath $sumsPath) {
     $sumErrors = @()
     $sumCount = 0
+    $listedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $lines = Get-Content -LiteralPath $sumsPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
     foreach ($line in $lines) {
         if ($line -notmatch '^([0-9a-fA-F]{64})\s{2}(.+)$') {
@@ -114,6 +120,7 @@ if (Test-Path -LiteralPath $sumsPath) {
         }
         $expected = $Matches[1].ToLowerInvariant()
         $rel = $Matches[2].Trim()
+        $null = $listedSet.Add($rel)
         $full = Join-Path $ReleaseDir ($rel -replace '/', '\')
         if (-not (Test-Path -LiteralPath $full)) {
             $sumErrors += "Missing file: $rel"
@@ -125,7 +132,15 @@ if (Test-Path -LiteralPath $sumsPath) {
         }
         $sumCount++
     }
-    Add-CheckResult -Check 'Sha256Checksums' -Passed ($sumCount -gt 0 -and $sumErrors.Count -eq 0) -Detail $(if ($sumErrors.Count -eq 0) { "Verified $sumCount files" } else { "$($sumErrors.Count) errors: $($sumErrors -join '; ')" })
+    $actualRelFiles = Get-ChildItem -LiteralPath $ReleaseDir -Recurse -File |
+        Where-Object { $_.FullName -ne $sumsPath } |
+        ForEach-Object { [System.IO.Path]::GetRelativePath($ReleaseDir, $_.FullName).Replace('\', '/') }
+    foreach ($af in $actualRelFiles) {
+        if (-not $listedSet.Contains($af)) {
+            $sumErrors += "Unlisted file on disk: $af"
+        }
+    }
+    Add-CheckResult -Check 'Sha256Checksums' -Passed ($sumCount -gt 0 -and $sumErrors.Count -eq 0) -Detail $(if ($sumErrors.Count -eq 0) { "Verified $sumCount files (0 unlisted)" } else { "$($sumErrors.Count) errors: $($sumErrors -join '; ')" })
 }
 
 # 3. CycloneDX 1.5 SBOM structure
@@ -141,7 +156,18 @@ if (Test-Path -LiteralPath $sbomPath) {
         )
         $badComps = @($sbom.components | Where-Object { -not $_.type -or -not $_.name -or -not $_.version -or -not $_.purl })
         if ($badComps.Count -gt 0) { $sbomOk = $false }
-        Add-CheckResult -Check 'CycloneDxSbom' -Passed $sbomOk -Detail "format=$($sbom.bomFormat) $($sbom.specVersion), components=$(@($sbom.components).Count), invalid=$($badComps.Count)"
+        $depsPresent = @(Get-ChildItem -LiteralPath $ReleaseDir -Filter '*.deps.json' -Recurse -File).Count -gt 0
+        $runtimePackComps = @($sbom.components | Where-Object {
+            $_.name -like '*.Runtime.*' -or (
+                $null -ne $_.PSObject.Properties['properties'] -and
+                $null -ne $_.properties -and
+                ($_.properties | Where-Object { $_.name -eq 'sqltunnel:componentKind' -and $_.value -eq 'dotnet-runtime-pack' })
+            )
+        })
+        if ($depsPresent -and $runtimePackComps.Count -eq 0) {
+            $sbomOk = $false
+        }
+        Add-CheckResult -Check 'CycloneDxSbom' -Passed $sbomOk -Detail "format=$($sbom.bomFormat) $($sbom.specVersion), components=$(@($sbom.components).Count), runtimePacks=$($runtimePackComps.Count), invalid=$($badComps.Count)"
     }
     catch {
         Add-CheckResult -Check 'CycloneDxSbom' -Passed $false -Detail $_.Exception.Message
@@ -237,12 +263,14 @@ if (-not $SkipSmokeTests) {
     $gwCfg = Join-Path $ReleaseDir 'config\gateway.example.json'
     $clExe = Join-Path $ReleaseDir 'Client\SqlTunnel.Client.exe'
     $clCfg = Join-Path $ReleaseDir 'config\client.example.json'
+    $trayExe = Join-Path $ReleaseDir 'Tray\SqlTunnel.Tray.exe'
 
     foreach ($smoke in @(
         @{ Name = 'Gateway_Version'; Exe = $gwExe; Args = @('--version') },
         @{ Name = 'Gateway_ValidateConfig'; Exe = $gwExe; Args = @('--validate-config', '--config', $gwCfg) },
         @{ Name = 'Client_Version'; Exe = $clExe; Args = @('--version') },
-        @{ Name = 'Client_ValidateConfig'; Exe = $clExe; Args = @('--validate-config', '--config', $clCfg) }
+        @{ Name = 'Client_ValidateConfig'; Exe = $clExe; Args = @('--validate-config', '--config', $clCfg) },
+        @{ Name = 'Tray_Version'; Exe = $trayExe; Args = @('--version') }
     )) {
         if (Test-Path -LiteralPath $smoke.Exe) {
             try {

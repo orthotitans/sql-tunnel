@@ -63,7 +63,7 @@ if (-not $IsWindows) {
 $IsSimulation = $DryRun.IsPresent -or $WhatIfPreference
 $elevated = Test-IsElevated
 if (-not $elevated -and -not $IsSimulation) {
-    Write-Error 'Administrator privileges are required to uninstall the SQL Tunnel Windows service. No changes were made.'
+    [Console]::Error.WriteLine('Administrator privileges are required to uninstall the SQL Tunnel Windows service. No changes were made.')
     exit 3
 }
 

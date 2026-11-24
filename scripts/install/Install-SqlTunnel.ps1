@@ -175,7 +175,7 @@ if ($arch -ne [System.Runtime.InteropServices.Architecture]::X64) {
 # 2. Elevation validation (WIN-02-T02) — fail BEFORE any partial changes
 $elevated = Test-IsElevated
 if (-not $elevated -and -not $IsSimulation) {
-    Write-Error 'Administrator privileges are required to install the Windows service and configure restricted Program Files / ProgramData ACLs. No changes were made.'
+    [Console]::Error.WriteLine('Administrator privileges are required to install the Windows service and configure restricted Program Files / ProgramData ACLs. No changes were made.')
     exit 3
 }
 
@@ -213,8 +213,20 @@ elseif (-not (Test-Path -LiteralPath (Join-Path $SourceDir $ExeName))) {
 }
 
 # 4. Configuration & port/firewall prerequisite validation (WIN-02)
+$TargetConfigJsonPath = Join-Path $DataRoot 'config.json'
 $TargetSettingsPath = Join-Path $DataRoot 'settings.json'
-$EffectiveConfigSource = if ($ConfigPath) { $ConfigPath } elseif (Test-Path -LiteralPath $TargetSettingsPath) { $TargetSettingsPath } else { $null }
+$EffectiveConfigSource = if ($ConfigPath) {
+    $ConfigPath
+}
+elseif (Test-Path -LiteralPath $TargetConfigJsonPath) {
+    $TargetConfigJsonPath
+}
+elseif (Test-Path -LiteralPath $TargetSettingsPath) {
+    $TargetSettingsPath
+}
+else {
+    $null
+}
 $ParsedConfig = $null
 
 if ($ConfigPath -and -not (Test-Path -LiteralPath $ConfigPath)) {
@@ -301,26 +313,37 @@ if ($ConfigureFirewall) {
     }
 }
 
-# Check certificate availability in LocalMachine\My (unless -SkipCertCheck)
+# Check certificate availability across all configured certificates (unless -SkipCertCheck)
 if (-not $SkipCertCheck -and $ParsedConfig) {
-    $certFp = $null
-    if ($Role -eq 'Gateway' -and $ParsedConfig.listener.certificate) {
-        $certFp = [string]$ParsedConfig.listener.certificate.fingerprintSha256
+    $certSpecs = @()
+    if ($Role -eq 'Gateway' -and $ParsedConfig.listener -and $ParsedConfig.listener.certificate) {
+        $certSpecs += $ParsedConfig.listener.certificate
     }
-    elseif ($Role -eq 'Client' -and $ParsedConfig.profiles -and $ParsedConfig.profiles.Count -gt 0) {
-        $certFp = [string]$ParsedConfig.profiles[0].certificate.fingerprintSha256
-    }
-    if ($certFp -and ($certFp -notmatch '^(A{64}|B{64}|C{64})$')) {
-        $foundCert = Get-ChildItem -Path 'Cert:\LocalMachine\My' -ErrorAction SilentlyContinue |
-            Where-Object {
-                $sha256 = ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::HashData($_.RawData))).Replace('-', '')
-                $sha256 -ieq $certFp -or $_.Thumbprint -ieq $certFp
+    elseif ($Role -eq 'Client' -and $ParsedConfig.profiles) {
+        foreach ($prof in $ParsedConfig.profiles) {
+            if ($prof.certificate) {
+                $certSpecs += $prof.certificate
             }
-        if (-not $foundCert) {
-            Write-Warning "Certificate matching '$certFp' was not found in Cert:\LocalMachine\My. Provision certificate and grant private key Read access to '$ServiceAccount' before starting the service."
+        }
+    }
+    foreach ($certSpec in $certSpecs) {
+        $certFp = [string]$certSpec.fingerprintSha256
+        if ($certFp -and ($certFp -notmatch '^(A{64}|B{64}|C{64})$')) {
+            $storeLoc = if ($certSpec.PSObject.Properties['storeLocation'] -and [string]$certSpec.storeLocation -eq 'CurrentUser') { 'CurrentUser' } else { 'LocalMachine' }
+            $storePath = "Cert:\$storeLoc\My"
+            $foundCert = Get-ChildItem -Path $storePath -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $sha256 = ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::HashData($_.RawData))).Replace('-', '')
+                    $sha256 -ieq $certFp -or $_.Thumbprint -ieq $certFp
+                }
+            if (-not $foundCert) {
+                Write-Warning "Certificate matching '$certFp' was not found in $storePath. Provision certificate and grant private key Read access to '$ServiceAccount' before starting the service."
+            }
         }
     }
 }
+
+$EventSourceName = "SqlTunnel$Role"
 
 # Print execution plan summary
 $planSummary = [ordered]@{
@@ -328,6 +351,7 @@ $planSummary = [ordered]@{
     InstanceId        = $InstanceId
     ServiceName       = $ServiceName
     ServiceAccount    = $ServiceAccount
+    EventLogSource    = $EventSourceName
     StartupType       = $StartupType
     SourceDir         = $SourceDir
     InstallRoot       = $InstallRoot
@@ -417,6 +441,18 @@ if ($PSCmdlet.ShouldProcess($ServiceName, "Register/update Windows service ($Ser
         throw "sc.exe failure failed ($($failRes.ExitCode)): $($failRes.Output)"
     }
     $null = Invoke-Sc -ScArgs @('failureflag', $ServiceName, '1')
+}
+
+# 8b. Register Windows Event Log source during elevated install (OBS-04)
+if ($PSCmdlet.ShouldProcess($EventSourceName, "Register Windows Event Log source in 'Application' log")) {
+    try {
+        if (-not [System.Diagnostics.EventLog]::SourceExists($EventSourceName)) {
+            [System.Diagnostics.EventLog]::CreateEventSource($EventSourceName, 'Application')
+        }
+    }
+    catch {
+        Write-Warning "Unable to register Windows Event Log source '$EventSourceName': $($_.Exception.Message)"
+    }
 }
 
 # 9. Apply final NTFS ACLs including NT SERVICE\<ServiceName> (now resolvable in SCM)

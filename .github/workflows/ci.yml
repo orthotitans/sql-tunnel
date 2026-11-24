@@ -25,19 +25,42 @@ jobs:
           cache: "npm"
           cache-dependency-path: src/SqlTunnel.Web/package-lock.json
 
-      - name: Build and test web UI
+      - name: Install web UI dependencies
         working-directory: src/SqlTunnel.Web
-        run: |
-          npm ci
-          npm run typecheck
-          npm test
-          npm run build
+        run: npm ci
 
       - name: Restore .NET dependencies
         run: dotnet restore SqlTunnel.sln --locked-mode
 
       - name: Build solution
         run: dotnet build SqlTunnel.sln --no-restore -c Release
+
+      - name: Validate OpenSpec, contracts, and TS API client before web build
+        shell: pwsh
+        run: |
+          npx --yes @fission-ai/openspec@2.1.1 validate build-sql-tunnel-v2 --strict
+          if ($LASTEXITCODE -ne 0) { throw "OpenSpec validation failed ($LASTEXITCODE)" }
+          ./scripts/validate-contracts.ps1
+
+      - name: Typecheck, test, build, E2E, and audit web UI
+        working-directory: src/SqlTunnel.Web
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
+          npx playwright install chromium
+          npm run test:e2e
+          npm audit --omit=dev
+
+      - name: Audit .NET packages for known vulnerabilities
+        shell: pwsh
+        run: |
+          $vulnOut = & dotnet list SqlTunnel.sln package --vulnerable --include-transitive 2>&1
+          $vulnOut | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) { throw "dotnet list package --vulnerable failed ($LASTEXITCODE)" }
+          if (($vulnOut | Out-String) -match 'has the following vulnerable packages') {
+            throw 'Vulnerable NuGet packages detected.'
+          }
 
       - name: Run unit tests
         run: dotnet test tests/SqlTunnel.Unit.Tests/SqlTunnel.Unit.Tests.csproj --no-build -c Release
@@ -51,6 +74,16 @@ jobs:
       - name: Run Windows hosting tests
         run: dotnet test tests/SqlTunnel.Windows.Tests/SqlTunnel.Windows.Tests.csproj --no-build -c Release
 
-      - name: Validate contracts and OpenSpec
+      - name: Run SQL forwarding tests
+        run: dotnet test tests/SqlTunnel.Sql.Tests/SqlTunnel.Sql.Tests.csproj --no-build -c Release
+
+      - name: Run performance qualification tests
+        run: dotnet test tests/SqlTunnel.Performance.Tests/SqlTunnel.Performance.Tests.csproj --no-build -c Release
+
+      - name: Publish and verify release bundle
         shell: pwsh
-        run: ./scripts/validate-contracts.ps1
+        run: |
+          ./scripts/publish.ps1 -Clean
+          [xml]$props = Get-Content Directory.Build.props -Raw
+          $ver = ($props.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ } | Select-Object -First 1).Trim()
+          ./scripts/verify/Verify-SqlTunnelRelease.ps1 -ReleaseDir "artifacts/release/$ver" -ReportOutPath artifacts/verify-report.json
