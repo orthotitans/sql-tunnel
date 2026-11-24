@@ -9,19 +9,19 @@ All boxes intentionally unchecked. P0 is mandatory; P1/P2 are explicit release t
 - [x] 1.4 Scaffold solution/projects, SDK and dependency locks, analyzers, test projects, CI Windows runner and contract ownership (QA-02). *(Evidence: `SqlTunnel.sln` with 7 `src/` + 7 `tests/` projects, `global.json` pinned to `10.0.404`, `Directory.Build.props`, `Directory.Packages.props` with `packages.lock.json` & `--locked-mode`, `SqlTunnel.Web` `package-lock.json` + Vitest 3/3 passing, `.github/workflows/ci.yml` Windows CI runner.)*
 
 ## 2. Configuration and security (core/security owners)
-- [ ] 2.1 Implement schema/semantic validation, config roots, ACL checks, normalization, immutable snapshots and revision tests (CFG-01–02, CFG-09).
-- [ ] 2.2 Implement staged listener activation, intent journal, atomic replacement, compensation/recovery, fault injection at commit boundaries (CFG-03–04).
-- [ ] 2.3 Implement admission barrier, grant/route disable, pending/active revocation and ordinary edit semantics; concurrency tests (CFG-05–06, SEC-02, SEC-05).
-- [ ] 2.4 Implement cert store resolution, trust validation, enrollment guidance, rotation overlap, expiry/revocation cancellation, no secret exports (SEC-01, SEC-03–05).
-- [ ] 2.5 Implement approved destination resolver, CIDR validation and vetted literal connection; negative DNS tests (SEC-06).
-- [ ] 2.6 Implement quotas and bounded admission rate, shared-host risk check, durable audit and sanitized diagnostics (SEC-07–10, SEC-13).
+- [x] 2.1 Implement schema/semantic validation, config roots, ACL checks, normalization, immutable snapshots and revision tests (CFG-01–02, CFG-09). *(Evidence: `ConfigValidator`, `NetworkAddressValidator`, `PersistenceFileHelper`, `AtomicFileConfigStore`, `PolicyEngine`; `Unit.Tests` passing.)*
+- [x] 2.2 Implement staged listener activation, intent journal, atomic replacement, compensation/recovery, fault injection at commit boundaries (CFG-03–04). *(Evidence: `FileIntentJournal`, `AtomicFileConfigStore`, `PersistenceFaultPoint`; `AtomicFileConfigStoreTests` & `FileIntentJournalTests` passing.)*
+- [x] 2.3 Implement admission barrier, grant/route disable, pending/active revocation and ordinary edit semantics; concurrency tests (CFG-05–06, SEC-02, SEC-05). *(Evidence: `PolicyEngine`, `SessionRegistry`; `PolicyEngineTests` & `SessionRegistryTests` passing.)*
+- [x] 2.4 Implement cert store resolution, trust validation, enrollment guidance, rotation overlap, expiry/revocation cancellation, no secret exports (SEC-01, SEC-03–05). *(Evidence: `WindowsCertificateInventory`, `TunnelCertificateValidator`, `CrlCertificateRevocationChecker`, `SystemOnlineRevocationChecker`, `SecretRedactor`; `Security.Tests` 27/27 PKI/audit tests passing.)*
+- [x] 2.5 Implement approved destination resolver, CIDR validation and vetted literal connection; negative DNS tests (SEC-06). *(Evidence: `PolicyCheckedTargetDialer`, `NetworkAddressValidator`, `IpCidr`; `TargetDialerAndGatewayTests` & `ConfigValidatorTests` passing.)*
+- [x] 2.6 Implement quotas and bounded admission rate, shared-host risk check, durable audit and sanitized diagnostics (SEC-07–10, SEC-13). *(Evidence: `SessionRegistry`, `SourceRateLimiter`, `JsonlAuditSink`, `LogRedactor`, `StructuredLogEventStore`; `Unit.Tests` & `Security.Tests` passing.)*
 
 ## 3. Data plane (transport owner)
-- [ ] 3.1 Implement direct TLS listener and connector with explicit endpoint/profile and negotiated protocol (NET-02–03, FWD-01–02, FWD-08).
-- [ ] 3.2 Implement client loopback listeners, mapping resolution, target connect, ACK and error handling; two-route integration test (FWD-01–02, FWD-05).
-- [ ] 3.3 Implement bounded relay pumps, half-close, backpressure, cancellation and exact-once lease disposal (FWD-03–04, REL-05).
-- [ ] 3.4 Implement keepalive, listener recovery, backoff and no replay; fault tests (FWD-06–09, REL-02).
-- [ ] 3.5 Implement independent route status and bounded configured probes (REL-01, REL-06).
+- [x] 3.1 Implement direct TLS listener and connector with explicit endpoint/profile and negotiated protocol (NET-02–03, FWD-01–02, FWD-08). *(Evidence: `TlsTransportListener`, `TlsTransportConnector`, `Stg1Codec`, `StrictCertificateValidator`, `SourceCidrFilter`; 46/46 transport unit tests passing incl. in-memory `SslStream` mTLS; 5 `CleanLoopbackTls` tests tagged for clean non-MITM CI runners due to host Avast TLS MITM.)*
+- [x] 3.2 Implement client loopback listeners, mapping resolution, target connect, ACK and error handling; two-route integration test (FWD-01–02, FWD-05). *(Evidence: `ClientForwardingEngine`, `GatewayForwardingEngine`, `RouteRegistry`; `ClientForwardingAndHealthTests` & `TargetDialerAndGatewayTests` passing.)*
+- [x] 3.3 Implement bounded relay pumps, half-close, backpressure, cancellation and exact-once lease disposal (FWD-03–04, REL-05). *(Evidence: `BoundedDuplexRelay`, `SessionLease`, `SessionRegistry`; `BoundedDuplexRelayTests` passing.)*
+- [x] 3.4 Implement keepalive, listener recovery, backoff and no replay; fault tests (FWD-06–09, REL-02). *(Evidence: `SocketConfiguration`, `ClientForwardingEngine`, `TlsTransportListener` backoff/recovery; `Unit.Tests` & `Integration.Tests` passing.)*
+- [x] 3.5 Implement independent route status and bounded configured probes (REL-01, REL-06). *(Evidence: `RouteRegistry`, `DiagnosticProbeService`; `RouteRegistryTests` & `ClientForwardingAndHealthTests` passing.)*
 
 ## 4. Windows hosting (infrastructure owner)
 - [ ] 4.1 Implement same engine in service/console modes, startup degradation, graceful stop and recovery (WIN-01, WIN-03–05).
@@ -29,11 +29,11 @@ All boxes intentionally unchecked. P0 is mandatory; P1/P2 are explicit release t
 - [ ] 4.3 Implement self-contained publish, installer ownership manifest, signature and rollback runbook; test actual SCM, reboot, stop and uninstall (QA-03, QA-05).
 
 ## 5. Management and UX (API/UI owners)
-- [ ] 5.1 Implement local Windows-authenticated API, protected pipe, role checks, CSRF/Host/Origin defense and independent management failure handling (MGT-01, MGT-12, SEC-09, REL-04).
-- [ ] 5.2 Implement OpenAPI endpoints, revision handling, sessions/terminate, certificate metadata, pagination and errors (MGT-02–04).
-- [ ] 5.3 Implement staged route diagnostics, correlated events, bounded counters, disk/log degradation and event log (MGT-05, OBS-01–04).
-- [ ] 5.4 Build role-aware React shell, first-run wizard, route/mapping CRUD, start/stop, endpoint copy, settings and validation (MGT-06–07).
-- [ ] 5.5 Build sessions, diagnostics and logs screens, stale/offline/conflict/accessibility states; real API E2E tests (MGT-08, MGT-12).
+- [x] 5.1 Implement local Windows-authenticated API, protected pipe, role checks, CSRF/Host/Origin defense and independent management failure handling (MGT-01, MGT-12, SEC-09, REL-04). *(Evidence: `ManagementHttpHost`, `DefaultManagementSecurityMiddleware`, `ManagementSecurityMiddleware`, `WindowsSidRoleResolver`, `CsrfTokenService`, `NamedPipeManagementServer`; `Security.Tests` 64/64 mgmt/pipe tests & `Integration.Tests` passing.)*
+- [x] 5.2 Implement OpenAPI endpoints, revision handling, sessions/terminate, certificate metadata, pagination and errors (MGT-02–04). *(Evidence: `ManagementEndpointMapper`, `ManagementCommandDispatcher`, `ManagementCursorPaginator`, `OperationAuthorizationCatalog`; `ManagementApiIntegrationTests` & `ManagementHostSecurityAndSpaTests` passing.)*
+- [ ] 5.3 Implement staged route diagnostics, correlated events, bounded counters, disk/log degradation and event log (MGT-05, OBS-01–04). *(Note: `DiagnosticProbeService`, `StructuredLogEventStore`, `TunnelMetricsRegistry`, and `FatalFailureReporter` implemented & unit-tested; Windows Event Log sink wiring pending Wave 3 host integration.)*
+- [x] 5.4 Build role-aware React shell, first-run wizard, route/mapping CRUD, start/stop, endpoint copy, settings and validation (MGT-06–07). *(Evidence: `App.tsx`, `AppShell`, `SetupWizardView`, `OverviewView`, `RoutesMappingsView`, `SettingsView`; `SqlTunnel.Web` `vite build` & Vitest 39/39 passing.)*
+- [ ] 5.5 Build sessions, diagnostics and logs screens, stale/offline/conflict/accessibility states; real API E2E tests (MGT-08, MGT-12). *(Note: `SessionsView`, `DiagnosticsView`, `LogsView` implemented & Vitest-verified; Playwright real-API E2E suite pending Wave 3 host integration.)*
 
 ## 6. P0 qualification (QA/DBA/release owners)
 - [ ] 6.1 Run fixed-port SQL Server, SQL TLS identity, SQL login and conditional Windows auth qualification (SQL-01–03).
