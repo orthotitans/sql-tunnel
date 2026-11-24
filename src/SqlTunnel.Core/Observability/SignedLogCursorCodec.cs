@@ -78,7 +78,19 @@ internal sealed class SignedLogCursorCodec
         }
 
         Span<byte> decoded = stackalloc byte[TotalLength];
-        if (!Base64Url.TryDecodeFromChars(cursor, decoded, out int bytesWritten) || bytesWritten != TotalLength)
+        bool decodedOk;
+        int bytesWritten;
+        try
+        {
+            decodedOk = Base64Url.TryDecodeFromChars(cursor, decoded, out bytesWritten);
+        }
+        catch (FormatException)
+        {
+            decodedOk = false;
+            bytesWritten = 0;
+        }
+
+        if (!decodedOk || bytesWritten != TotalLength)
         {
             throw new ObservabilityRequestException(ErrorCode.InvalidRequest, "Malformed pagination cursor.");
         }
