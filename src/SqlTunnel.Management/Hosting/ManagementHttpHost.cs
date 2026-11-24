@@ -12,6 +12,7 @@ using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
+using SqlTunnel.Management.Auth;
 using SqlTunnel.Management.Contracts;
 using SqlTunnel.Management.Endpoints;
 
@@ -22,8 +23,21 @@ public static class ManagementServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(services);
 
         services.TryAddSingleton<IClock>(SystemClock.Instance);
-        services.TryAddSingleton<ICsrfTokenIssuer, HmacCsrfTokenIssuer>();
-        services.TryAddSingleton<IManagementIdentityResolver, WindowsClaimsIdentityResolver>();
+        services.TryAddSingleton(sp => ManagementAuthPipeFactories.CreateCsrfTokenService(sp.GetRequiredService<IClock>()));
+        services.TryAddSingleton<ICsrfTokenIssuer>(sp => new CsrfTokenServiceAdapter(sp.GetRequiredService<CsrfTokenService>()));
+        services.TryAddSingleton(sp =>
+        {
+            ManagementHostOptions? hostOptions = sp.GetService<ManagementHostOptions>();
+            if (hostOptions is not null)
+            {
+                return ManagementAuthPipeFactories.CreateRoleResolver(hostOptions);
+            }
+
+            ManagementConfig config = sp.GetRequiredService<ManagementConfig>();
+            return new WindowsSidRoleResolver(WindowsRoleResolverOptions.FromConfig(config));
+        });
+        services.TryAddSingleton<WindowsClaimsIdentityResolver>();
+        services.TryAddSingleton<IManagementIdentityResolver, CompositeWindowsManagementIdentityResolver>();
         services.TryAddSingleton<IManagementCommandDispatcher, ManagementCommandDispatcher>();
         services.TryAddSingleton<IManagementSecurityConfigurer, DefaultManagementSecurityConfigurer>();
 

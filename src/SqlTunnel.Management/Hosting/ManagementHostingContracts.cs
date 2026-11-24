@@ -21,6 +21,10 @@ public sealed class ManagementHostOptions
 
     public bool EnableNegotiateAuthentication { get; init; } = true;
 
+    public bool PortableMode { get; init; }
+
+    public string? PortableOwnerSid { get; init; }
+
     public Action<IWebHostBuilder>? ConfigureWebHost { get; init; }
 
     public Action<IServiceCollection>? ConfigureAdditionalServices { get; init; }
