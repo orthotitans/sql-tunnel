@@ -180,10 +180,10 @@ internal static class SecurityFaultHelpers
             Logging = new LoggingConfig(),
             Features = features ?? FeaturesConfig.DefaultP0,
             Listener = new ListenerConfig(
-                "127.0.0.1",
+                "10.20.0.10",
                 7443,
                 TransportKind.TcpTls,
-                ["127.0.0.1/32"],
+                ["10.30.0.0/24"],
                 new CertificateRef(CertificateStoreLocation.CurrentUser, listenerCertFp),
                 new TrustConfig([trustedRootFp], RevocationModeSetting.Online)),
             Routes = routes,
