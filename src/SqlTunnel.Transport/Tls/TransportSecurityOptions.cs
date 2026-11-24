@@ -34,6 +34,10 @@ public sealed class TlsTransportServerOptions
 
     public Action<IPAddress>? OnPreTlsRejected { get; init; }
 
+    public Func<IPAddress, IDisposable?>? TryAdmitPendingConnection { get; init; }
+
+    public Action<IPAddress>? OnPendingRejected { get; init; }
+
     public Func<X509Certificate2, string?>? IdentityResolver { get; init; }
 }
 

@@ -12,6 +12,8 @@ public sealed class TlsAuthenticatedDuplex : IAuthenticatedDuplex
 {
     private readonly Socket _socket;
     private readonly Func<CancellationToken, Task>? _completeWritesOverride;
+    private IDisposable? _pendingLease;
+    private int _aborted;
     private int _disposed;
 
     internal TlsAuthenticatedDuplex(
@@ -25,7 +27,9 @@ public sealed class TlsAuthenticatedDuplex : IAuthenticatedDuplex
         TransportKind transport,
         SslProtocols negotiatedProtocol,
         string negotiatedApplicationProtocol,
-        Func<CancellationToken, Task>? completeWritesOverride = null)
+        Func<CancellationToken, Task>? completeWritesOverride = null,
+        IDisposable? pendingLease = null,
+        TimeSpan handshakeElapsed = default)
     {
         ConnectionId = connectionId;
         _socket = socket ?? throw new ArgumentNullException(nameof(socket));
@@ -41,7 +45,14 @@ public sealed class TlsAuthenticatedDuplex : IAuthenticatedDuplex
         NegotiatedProtocol = negotiatedProtocol;
         NegotiatedApplicationProtocol = negotiatedApplicationProtocol;
         _completeWritesOverride = completeWritesOverride;
+        _pendingLease = pendingLease;
+        HandshakeElapsed = handshakeElapsed > TimeSpan.Zero ? handshakeElapsed : TimeSpan.Zero;
     }
+
+    internal TimeSpan HandshakeElapsed { get; }
+
+    internal void ReleasePendingLease() =>
+        Interlocked.Exchange(ref _pendingLease, null)?.Dispose();
 
     public Guid ConnectionId { get; }
 
@@ -95,14 +106,14 @@ public sealed class TlsAuthenticatedDuplex : IAuthenticatedDuplex
 
     public void Abort()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        if (Interlocked.Exchange(ref _aborted, 1) != 0 || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
+        ReleasePendingLease();
         SocketConfiguration.AbortSocket(_socket);
         Stream.Dispose();
-        PeerCertificate?.Dispose();
     }
 
     public async ValueTask DisposeAsync()
@@ -112,6 +123,7 @@ public sealed class TlsAuthenticatedDuplex : IAuthenticatedDuplex
             return;
         }
 
+        ReleasePendingLease();
         await Stream.DisposeAsync().ConfigureAwait(false);
         _socket.Dispose();
         PeerCertificate?.Dispose();

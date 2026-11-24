@@ -111,8 +111,14 @@ public sealed class NetworkChangeMonitor : IAsyncDisposable
             else
             {
                 _source.NetworkChanged -= OnSourceNetworkChanged;
-                _debounceCts?.Cancel();
-                _debounceCts?.Dispose();
+                try
+                {
+                    _debounceCts?.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+
                 _debounceCts = null;
                 _lifecycleCts?.Cancel();
                 _lifecycleCts?.Dispose();
@@ -123,7 +129,8 @@ public sealed class NetworkChangeMonitor : IAsyncDisposable
 
     private void OnSourceNetworkChanged(object? sender, EventArgs e)
     {
-        CancellationTokenSource? debounceToRun;
+        CancellationTokenSource currentDebounce;
+        CancellationToken debounceToken;
         CancellationToken lifecycleToken;
 
         lock (_gate)
@@ -133,17 +140,27 @@ public sealed class NetworkChangeMonitor : IAsyncDisposable
                 return;
             }
 
-            _debounceCts?.Cancel();
-            _debounceCts?.Dispose();
-            _debounceCts = CancellationTokenSource.CreateLinkedTokenSource(_lifecycleCts.Token);
-            debounceToRun = _debounceCts;
+            try
+            {
+                _debounceCts?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            currentDebounce = CancellationTokenSource.CreateLinkedTokenSource(_lifecycleCts.Token);
+            _debounceCts = currentDebounce;
+            debounceToken = currentDebounce.Token;
             lifecycleToken = _lifecycleCts.Token;
         }
 
-        _ = DebounceAndInvokeAsync(debounceToRun.Token, lifecycleToken);
+        _ = DebounceAndInvokeAsync(currentDebounce, debounceToken, lifecycleToken);
     }
 
-    private async Task DebounceAndInvokeAsync(CancellationToken debounceToken, CancellationToken lifecycleToken)
+    private async Task DebounceAndInvokeAsync(
+        CancellationTokenSource ownDebounceCts,
+        CancellationToken debounceToken,
+        CancellationToken lifecycleToken)
     {
         try
         {
@@ -152,11 +169,32 @@ public sealed class NetworkChangeMonitor : IAsyncDisposable
                 await Task.Delay(_debounceInterval, debounceToken).ConfigureAwait(false);
             }
 
+            if (debounceToken.IsCancellationRequested || lifecycleToken.IsCancellationRequested)
+            {
+                return;
+            }
+
             Interlocked.Increment(ref _triggerCount);
             await _onNetworkChangedAsync(lifecycleToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
+        }
+        catch (Exception)
+        {
+            // Prevent unobserved task faults from background network-change callbacks.
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_debounceCts, ownDebounceCts))
+                {
+                    _debounceCts = null;
+                }
+            }
+
+            ownDebounceCts.Dispose();
         }
     }
 
@@ -181,8 +219,13 @@ public sealed class NetworkChangeMonitor : IAsyncDisposable
 
         if (debounce is not null)
         {
-            await debounce.CancelAsync().ConfigureAwait(false);
-            debounce.Dispose();
+            try
+            {
+                await debounce.CancelAsync().ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
         if (lifecycle is not null)

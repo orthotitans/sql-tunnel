@@ -206,7 +206,10 @@ public sealed class BoundedDuplexRelay
         long bytesUp = 0;
         long bytesDown = 0;
         long lastActivityTimestamp = _clock.GetTimestamp();
-        int halfCloseArmed = 0;
+        var timerGate = new Lock();
+        bool timersClosed = false;
+        Task? stopDrainTask = null;
+        Task? halfCloseDrainTask = null;
 
         void TrySetReason(RelayTerminationReason reason)
         {
@@ -218,9 +221,29 @@ public sealed class BoundedDuplexRelay
 
         void AbortBoth()
         {
-            pumpCts.Cancel();
+            try
+            {
+                pumpCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
             clientSide.Abort();
             serverSide.Abort();
+        }
+
+        async Task RunDrainTimerAsync(TimeSpan timeout, RelayTerminationReason reason, CancellationToken cancelToken)
+        {
+            try
+            {
+                await Task.Delay(timeout, cancelToken).ConfigureAwait(false);
+                TrySetReason(reason);
+                AbortBoth();
+            }
+            catch (OperationCanceledException)
+            {
+            }
         }
 
         using CancellationTokenRegistration leaseReg = leaseToken.CanBeCanceled
@@ -235,22 +258,33 @@ public sealed class BoundedDuplexRelay
             ? stopToken.Register(() =>
             {
                 sessionLease?.TransitionToClosing();
-                _ = Task.Run(async () =>
+                bool fireImmediate = false;
+                lock (timerGate)
                 {
-                    try
+                    if (timersClosed || stopDrainTask is not null)
                     {
-                        if (options.StopDrainTimeout > TimeSpan.Zero)
-                        {
-                            await Task.Delay(options.StopDrainTimeout, pumpCts.Token).ConfigureAwait(false);
-                        }
+                        return;
+                    }
 
-                        TrySetReason(RelayTerminationReason.GracefulStopTimedOut);
-                        AbortBoth();
-                    }
-                    catch (OperationCanceledException)
+                    if (options.StopDrainTimeout > TimeSpan.Zero)
                     {
+                        stopDrainTask = RunDrainTimerAsync(
+                            options.StopDrainTimeout,
+                            RelayTerminationReason.GracefulStopTimedOut,
+                            monitorCts.Token);
                     }
-                }, CancellationToken.None);
+                    else
+                    {
+                        stopDrainTask = Task.CompletedTask;
+                        fireImmediate = true;
+                    }
+                }
+
+                if (fireImmediate)
+                {
+                    TrySetReason(RelayTerminationReason.GracefulStopTimedOut);
+                    AbortBoth();
+                }
             })
             : default;
 
@@ -308,32 +342,62 @@ public sealed class BoundedDuplexRelay
 
         void ArmHalfCloseDrain()
         {
-            if (Interlocked.Exchange(ref halfCloseArmed, 1) != 0)
+            bool fireImmediate = false;
+            lock (timerGate)
             {
-                return;
+                if (timersClosed || halfCloseDrainTask is not null)
+                {
+                    return;
+                }
+
+                if (options.HalfCloseDrainTimeout > TimeSpan.Zero)
+                {
+                    halfCloseDrainTask = RunDrainTimerAsync(
+                        options.HalfCloseDrainTimeout,
+                        RelayTerminationReason.HalfCloseDrainTimedOut,
+                        monitorCts.Token);
+                }
+                else
+                {
+                    halfCloseDrainTask = Task.CompletedTask;
+                    fireImmediate = true;
+                }
             }
 
-            _ = Task.Run(async () =>
+            if (fireImmediate)
             {
-                try
-                {
-                    if (options.HalfCloseDrainTimeout > TimeSpan.Zero)
-                    {
-                        await Task.Delay(options.HalfCloseDrainTimeout, pumpCts.Token).ConfigureAwait(false);
-                    }
-
-                    TrySetReason(RelayTerminationReason.HalfCloseDrainTimedOut);
-                    AbortBoth();
-                }
-                catch (OperationCanceledException)
-                {
-                }
-            }, CancellationToken.None);
+                TrySetReason(RelayTerminationReason.HalfCloseDrainTimedOut);
+                AbortBoth();
+            }
         }
 
         async Task PumpAsync(RelayEndpoint source, RelayEndpoint destination, bool isUpDirection)
         {
+            const long LeaseFlushThresholdBytes = 256 * 1024;
+            bool shouldFlush = destination.Stream is not NetworkStream;
             byte[] buffer = ArrayPool<byte>.Shared.Rent(Stg1Constants.RelayBufferSizeBytes);
+            long localBytes = 0;
+            long pendingLeaseBytes = 0;
+
+            void FlushPendingLeaseBytes()
+            {
+                if (pendingLeaseBytes <= 0 || sessionLease is null)
+                {
+                    return;
+                }
+
+                if (isUpDirection)
+                {
+                    sessionLease.RecordBytesUp(pendingLeaseBytes);
+                }
+                else
+                {
+                    sessionLease.RecordBytesDown(pendingLeaseBytes);
+                }
+
+                pendingLeaseBytes = 0;
+            }
+
             try
             {
                 while (!pumpCts.IsCancellationRequested)
@@ -351,20 +415,19 @@ public sealed class BoundedDuplexRelay
                     await destination.Stream
                         .WriteAsync(buffer.AsMemory(0, read), pumpCts.Token)
                         .ConfigureAwait(false);
-                    await destination.Stream
-                        .FlushAsync(pumpCts.Token)
-                        .ConfigureAwait(false);
+                    if (shouldFlush)
+                    {
+                        await destination.Stream
+                            .FlushAsync(pumpCts.Token)
+                            .ConfigureAwait(false);
+                    }
 
                     Volatile.Write(ref lastActivityTimestamp, _clock.GetTimestamp());
-                    if (isUpDirection)
+                    localBytes += read;
+                    pendingLeaseBytes += read;
+                    if (pendingLeaseBytes >= LeaseFlushThresholdBytes || read < Stg1Constants.RelayBufferSizeBytes)
                     {
-                        Interlocked.Add(ref bytesUp, read);
-                        sessionLease?.RecordBytesUp(read);
-                    }
-                    else
-                    {
-                        Interlocked.Add(ref bytesDown, read);
-                        sessionLease?.RecordBytesDown(read);
+                        FlushPendingLeaseBytes();
                     }
                 }
             }
@@ -385,6 +448,16 @@ public sealed class BoundedDuplexRelay
             }
             finally
             {
+                FlushPendingLeaseBytes();
+                if (isUpDirection)
+                {
+                    Volatile.Write(ref bytesUp, localBytes);
+                }
+                else
+                {
+                    Volatile.Write(ref bytesDown, localBytes);
+                }
+
                 ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
             }
         }
@@ -395,6 +468,18 @@ public sealed class BoundedDuplexRelay
         await Task.WhenAll(upTask, downTask).ConfigureAwait(false);
 
         sessionLease?.TransitionToClosing();
+        await stopReg.DisposeAsync().ConfigureAwait(false);
+        await leaseReg.DisposeAsync().ConfigureAwait(false);
+
+        Task? pendingStopDrain;
+        Task? pendingHalfCloseDrain;
+        lock (timerGate)
+        {
+            timersClosed = true;
+            pendingStopDrain = stopDrainTask;
+            pendingHalfCloseDrain = halfCloseDrainTask;
+        }
+
         await monitorCts.CancelAsync().ConfigureAwait(false);
         await pumpCts.CancelAsync().ConfigureAwait(false);
 
@@ -408,9 +493,19 @@ public sealed class BoundedDuplexRelay
             await idleTask.ConfigureAwait(false);
         }
 
+        if (pendingStopDrain is not null)
+        {
+            await pendingStopDrain.ConfigureAwait(false);
+        }
+
+        if (pendingHalfCloseDrain is not null)
+        {
+            await pendingHalfCloseDrain.ConfigureAwait(false);
+        }
+
         return new RelayResult(
-            Interlocked.Read(ref bytesUp),
-            Interlocked.Read(ref bytesDown),
+            Volatile.Read(ref bytesUp),
+            Volatile.Read(ref bytesDown),
             (RelayTerminationReason)Volatile.Read(ref terminationReasonCode),
             firstFault);
     }

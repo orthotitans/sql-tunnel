@@ -9,9 +9,12 @@ using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
+using SqlTunnel.Core.Policy;
 using SqlTunnel.Core.Protocol;
+using SqlTunnel.Core.Sessions;
 using SqlTunnel.TestFixtures;
 using SqlTunnel.Transport.Protocol;
+using SqlTunnel.Transport.Relay;
 using SqlTunnel.Transport.Tls;
 using Xunit;
 
@@ -442,6 +445,257 @@ public sealed class TlsTransportTests
         Assert.Equal(ListenerState.BindFailed, second.State);
         Assert.Equal(ErrorCode.BindFailed, second.LastError);
         Assert.Equal(ListenerState.Bound, first.State);
+    }
+
+    [Fact]
+    public async Task Listener_EnforcesMaxPendingAndSourceRateLimiter_BeforeTlsHandshake()
+    {
+        using var pki = new FakePkiFixture();
+        var clock = new FakeClock();
+        var rateLimiter = new SourceRateLimiter(clock, refillRatePerSecond: 1.0, burstCapacity: 2.0);
+        var sessionRegistry = new SessionRegistry(maxSessions: 10, maxPending: 1, maxPerIdentity: 10, clock: clock, rateLimiter: rateLimiter);
+
+        int validatorCalls = 0;
+        var pendingRejected = new List<IPAddress>();
+
+        var serverOptions = new TlsTransportServerOptions
+        {
+            CertificateResolver = _ => pki.GatewayServerCert,
+            PeerCertificateValidator = (cert, chain, errors, ctx) =>
+            {
+                Interlocked.Increment(ref validatorCalls);
+                return StrictCertificateValidator.Validate(cert, ctx, [pki.RootCa], c => !pki.IsRevokedInTestCrl(c));
+            },
+            HandshakeTimeout = TimeSpan.FromSeconds(5),
+            TryAdmitPendingConnection = ip => sessionRegistry.TryReservePending(ip, out IDisposable? lease) ? lease : null,
+            OnPendingRejected = ip => pendingRejected.Add(ip)
+        };
+
+        await using var listener = new TlsTransportListener(
+            "tls-pending",
+            CreateListenerConfig(pki.GatewayServerFingerprintSha256),
+            DefaultLimits,
+            serverOptions);
+
+        await listener.StartAsync((_, _) => Task.CompletedTask, CancellationToken.None);
+        IPEndPoint endpoint = listener.BoundEndpoint!;
+
+        // 1. Hold 1st TCP connection stalled pre-TLS to occupy the single maxPending slot.
+        using (var stalledClient = new TcpClient())
+        {
+            await stalledClient.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+
+            DateTimeOffset waitDeadline = DateTimeOffset.UtcNow.AddSeconds(2);
+            while (sessionRegistry.PendingCount < 1 && DateTimeOffset.UtcNow < waitDeadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.Equal(1, sessionRegistry.PendingCount);
+
+            // 2. 2nd connection hits maxPending (1) and must be closed immediately pre-TLS.
+            using var excessClient = new TcpClient();
+            await excessClient.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+            byte[] probe = new byte[1];
+            try
+            {
+                int read = await excessClient.GetStream().ReadAsync(probe).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.Equal(0, read);
+            }
+            catch (IOException)
+            {
+            }
+
+            Assert.Equal(0, validatorCalls);
+            Assert.Contains(IPAddress.Loopback, pendingRejected);
+        }
+
+        // Wait for stalled connection to close and release pending slot.
+        DateTimeOffset releaseDeadline = DateTimeOffset.UtcNow.AddSeconds(3);
+        while (sessionRegistry.PendingCount > 0 && DateTimeOffset.UtcNow < releaseDeadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.Equal(0, sessionRegistry.PendingCount);
+
+        // 3. Burst capacity is 2 and already consumed above; 3rd connection must be rejected by SourceRateLimiter pre-TLS.
+        int countBeforeRateLimit = pendingRejected.Count;
+        using var rateLimitedClient = new TcpClient();
+        await rateLimitedClient.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+        byte[] rlBuf = new byte[1];
+        try
+        {
+            int read = await rateLimitedClient.GetStream().ReadAsync(rlBuf).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(0, read);
+        }
+        catch (IOException)
+        {
+        }
+
+        Assert.Equal(0, validatorCalls);
+        Assert.True(pendingRejected.Count > countBeforeRateLimit);
+    }
+
+    [Fact]
+    public async Task Listener_DisposeAsyncAfterTimedOutStopAsync_DoesNotWaitSecondDrainTimeout()
+    {
+        using var pki = new FakePkiFixture();
+        var limits = new LimitsConfig(StopDrainSeconds: 5, HandshakeSeconds: 5);
+        using var enteredAdmission = new ManualResetEventSlim(false);
+        using var releaseAdmission = new ManualResetEventSlim(false);
+        var serverOptions = new TlsTransportServerOptions
+        {
+            CertificateResolver = _ => pki.GatewayServerCert,
+            PeerCertificateValidator = StrictCertificateValidator.Create([pki.RootCa]),
+            TryAdmitPendingConnection = _ =>
+            {
+                enteredAdmission.Set();
+                releaseAdmission.Wait(TimeSpan.FromSeconds(5));
+                return null;
+            }
+        };
+
+        var listener = new TlsTransportListener(
+            "tls-double-drain",
+            CreateListenerConfig(pki.GatewayServerFingerprintSha256),
+            limits,
+            serverOptions);
+
+        await listener.StartAsync((_, _) => Task.CompletedTask, CancellationToken.None);
+
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, listener.BoundEndpoint!.Port);
+        Assert.True(enteredAdmission.Wait(TimeSpan.FromSeconds(2)));
+
+        using var shortStopCts = new CancellationTokenSource(50);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => listener.StopAsync(shortStopCts.Token));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await listener.DisposeAsync();
+        sw.Stop();
+
+        releaseAdmission.Set();
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"DisposeAsync took {sw.Elapsed}, indicating a double-drain wait.");
+    }
+
+    [Fact]
+    public async Task TlsAuthenticatedDuplex_Abort_PreservesPeerCertificateUntilDisposeAsync()
+    {
+        using var pki = new FakePkiFixture();
+        var certCopy = new X509Certificate2(pki.ClientAuthCert);
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        using var stream = new MemoryStream();
+        int pendingDisposed = 0;
+
+        var duplex = new TlsAuthenticatedDuplex(
+            Guid.NewGuid(),
+            socket,
+            stream,
+            certCopy,
+            "id-1",
+            IPAddress.Loopback,
+            7443,
+            TransportKind.TcpTls,
+            SslProtocols.Tls13,
+            Stg1Constants.DirectTlsAlpn,
+            pendingLease: new CallbackDisposable(() => Interlocked.Increment(ref pendingDisposed)),
+            handshakeElapsed: TimeSpan.FromMilliseconds(250));
+
+        Assert.Equal(TimeSpan.FromMilliseconds(250), duplex.HandshakeElapsed);
+
+        duplex.Abort();
+        Assert.Equal(1, pendingDisposed);
+        // PeerCertificate must still be readable (not disposed) after Abort() so concurrent revalidation never hits ObjectDisposedException.
+        Assert.NotNull(duplex.PeerCertificate);
+        Assert.Equal(pki.ClientAuthCert.Thumbprint, duplex.PeerCertificate.Thumbprint);
+
+        await duplex.DisposeAsync();
+        Assert.Equal(1, pendingDisposed);
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(() => _ = certCopy.Thumbprint);
+    }
+
+    [Fact]
+    public async Task GatewayForwardingEngine_IncludesTlsHandshakeElapsedInGatewaySetupBudget()
+    {
+        using var pki = new FakePkiFixture();
+        var clock = new FakeClock();
+        var breaker = new CircuitBreakerRegistry(enabled: false, clock: clock);
+        var routes = new RouteRegistry(clock, breaker);
+        var sessions = new SessionRegistry(clock: clock, routeRegistry: routes);
+        var policy = new PolicyEngine(sessions, routes, breaker, clock);
+
+        var gwConfig = new GatewayConfig
+        {
+            SchemaVersion = 1,
+            Revision = 1,
+            InstanceId = "gw-budget",
+            Management = new ManagementConfig(false, "127.0.0.1", 8787, "Admin", "Operator"),
+            Limits = new LimitsConfig(GatewaySetupSeconds: 18, RequestSeconds: 10),
+            Logging = new LoggingConfig(),
+            Features = FeaturesConfig.DefaultP0,
+            Listener = CreateListenerConfig(pki.GatewayServerFingerprintSha256),
+            Routes = [new RouteConfig("sql-a", "SQL A", RouteEnvironment.Test, "127.0.0.1", 1433, ["127.0.0.1/32"], true, false)],
+            Identities = [new IdentityConfig("id-1", true, [pki.ClientAuthFingerprintSha256], ["sql-a"])],
+            ProbeIntervalSeconds = 60
+        };
+        policy.Publish(gwConfig, 1);
+
+        var engine = new GatewayForwardingEngine(
+            policy,
+            sessions,
+            routes,
+            breaker,
+            new PolicyCheckedTargetDialer(options: new TargetDialOptions { AllowLoopbackTargets = true }),
+            new BoundedDuplexRelay(clock),
+            clock: clock);
+
+        using var blockingReadStream = new NeverCompletingReadStream();
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        var duplex = new TlsAuthenticatedDuplex(
+            Guid.NewGuid(),
+            socket,
+            blockingReadStream,
+            new X509Certificate2(pki.ClientAuthCert),
+            "id-1",
+            IPAddress.Loopback,
+            50000,
+            TransportKind.TcpTls,
+            SslProtocols.Tls13,
+            Stg1Constants.DirectTlsAlpn,
+            handshakeElapsed: TimeSpan.FromSeconds(18));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await engine.HandleConnectionAsync(duplex, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1), $"Expected immediate setup deadline expiry, took {sw.Elapsed}.");
+    }
+
+    private sealed class NeverCompletingReadStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+            return 0;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) { }
+    }
+
+    private sealed class CallbackDisposable(Action onDispose) : IDisposable
+    {
+        public void Dispose() => onDispose();
     }
 
     private static TrustConfig CreateTrust(FakePkiFixture pki) =>

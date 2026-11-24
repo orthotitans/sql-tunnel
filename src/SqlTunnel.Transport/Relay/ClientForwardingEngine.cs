@@ -3,17 +3,25 @@ namespace SqlTunnel.Transport.Relay;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Core.Protocol;
+using SqlTunnel.Transport.Tls;
 
 public sealed record ClientForwardingOptions
 {
     public RelayOptions? RelayOptions { get; init; }
 
     public TimeSpan? SetupDeadlineOverride { get; init; }
+
+    public TimeSpan CredentialRevalidationInterval { get; init; } = TimeSpan.FromSeconds(60);
+
+    public Func<IAuthenticatedDuplex, string, CancellationToken, ValueTask<bool>>? ActiveCredentialValidator { get; init; }
+
+    public Func<IAuthenticatedDuplex, ProfileConfig, CancellationToken, ValueTask<bool>>? ActiveServerCertificateValidator { get; init; }
 
     public IReadOnlyList<TimeSpan> ListenerRetryBackoff { get; init; } =
     [
@@ -41,7 +49,8 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
 
     private readonly ConcurrentDictionary<string, MappingListenerSupervisor> _supervisors = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Guid, Task> _activeConnections = new();
-    private readonly Lock _lifecycleGate = new();
+    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private readonly Lock _ctsSync = new();
     private CancellationTokenSource? _engineCts;
     private ClientConfig? _currentConfig;
     private int _disposed;
@@ -77,20 +86,29 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(config);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        CancellationTokenSource engineCts;
-        lock (_lifecycleGate)
+        await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            if (_engineCts is not null)
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            CancellationTokenSource engineCts;
+            lock (_ctsSync)
             {
-                throw new InvalidOperationException("ClientForwardingEngine is already started.");
+                if (_engineCts is not null)
+                {
+                    throw new InvalidOperationException("ClientForwardingEngine is already started.");
+                }
+
+                _engineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                engineCts = _engineCts;
+                _currentConfig = config;
             }
 
-            _engineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            engineCts = _engineCts;
-            _currentConfig = config;
+            await ApplyConfigAsync(config, engineCts.Token).ConfigureAwait(false);
         }
-
-        await ApplyConfigAsync(config, engineCts.Token).ConfigureAwait(false);
+        finally
+        {
+            _lifecycleGate.Release();
+        }
     }
 
     public async Task ReconfigureAsync(ClientConfig config, CancellationToken cancellationToken)
@@ -98,20 +116,29 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(config);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        CancellationToken engineToken;
-        lock (_lifecycleGate)
+        await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            if (_engineCts is null)
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            CancellationToken engineToken;
+            lock (_ctsSync)
             {
-                throw new InvalidOperationException("ClientForwardingEngine is not running.");
+                if (_engineCts is null)
+                {
+                    throw new InvalidOperationException("ClientForwardingEngine is not running.");
+                }
+
+                _currentConfig = config;
+                engineToken = _engineCts.Token;
             }
 
-            _currentConfig = config;
-            engineToken = _engineCts.Token;
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(engineToken, cancellationToken);
+            await ApplyConfigAsync(config, linked.Token).ConfigureAwait(false);
         }
-
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(engineToken, cancellationToken);
-        await ApplyConfigAsync(config, linked.Token).ConfigureAwait(false);
+        finally
+        {
+            _lifecycleGate.Release();
+        }
     }
 
     public void TriggerListenerReconciliation()
@@ -132,25 +159,50 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
 
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
-        CancellationTokenSource? cts;
-        lock (_lifecycleGate)
+        CancellationTokenSource? ctsToCancel;
+        lock (_ctsSync)
         {
-            cts = _engineCts;
-            _engineCts = null;
+            ctsToCancel = _engineCts;
         }
 
-        if (cts is not null)
+        if (ctsToCancel is not null)
         {
-            await cts.CancelAsync().ConfigureAwait(false);
-            cts.Dispose();
+            try
+            {
+                await ctsToCancel.CancelAsync().ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
-        foreach (MappingListenerSupervisor supervisor in _supervisors.Values)
+        await _lifecycleGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
         {
-            await supervisor.StopAsync().ConfigureAwait(false);
-        }
+            CancellationTokenSource? cts;
+            lock (_ctsSync)
+            {
+                cts = _engineCts;
+                _engineCts = null;
+            }
 
-        _supervisors.Clear();
+            if (cts is not null)
+            {
+                await cts.CancelAsync().ConfigureAwait(false);
+                cts.Dispose();
+            }
+
+            foreach (MappingListenerSupervisor supervisor in _supervisors.Values)
+            {
+                await supervisor.StopAsync().ConfigureAwait(false);
+            }
+
+            _supervisors.Clear();
+        }
+        finally
+        {
+            _lifecycleGate.Release();
+        }
 
         Task[] remaining = [.. _activeConnections.Values];
         if (remaining.Length > 0)
@@ -174,6 +226,7 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
         }
 
         await StopAsync(CancellationToken.None).ConfigureAwait(false);
+        _lifecycleGate.Dispose();
     }
 
     private async Task ApplyConfigAsync(ClientConfig config, CancellationToken engineToken)
@@ -291,7 +344,10 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
         CancellationToken engineToken)
     {
         Guid connectionTrackingId = Guid.NewGuid();
-        Task connectionTask = Task.Run(
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _activeConnections[connectionTrackingId] = completion.Task;
+
+        _ = Task.Run(
             async () =>
             {
                 try
@@ -301,11 +357,10 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
                 finally
                 {
                     _activeConnections.TryRemove(connectionTrackingId, out _);
+                    completion.TrySetResult();
                 }
             },
             CancellationToken.None);
-
-        _activeConnections.TryAdd(connectionTrackingId, connectionTask);
     }
 
     private async Task HandleLocalConnectionAsync(
@@ -332,9 +387,8 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
         {
             PolicyCheckedTargetDialer.ConfigureTcpSocket(localSocket, config.Limits);
 
-            if (_sessionRegistry is not null)
-            {
-                _sessionRegistry.TryReserveSession(
+            if (_sessionRegistry is not null &&
+                (!_sessionRegistry.TryReserveSession(
                     Guid.NewGuid(),
                     correlationId,
                     mapping.Id,
@@ -342,10 +396,14 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
                     null,
                     config.Revision,
                     null,
-                    out sessionLease);
+                    out sessionLease) || sessionLease is null))
+            {
+                Log(LogSeverity.Warning, "CLIENT_CAPACITY_EXCEEDED", "Client rejected local connection due to session capacity limit.", mapping.Id, correlationId, ErrorCode.CapacityExceeded);
+                SocketConfiguration.AbortSocket(localSocket);
+                return;
             }
 
-            IPAddress? resolvedGatewayIp = await ResolveGatewayAddressAsync(profile.Host, setupCts.Token).ConfigureAwait(false);
+            IPAddress resolvedGatewayIp = await ResolveGatewayAddressAsync(profile.Host, config.Features.Ipv6, setupCts.Token).ConfigureAwait(false);
 
             upstream = await _connector.ConnectAsync(profile, resolvedGatewayIp, setupCts.Token).ConfigureAwait(false);
 
@@ -371,18 +429,58 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
             _routeRegistry.UpdateReachability(mapping.Id, ReachabilityState.Reachable, ReachabilitySource.Observed, _clock.UtcNow);
             sessionLease?.TransitionToForwarding();
 
-            RelayOptions relayOptions = _options.RelayOptions ?? new RelayOptions
-            {
-                HalfCloseDrainTimeout = TimeSpan.FromSeconds(config.Limits.HalfCloseDrainSeconds),
-                StopDrainTimeout = TimeSpan.FromSeconds(config.Limits.StopDrainSeconds)
-            };
+            RelayResult result;
+            CancellationTokenSource? relayMonitorCts = null;
+            Task? revalidationTask = null;
+            TimeSpan revalidationInterval = _options.CredentialRevalidationInterval;
+            bool hasRevalidationHook =
+                revalidationInterval > TimeSpan.Zero &&
+                revalidationInterval != Timeout.InfiniteTimeSpan &&
+                (_options.ActiveServerCertificateValidator is not null || _options.ActiveCredentialValidator is not null);
 
-            RelayResult result = await _relay.RelayAsync(
-                localSocket,
-                upstream,
-                sessionLease,
-                relayOptions,
-                engineToken).ConfigureAwait(false);
+            if (hasRevalidationHook)
+            {
+                relayMonitorCts = sessionLease is not null
+                    ? CancellationTokenSource.CreateLinkedTokenSource(engineToken, sessionLease.SessionToken)
+                    : CancellationTokenSource.CreateLinkedTokenSource(engineToken);
+                revalidationTask = RunActiveServerRevalidationAsync(
+                    upstream,
+                    localSocket,
+                    mapping.Id,
+                    profile,
+                    correlationId,
+                    sessionLease,
+                    relayMonitorCts);
+            }
+
+            try
+            {
+                RelayOptions relayOptions = _options.RelayOptions ?? new RelayOptions
+                {
+                    HalfCloseDrainTimeout = TimeSpan.FromSeconds(config.Limits.HalfCloseDrainSeconds),
+                    StopDrainTimeout = TimeSpan.FromSeconds(config.Limits.StopDrainSeconds)
+                };
+
+                result = await _relay.RelayAsync(
+                    localSocket,
+                    upstream,
+                    sessionLease,
+                    relayOptions,
+                    engineToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (relayMonitorCts is not null)
+                {
+                    await relayMonitorCts.CancelAsync().ConfigureAwait(false);
+                    if (revalidationTask is not null)
+                    {
+                        await revalidationTask.ConfigureAwait(false);
+                    }
+
+                    relayMonitorCts.Dispose();
+                }
+            }
 
             Log(
                 LogSeverity.Info,
@@ -395,6 +493,13 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
         catch (OperationCanceledException)
         {
             _routeRegistry.UpdateReachability(mapping.Id, ReachabilityState.Unavailable, ReachabilitySource.Observed, _clock.UtcNow, ErrorCode.GatewayUnreachable);
+            upstream?.Abort();
+        }
+        catch (TransportException ex)
+        {
+            _routeRegistry.UpdateReachability(mapping.Id, ReachabilityState.Unavailable, ReachabilitySource.Observed, _clock.UtcNow, ex.ErrorCode);
+            string eventId = ex.ErrorCode == ErrorCode.TlsValidationFailed ? "CLIENT_UPSTREAM_ERROR" : "CLIENT_CONNECT_FAILED";
+            Log(LogSeverity.Warning, eventId, ex.Message, mapping.Id, correlationId, ex.ErrorCode);
             upstream?.Abort();
         }
         catch (Exception ex) when (ex is IOException or SocketException)
@@ -431,16 +536,96 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
         }
     }
 
-    private async Task<IPAddress?> ResolveGatewayAddressAsync(string host, CancellationToken cancellationToken)
+    private async Task RunActiveServerRevalidationAsync(
+        IAuthenticatedDuplex upstream,
+        Socket localSocket,
+        string mappingId,
+        ProfileConfig profile,
+        Guid correlationId,
+        ISessionLease? sessionLease,
+        CancellationTokenSource relayMonitorCts)
+    {
+        TimeSpan interval = _options.CredentialRevalidationInterval;
+        if (interval <= TimeSpan.Zero || interval == Timeout.InfiniteTimeSpan)
+        {
+            return;
+        }
+
+        try
+        {
+            using var timer = new PeriodicTimer(interval);
+            while (await timer.WaitForNextTickAsync(relayMonitorCts.Token).ConfigureAwait(false))
+            {
+                bool valid = sessionLease is null || !sessionLease.SessionToken.IsCancellationRequested;
+                if (valid && _options.ActiveCredentialValidator is not null)
+                {
+                    valid = await _options.ActiveCredentialValidator(upstream, mappingId, relayMonitorCts.Token).ConfigureAwait(false);
+                }
+
+                if (valid && _options.ActiveServerCertificateValidator is not null)
+                {
+                    valid = await _options.ActiveServerCertificateValidator(upstream, profile, relayMonitorCts.Token).ConfigureAwait(false);
+                }
+
+                if (!valid)
+                {
+                    Log(
+                        LogSeverity.Warning,
+                        "CLIENT_CREDENTIAL_REVOKED",
+                        "Active server certificate revalidation failed; terminating active session.",
+                        mappingId,
+                        correlationId,
+                        ErrorCode.TlsValidationFailed);
+                    _routeRegistry.UpdateReachability(mappingId, ReachabilityState.Unavailable, ReachabilitySource.Observed, _clock.UtcNow, ErrorCode.TlsValidationFailed);
+
+                    if (_sessionRegistry is not null && sessionLease is not null)
+                    {
+                        await _sessionRegistry.TerminateSessionAsync(sessionLease.SessionId, "system:revalidation", CancellationToken.None).ConfigureAwait(false);
+                    }
+
+                    upstream.Abort();
+                    SocketConfiguration.AbortSocket(localSocket);
+                    break;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or CryptographicException)
+        {
+        }
+    }
+
+    private async Task<IPAddress> ResolveGatewayAddressAsync(string host, bool allowIpv6, CancellationToken cancellationToken)
     {
         if (IPAddress.TryParse(host.Trim(), out IPAddress? literal))
         {
-            return literal;
+            IPAddress normalizedLiteral = SourceCidrFilter.NormalizeAddress(literal);
+            if (normalizedLiteral.AddressFamily == AddressFamily.InterNetworkV6 && !allowIpv6)
+            {
+                throw new TransportException(
+                    ErrorCode.FeatureDisabled,
+                    "IPv6 gateway endpoint is disabled because features.ipv6 is false.");
+            }
+
+            return normalizedLiteral;
         }
 
         string canonical = host.Trim().ToLowerInvariant();
         IPAddress[] addresses = await _dnsResolver.ResolveAsync(canonical, cancellationToken).ConfigureAwait(false);
-        return addresses.Length > 0 ? addresses[0] : null;
+        for (int i = 0; i < addresses.Length; i++)
+        {
+            IPAddress candidate = SourceCidrFilter.NormalizeAddress(addresses[i]);
+            if (candidate.AddressFamily == AddressFamily.InterNetwork ||
+                (allowIpv6 && candidate.AddressFamily == AddressFamily.InterNetworkV6))
+            {
+                return candidate;
+            }
+        }
+
+        throw new TransportException(
+            ErrorCode.GatewayUnreachable,
+            addresses.Length == 0
+                ? $"Gateway DNS resolution for '{canonical}' returned no addresses."
+                : $"Gateway DNS resolution for '{canonical}' returned no permitted addresses.");
     }
 
     private void Log(

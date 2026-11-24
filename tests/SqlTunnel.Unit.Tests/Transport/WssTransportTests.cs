@@ -10,7 +10,9 @@ using System.Text;
 using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Errors;
+using SqlTunnel.Core.Policy;
 using SqlTunnel.Core.Protocol;
+using SqlTunnel.Core.Sessions;
 using SqlTunnel.TestFixtures;
 using SqlTunnel.Transport.Protocol;
 using SqlTunnel.Transport.Tls;
@@ -64,6 +66,105 @@ public sealed class WssTransportTests
         TransportException ex = Assert.Throws<TransportException>(() =>
             new WssTransportListener("wss-bad-path", badPathConfig, DefaultLimits, WssEnabledFeatures, CreateServerOptions(pki)));
         Assert.Equal(ErrorCode.InvalidConfig, ex.ErrorCode);
+    }
+
+    [Fact]
+    public async Task WssListener_EnforcesMaxPendingPreTls_AndSkipsDoubleDrainOnDispose()
+    {
+        using var pki = new FakePkiFixture();
+        var clock = new FakeClock();
+        var rateLimiter = new SourceRateLimiter(clock, refillRatePerSecond: 10.0, burstCapacity: 10.0);
+        var sessionRegistry = new SessionRegistry(maxSessions: 10, maxPending: 1, maxPerIdentity: 10, clock: clock, rateLimiter: rateLimiter);
+
+        int validatorCalls = 0;
+        var pendingRejected = new List<IPAddress>();
+        var limits = new LimitsConfig(StopDrainSeconds: 5, HandshakeSeconds: 5);
+        using var releaseDrainGate = new ManualResetEventSlim(true);
+        using var enteredDrainGate = new ManualResetEventSlim(false);
+
+        var serverOptions = new TlsTransportServerOptions
+        {
+            CertificateResolver = _ => pki.GatewayServerCert,
+            PeerCertificateValidator = (cert, chain, errors, ctx) =>
+            {
+                Interlocked.Increment(ref validatorCalls);
+                return StrictCertificateValidator.Validate(cert, ctx, [pki.RootCa], c => !pki.IsRevokedInTestCrl(c));
+            },
+            HandshakeTimeout = TimeSpan.FromSeconds(5),
+            TryAdmitPendingConnection = ip =>
+            {
+                if (!releaseDrainGate.IsSet)
+                {
+                    enteredDrainGate.Set();
+                    releaseDrainGate.Wait(TimeSpan.FromSeconds(5));
+                    return null;
+                }
+
+                return sessionRegistry.TryReservePending(ip, out IDisposable? lease) ? lease : null;
+            },
+            OnPendingRejected = ip => pendingRejected.Add(ip)
+        };
+
+        var listener = new WssTransportListener(
+            "wss-pending",
+            CreateWssListenerConfig(pki.GatewayServerFingerprintSha256),
+            limits,
+            WssEnabledFeatures,
+            serverOptions);
+
+        await listener.StartAsync((_, _) => Task.CompletedTask, CancellationToken.None);
+        IPEndPoint endpoint = listener.BoundEndpoint!;
+
+        using var stalled = new TcpClient();
+        await stalled.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+
+        DateTimeOffset waitDeadline = DateTimeOffset.UtcNow.AddSeconds(2);
+        while (sessionRegistry.PendingCount < 1 && DateTimeOffset.UtcNow < waitDeadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.Equal(1, sessionRegistry.PendingCount);
+
+        using (var excess = new TcpClient())
+        {
+            await excess.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+            byte[] buf = new byte[1];
+            try
+            {
+                int r = await excess.GetStream().ReadAsync(buf).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.Equal(0, r);
+            }
+            catch (IOException)
+            {
+            }
+        }
+
+        Assert.Equal(0, validatorCalls);
+        Assert.Contains(IPAddress.Loopback, pendingRejected);
+
+        stalled.Close();
+        DateTimeOffset releaseDeadline = DateTimeOffset.UtcNow.AddSeconds(3);
+        while (sessionRegistry.PendingCount > 0 && DateTimeOffset.UtcNow < releaseDeadline)
+        {
+            await Task.Delay(10);
+        }
+
+        // Now force StopAsync to time out while AcceptLoop is blocked in TryAdmitPendingConnection, and verify DisposeAsync does not double-wait.
+        releaseDrainGate.Reset();
+        using var drainStalled = new TcpClient();
+        await drainStalled.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+        Assert.True(enteredDrainGate.Wait(TimeSpan.FromSeconds(2)));
+
+        using var shortStopCts = new CancellationTokenSource(50);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => listener.StopAsync(shortStopCts.Token));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await listener.DisposeAsync();
+        sw.Stop();
+
+        releaseDrainGate.Set();
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"WssTransportListener.DisposeAsync took {sw.Elapsed}.");
     }
 
     /// <summary>

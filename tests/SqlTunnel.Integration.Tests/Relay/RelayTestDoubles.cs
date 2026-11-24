@@ -528,6 +528,24 @@ internal sealed class StubNetworkChangeSource : INetworkChangeSource
     }
 }
 
+internal sealed class StubAuditSink : IAuditSink
+{
+    private readonly ConcurrentQueue<AuditEvent> _events = new();
+
+    public bool IsHealthy => true;
+
+    public IReadOnlyList<AuditEvent> Events => [.. _events];
+
+    public Task WriteAsync(AuditEvent auditEvent, CancellationToken cancellationToken)
+    {
+        _events.Enqueue(auditEvent);
+        return Task.CompletedTask;
+    }
+
+    public Task<byte[]> ExportArchiveAsync(long maxBytes, CancellationToken cancellationToken) =>
+        Task.FromResult(Array.Empty<byte>());
+}
+
 internal static class TestConfigFactory
 {
     public const string SampleFingerprint = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";

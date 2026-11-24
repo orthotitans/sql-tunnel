@@ -46,6 +46,7 @@ internal static class SocketConfiguration
                 socket.DualMode = false;
             }
 
+            socket.ExclusiveAddressUse = true;
             socket.Bind(new IPEndPoint(bindAddress, port));
             socket.Listen(backlog);
             return socket;

@@ -1,5 +1,6 @@
 namespace SqlTunnel.Transport.Wss;
 
+using System.Net;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -159,9 +160,15 @@ internal static class WssHttpUpgrade
         string secKey = Convert.ToBase64String(randomKey);
         string expectedAccept = ComputeAcceptKey(secKey);
 
+        string formattedHost = IPAddress.TryParse(hostHeader, out IPAddress? hostIp) &&
+                               hostIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 &&
+                               !hostHeader.StartsWith('[')
+            ? $"[{hostHeader}]"
+            : hostHeader;
+
         string request =
             $"GET {path} HTTP/1.1\r\n" +
-            $"Host: {hostHeader}:{port}\r\n" +
+            $"Host: {formattedHost}:{port}\r\n" +
             "Upgrade: websocket\r\n" +
             "Connection: Upgrade\r\n" +
             $"Sec-WebSocket-Key: {secKey}\r\n" +

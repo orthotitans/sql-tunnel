@@ -2,6 +2,8 @@ namespace SqlTunnel.Integration.Tests.Relay;
 
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using SqlTunnel.Core.Audit;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
@@ -298,5 +300,128 @@ public sealed class TargetDialerAndGatewayTests
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
         listener.Stop();
         return port;
+    }
+
+    [Fact]
+    public async Task GatewayEngine_PeerRejectionAndCredentialRevocation_EmitAuditEvents()
+    {
+        await using var sqlFixture = new IsolatedSqlFixture();
+        IPEndPoint echoEp = sqlFixture.StartLoopbackEchoServer();
+
+        var route = new RouteConfig("sql-a", "SQL A", RouteEnvironment.Test, "127.0.0.1", echoEp.Port, ["127.0.0.1/32"], true, false);
+        GatewayConfig config = TestConfigFactory.CreateGatewayConfig([route]);
+
+        var policyStore = new StubPolicyStore(config);
+        var sessionRegistry = new StubSessionRegistry();
+        var routeRegistry = new StubRouteRegistry();
+        var breaker = new StubCircuitBreakerRegistry();
+        var dialer = new PolicyCheckedTargetDialer(options: new TargetDialOptions { AllowLoopbackTargets = true });
+        var auditSink = new StubAuditSink();
+
+        // 1. Denied peer emits PolicyDenied audit event.
+        var engineDenied = new GatewayForwardingEngine(
+            policyStore,
+            sessionRegistry,
+            routeRegistry,
+            breaker,
+            dialer,
+            new BoundedDuplexRelay(),
+            auditSink: auditSink);
+
+        (SocketAuthenticatedDuplex c1, SocketAuthenticatedDuplex g1) =
+            await SocketAuthenticatedDuplex.CreateConnectedPairAsync("unknown", "FFFFFFFF");
+        await using (c1)
+        await using (g1)
+        {
+            Task t = engineDenied.HandleConnectionAsync(g1, CancellationToken.None);
+            await c1.Stream.WriteAsync(Stg1GoldenVectors.SampleRequestBytes);
+            (bool ok, byte status, byte reason) = await Stg1WireCodec.ReadResponseAsync(c1.Stream, CancellationToken.None);
+            Assert.True(ok);
+            Assert.Equal((byte)Stg1Status.Denied, status);
+            Assert.Equal((byte)Stg1Reason.Denied, reason);
+            await t;
+        }
+
+        Assert.Contains(auditSink.Events, e => e.Action == AuditActions.PolicyDenied && e.Outcome == "denied");
+
+        // 2. Credential revocation during active session emits CertificateRevoked audit event.
+        var engineRevoke = new GatewayForwardingEngine(
+            policyStore,
+            sessionRegistry,
+            routeRegistry,
+            breaker,
+            dialer,
+            new BoundedDuplexRelay(),
+            options: new GatewayForwardingOptions
+            {
+                CredentialRevalidationInterval = TimeSpan.FromMilliseconds(40),
+                ActiveCredentialValidator = (_, _, _) => ValueTask.FromResult(false)
+            },
+            auditSink: auditSink);
+
+        (SocketAuthenticatedDuplex c2, SocketAuthenticatedDuplex g2) =
+            await SocketAuthenticatedDuplex.CreateConnectedPairAsync("id-1", TestConfigFactory.SampleFingerprint);
+        await using (c2)
+        await using (g2)
+        {
+            Task t = engineRevoke.HandleConnectionAsync(g2, CancellationToken.None);
+            await c2.Stream.WriteAsync(Stg1GoldenVectors.SampleRequestBytes);
+            (bool ok, byte status, byte reason) = await Stg1WireCodec.ReadResponseAsync(c2.Stream, CancellationToken.None);
+            Assert.True(ok);
+            Assert.True(Stg1Constants.IsAck(status, reason));
+            await t.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Contains(auditSink.Events, e => e.Action == AuditActions.CertificateRevoked && e.Outcome == "revoked");
+    }
+
+    [Fact]
+    public async Task GatewayEngine_RevalidationHandlesCryptographicAndObjectDisposedExceptionsCleanly()
+    {
+        await using var sqlFixture = new IsolatedSqlFixture();
+        IPEndPoint echoEp = sqlFixture.StartLoopbackEchoServer();
+
+        var route = new RouteConfig("sql-a", "SQL A", RouteEnvironment.Test, "127.0.0.1", echoEp.Port, ["127.0.0.1/32"], true, false);
+        GatewayConfig config = TestConfigFactory.CreateGatewayConfig([route]);
+
+        int calls = 0;
+        var engine = new GatewayForwardingEngine(
+            new StubPolicyStore(config),
+            new StubSessionRegistry(),
+            new StubRouteRegistry(),
+            new StubCircuitBreakerRegistry(),
+            new PolicyCheckedTargetDialer(options: new TargetDialOptions { AllowLoopbackTargets = true }),
+            new BoundedDuplexRelay(),
+            options: new GatewayForwardingOptions
+            {
+                CredentialRevalidationInterval = TimeSpan.FromMilliseconds(30),
+                ActiveCredentialValidator = (_, _, _) =>
+                {
+                    int n = Interlocked.Increment(ref calls);
+                    if (n == 1)
+                    {
+                        throw new CryptographicException("Simulated concurrent cert disposal");
+                    }
+
+                    throw new ObjectDisposedException("cert");
+                }
+            });
+
+        (SocketAuthenticatedDuplex clientPeer, SocketAuthenticatedDuplex gatewayPeer) =
+            await SocketAuthenticatedDuplex.CreateConnectedPairAsync("id-1", TestConfigFactory.SampleFingerprint);
+        await using (clientPeer)
+        await using (gatewayPeer)
+        {
+            Task handleTask = engine.HandleConnectionAsync(gatewayPeer, CancellationToken.None);
+            await clientPeer.Stream.WriteAsync(Stg1GoldenVectors.SampleRequestBytes);
+            (bool ok, byte status, byte reason) = await Stg1WireCodec.ReadResponseAsync(clientPeer.Stream, CancellationToken.None);
+            Assert.True(ok);
+            Assert.True(Stg1Constants.IsAck(status, reason));
+
+            await Task.Delay(80);
+            await clientPeer.CompleteWritesAsync(CancellationToken.None);
+            await handleTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(calls >= 1);
+        }
     }
 }

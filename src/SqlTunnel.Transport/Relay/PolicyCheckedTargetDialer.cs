@@ -1,7 +1,9 @@
 namespace SqlTunnel.Transport.Relay;
 
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
@@ -186,13 +188,88 @@ public sealed record TargetDialResult(
 
 public sealed class PolicyCheckedTargetDialer
 {
+    private const int MaxCachedCidrStrings = 4096;
+
     private readonly IDnsResolver _dnsResolver;
     private readonly TargetDialOptions _options;
+    private readonly ConditionalWeakTable<IReadOnlyList<string>, CachedCidrList> _allowedCidrListCache = new();
+    private readonly ConcurrentDictionary<string, CidrNetwork?> _parsedCidrCache = new(StringComparer.Ordinal);
 
     public PolicyCheckedTargetDialer(IDnsResolver? dnsResolver = null, TargetDialOptions? options = null)
     {
         _dnsResolver = dnsResolver ?? SystemDnsResolver.Instance;
         _options = options ?? new TargetDialOptions();
+    }
+
+    private sealed class CachedCidrList(string[] sourceStrings, CidrNetwork[]? networks)
+    {
+        public string[] SourceStrings { get; } = sourceStrings;
+
+        public CidrNetwork[]? Networks { get; } = networks;
+
+        public bool Matches(IReadOnlyList<string> candidate)
+        {
+            if (candidate.Count != SourceStrings.Length)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < SourceStrings.Length; i++)
+            {
+                if (!string.Equals(candidate[i], SourceStrings[i], StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+    }
+
+    private CidrNetwork[]? GetOrParseAllowedCidrs(IReadOnlyList<string> allowedCidrs)
+    {
+        if (_allowedCidrListCache.TryGetValue(allowedCidrs, out CachedCidrList? cached) && cached.Matches(allowedCidrs))
+        {
+            return cached.Networks;
+        }
+
+        string[] snapshot = new string[allowedCidrs.Count];
+        CidrNetwork[]? parsed = new CidrNetwork[allowedCidrs.Count];
+        bool allValid = true;
+
+        for (int i = 0; i < allowedCidrs.Count; i++)
+        {
+            string cidr = allowedCidrs[i];
+            snapshot[i] = cidr;
+
+            if (cidr is null)
+            {
+                allValid = false;
+                continue;
+            }
+
+            if (!_parsedCidrCache.TryGetValue(cidr, out CidrNetwork? maybeNetwork))
+            {
+                maybeNetwork = CidrNetwork.TryParse(cidr, out CidrNetwork network) ? network : null;
+                if (_parsedCidrCache.Count < MaxCachedCidrStrings)
+                {
+                    _parsedCidrCache.TryAdd(cidr, maybeNetwork);
+                }
+            }
+
+            if (maybeNetwork is null)
+            {
+                allValid = false;
+            }
+            else
+            {
+                parsed[i] = maybeNetwork.Value;
+            }
+        }
+
+        CidrNetwork[]? result = allValid ? parsed : null;
+        _allowedCidrListCache.AddOrUpdate(allowedCidrs, new CachedCidrList(snapshot, result));
+        return result;
     }
 
     public async Task<TargetPolicyCheckResult> ResolveAndValidateAsync(
@@ -218,19 +295,14 @@ public sealed class PolicyCheckedTargetDialer
                 "Route has no allowed target CIDRs.");
         }
 
-        var parsedCidrs = new List<CidrNetwork>(allowedCidrs.Count);
-        foreach (string cidr in allowedCidrs)
+        CidrNetwork[]? parsedCidrs = GetOrParseAllowedCidrs(allowedCidrs);
+        if (parsedCidrs is null)
         {
-            if (!CidrNetwork.TryParse(cidr, out CidrNetwork network))
-            {
-                return TargetPolicyCheckResult.Fail(
-                    Stg1Status.TargetError,
-                    Stg1Reason.TargetPolicyFailed,
-                    ErrorCode.TargetPolicyFailed,
-                    "Route contains an invalid or overly broad CIDR.");
-            }
-
-            parsedCidrs.Add(network);
+            return TargetPolicyCheckResult.Fail(
+                Stg1Status.TargetError,
+                Stg1Reason.TargetPolicyFailed,
+                ErrorCode.TargetPolicyFailed,
+                "Route contains an invalid or overly broad CIDR.");
         }
 
         string canonicalHost = host.Trim().ToLowerInvariant();
@@ -291,7 +363,7 @@ public sealed class PolicyCheckedTargetDialer
             }
 
             bool matched = false;
-            for (int i = 0; i < parsedCidrs.Count; i++)
+            for (int i = 0; i < parsedCidrs.Length; i++)
             {
                 if (parsedCidrs[i].Contains(normalized))
                 {
