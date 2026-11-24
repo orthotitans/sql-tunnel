@@ -12,6 +12,8 @@ public sealed record GatewayHostOptions
 
     public bool AllowLoopbackTargets { get; init; }
 
+    public bool AllowLoopbackGatewayBind { get; init; }
+
     public TimeSpan? CredentialRevalidationIntervalOverride { get; init; }
 
     public TimeSpan? StopDrainTimeoutOverride { get; init; }

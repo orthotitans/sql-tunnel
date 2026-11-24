@@ -592,10 +592,10 @@ public sealed class GatewayCliRunnerTests : IDisposable
             Logging = new LoggingConfig(),
             Features = features,
             Listener = new ListenerConfig(
-                "127.0.0.1",
+                "10.20.0.10",
                 17443,
                 TransportKind.TcpTls,
-                ["127.0.0.1/32"],
+                ["10.30.0.0/24"],
                 new CertificateRef(CertificateStoreLocation.LocalMachine, new string('B', 64)),
                 new TrustConfig([new string('A', 64)], RevocationModeSetting.Online)),
             Routes =

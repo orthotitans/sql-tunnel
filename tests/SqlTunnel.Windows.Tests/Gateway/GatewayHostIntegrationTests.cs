@@ -89,7 +89,7 @@ public sealed class GatewayHostIntegrationTests : IDisposable
             cliOptions,
             consoleMode: true,
             configureTestServices: services => ConfigureFakePkiServices(services, pki, fakeEventLog),
-            configureHostOptions: opts => opts with { StopDrainTimeoutOverride = TimeSpan.FromSeconds(2) },
+            configureHostOptions: opts => opts with { StopDrainTimeoutOverride = TimeSpan.FromSeconds(2), AllowLoopbackGatewayBind = true },
             cancellationToken: stopCts.Token);
 
         try
@@ -208,7 +208,7 @@ public sealed class GatewayHostIntegrationTests : IDisposable
             },
             consoleMode: true,
             configureTestServices: services => ConfigureFakePkiServices(services, pki, fakeEventLog),
-            configureHostOptions: opts => opts with { StopDrainTimeoutOverride = TimeSpan.FromSeconds(2) },
+            configureHostOptions: opts => opts with { StopDrainTimeoutOverride = TimeSpan.FromSeconds(2), AllowLoopbackGatewayBind = true },
             cancellationToken: stopCts.Token);
 
         try
@@ -296,7 +296,7 @@ public sealed class GatewayHostIntegrationTests : IDisposable
             },
             consoleMode: true,
             configureTestServices: services => ConfigureFakePkiServices(services, pki, fakeEventLog),
-            configureHostOptions: opts => opts with { StopDrainTimeoutOverride = TimeSpan.FromSeconds(2) },
+            configureHostOptions: opts => opts with { StopDrainTimeoutOverride = TimeSpan.FromSeconds(2), AllowLoopbackGatewayBind = true },
             cancellationToken: stopCts.Token);
 
         try
@@ -437,7 +437,7 @@ public sealed class GatewayHostIntegrationTests : IDisposable
             },
             consoleMode: true,
             configureTestServices: services => ConfigureFakePkiServices(services, pki, fakeEventLog),
-            configureHostOptions: opts => opts with { StopDrainTimeoutOverride = TimeSpan.FromSeconds(1) },
+            configureHostOptions: opts => opts with { StopDrainTimeoutOverride = TimeSpan.FromSeconds(1), AllowLoopbackGatewayBind = true },
             cancellationToken: stopCts.Token);
 
         try

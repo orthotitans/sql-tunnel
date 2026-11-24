@@ -28,7 +28,9 @@ public static class GatewayServiceCollectionExtensions
         services.AddSingleton(options.Paths);
         services.TryAddSingleton<IClock>(SystemClock.Instance);
         services.TryAddSingleton<IConfigValidator, ConfigValidator>();
-        services.TryAddSingleton(new ConfigValidationContext(GatewayCapabilities.Supported));
+        services.TryAddSingleton(new ConfigValidationContext(
+            GatewayCapabilities.Supported,
+            AllowLoopbackGatewayBind: options.AllowLoopbackGatewayBind));
         services.TryAddSingleton<IGatewayEventLogSink, WindowsEventLogSink>();
 
         services.TryAddSingleton(sp =>
