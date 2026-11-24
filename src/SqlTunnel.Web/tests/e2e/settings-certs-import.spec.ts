@@ -1,0 +1,130 @@
+import { expect, test } from '@playwright/test';
+import {
+  CLIENT_CERT_FP,
+  CRIT_CERT_FP,
+  CSRF_TOKEN,
+  EXPIRED_CERT_FP,
+  WARN_CERT_FP,
+  attachRuntimeMonitor,
+  createClientState,
+  startServer,
+} from './fixtures';
+
+test.describe('Settings, Certificates, Profile Import Preview & Theme Persistence (CFG-07, SEC-12, MGT-09)', () => {
+  test('verifies P2 flags locked, cert expiry alerts, profile import diff preview, and light/dark theme persistence', async ({
+    page,
+  }) => {
+    const server = await startServer(createClientState());
+    const monitor = attachRuntimeMonitor(page);
+
+    try {
+      await page.goto(server.baseUrl);
+
+      // 1. Light/dark theme toggle persistence across reload (MGT-09)
+      const themeToggle = page.getByTestId('theme-toggle');
+      const initialTheme = await page.evaluate(() =>
+        document.documentElement.getAttribute('data-theme'),
+      );
+      await themeToggle.click();
+      const toggledTheme = await page.evaluate(() =>
+        document.documentElement.getAttribute('data-theme'),
+      );
+      expect(toggledTheme).not.toBe(initialTheme);
+      expect(['light', 'dark']).toContain(toggledTheme);
+
+      await page.reload();
+      await expect(page.getByTestId('connection-pill')).toContainText('Ready');
+      const persistedTheme = await page.evaluate(() =>
+        document.documentElement.getAttribute('data-theme'),
+      );
+      expect(persistedTheme).toBe(toggledTheme);
+
+      // Navigate to Settings
+      await page.locator('button[data-nav-tab="settings"]').click();
+      await expect(
+        page.getByRole('heading', { name: 'Settings, Certificates & Profiles' }),
+      ).toBeVisible();
+
+      // 2. Verify P2 flags are disabled/locked on Configuration & Limits tab
+      const secondaryGwCheckbox = page
+        .locator('label.settings-feature-locked', { hasText: 'Secondary Gateway Failover' })
+        .locator('input[type="checkbox"]');
+      await expect(secondaryGwCheckbox).toBeDisabled();
+      await expect(secondaryGwCheckbox).not.toBeChecked();
+
+      const net06Checkbox = page.getByRole('checkbox', {
+        name: /RDP Virtual-Channel Transport \(NET-06\)/i,
+      });
+      await expect(net06Checkbox).toBeDisabled();
+      const sql07Checkbox = page.getByRole('checkbox', {
+        name: /Availability Group Listener Redirection \(SQL-07\)/i,
+      });
+      await expect(sql07Checkbox).toBeDisabled();
+
+      // Update Max Concurrent Sessions and save with If-Match & X-CSRF-Token
+      await page.getByLabel('Max Concurrent Sessions').fill('150');
+      await page.getByRole('button', { name: 'Save Configuration' }).click();
+      await expect(page.getByText('Configuration saved at revision 4.')).toBeVisible();
+
+      // 3. Certificates tab: expiry warning/critical/expired alerts (SEC-11 / SEC-12)
+      await page.getByRole('tab', { name: 'Certificates' }).click();
+      await expect(page.getByTestId('cert-expiry-banner')).toBeVisible();
+      await expect(page.getByTestId('cert-expiry-banner')).toContainText('1 expired.');
+      await expect(page.getByTestId('cert-expiry-banner')).toContainText('1 critical (<=7 days).');
+      await expect(page.getByTestId('cert-expiry-banner')).toContainText('1 warning (<=30 days).');
+
+      await expect(page.getByTestId(`cert-card-${CLIENT_CERT_FP}`)).toContainText('Valid');
+      await expect(page.getByTestId(`cert-card-${WARN_CERT_FP}`)).toContainText('WARNING:');
+      await expect(page.getByTestId(`cert-card-${CRIT_CERT_FP}`)).toContainText('CRITICAL:');
+      await expect(page.getByTestId(`cert-card-${EXPIRED_CERT_FP}`)).toContainText('EXPIRED');
+
+      // 4. Profile Import / Export tab: export, preview diff, confirm & apply (CFG-07)
+      await page.getByRole('tab', { name: 'Profile Import / Export' }).click();
+      await page.getByRole('button', { name: 'Export Profile' }).click();
+      const exportedPre = page.getByLabel('Exported sanitized profile JSON');
+      await expect(exportedPre).toBeVisible();
+      const exportedText = await exportedPre.innerText();
+      const parsed = JSON.parse(exportedText) as {
+        limits: { maxPending: number };
+        [key: string]: unknown;
+      };
+      parsed.limits.maxPending = 35;
+
+      await page.getByLabel('Profile JSON Candidate').fill(JSON.stringify(parsed, null, 2));
+      await page.getByRole('button', { name: 'Preview Import' }).click();
+
+      const diffSection = page.getByTestId('import-diff-section');
+      await expect(diffSection).toBeVisible();
+      await expect(diffSection).toContainText('limits.maxPending');
+      await expect(diffSection).toContainText('35');
+
+      const applyImportBtn = diffSection.getByRole('button', {
+        name: 'Apply Imported Configuration',
+      });
+      await expect(applyImportBtn).toBeDisabled();
+      await diffSection.getByRole('checkbox').check();
+      await expect(applyImportBtn).toBeEnabled();
+      await applyImportBtn.click();
+
+      await expect(page.getByText('Imported configuration committed successfully.')).toBeVisible();
+
+      const previewReq = server.requests.find(
+        (r) => r.method === 'POST' && r.path === '/profiles/import-preview',
+      );
+      expect(previewReq).toBeDefined();
+      expect(previewReq!.headers['x-csrf-token']).toBe(CSRF_TOKEN);
+
+      const finalPut = server.requests
+        .filter((r) => r.method === 'PUT' && r.path === '/config')
+        .at(-1);
+      expect(finalPut).toBeDefined();
+      expect(finalPut!.headers['if-match']).toBe('"4"');
+      expect(finalPut!.headers['x-csrf-token']).toBe(CSRF_TOKEN);
+      expect(server.state.config?.revision).toBe(5);
+
+      monitor.assertClean();
+    } finally {
+      await server.stop();
+    }
+  });
+});

@@ -1,0 +1,177 @@
+import { expect, test } from '@playwright/test';
+import {
+  CSRF_TOKEN,
+  attachRuntimeMonitor,
+  createClientState,
+  createGatewayState,
+  startServer,
+} from './fixtures';
+
+test.describe('Routes, Mappings, Protected Confirmations, Drain & Connection Strings', () => {
+  test('client role filters/groups mappings, creates/edits mapping, and verifies Encrypt=True;TrustServerCertificate=False connection strings', async ({
+    page,
+  }) => {
+    const server = await startServer(createClientState());
+    const monitor = attachRuntimeMonitor(page);
+
+    try {
+      await page.goto(server.baseUrl);
+      await page.locator('button[data-nav-tab="routes"]').click();
+      await expect(page.getByRole('heading', { name: 'Local Mappings' })).toBeVisible();
+
+      // Filter by search & reachability
+      await page.getByLabel('Search').fill('Ledger');
+      await expect(page.getByTestId('route-card-sql-prod')).toBeVisible();
+      await expect(page.getByTestId('route-card-sql-dev')).toBeHidden();
+
+      await page.getByLabel('Search').fill('');
+      await page.getByLabel('Reachability').selectOption('reachable');
+      await expect(page.getByTestId('route-card-sql-dev')).toBeVisible();
+      await expect(page.getByTestId('route-card-sql-prod')).toBeHidden();
+
+      await page.getByLabel('Reachability').selectOption('all');
+      await page.getByLabel('Group by').selectOption('environment');
+      await expect(page.getByRole('heading', { name: /Environment: dev/i })).toBeVisible();
+      await expect(page.getByRole('heading', { name: /Environment: prod/i })).toBeVisible();
+      await page.getByLabel('Group by').selectOption('none');
+
+      // Create a new client mapping
+      await page.getByRole('button', { name: 'Add Mapping' }).click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog).toBeVisible();
+
+      await dialog.getByLabel('Mapping ID').fill('sql-bi');
+      await dialog.getByLabel('Label').fill('SQL BI Warehouse');
+      await dialog.getByLabel('Environment').selectOption('staging');
+      await dialog.getByLabel('Remote Route ID').fill('sql-bi');
+      await dialog.getByLabel('Local Port').fill('14335');
+      await dialog.getByLabel('SQL Expected Server Name (optional)').fill('sql-bi.corp.internal');
+      await dialog.getByRole('button', { name: 'Create Mapping' }).click();
+
+      await expect(dialog).toBeHidden();
+      await expect(page.getByTestId('route-card-sql-bi')).toBeVisible();
+
+      // Edit the created mapping (verifying incremented If-Match revision)
+      await page.getByTestId('route-card-sql-bi').getByRole('button', { name: 'Edit' }).click();
+      await expect(dialog).toBeVisible();
+      await dialog.getByLabel('Label').fill('SQL BI Warehouse Updated');
+      await dialog.getByRole('button', { name: 'Save Mapping' }).click();
+      await expect(dialog).toBeHidden();
+      await expect(page.getByTestId('route-card-sql-bi')).toContainText('SQL BI Warehouse Updated');
+
+      const putCalls = server.requests.filter((r) => r.method === 'PUT' && r.path === '/config');
+      expect(putCalls).toHaveLength(2);
+      expect(putCalls[0]!.headers['if-match']).toBe('"3"');
+      expect(putCalls[0]!.headers['x-csrf-token']).toBe(CSRF_TOKEN);
+      expect(putCalls[1]!.headers['if-match']).toBe('"4"');
+      expect(putCalls[1]!.headers['x-csrf-token']).toBe(CSRF_TOKEN);
+
+      // Inspect generated connection strings (SQL-05)
+      await page
+        .getByTestId('route-card-sql-bi')
+        .getByRole('button', { name: /Connection Strings/i })
+        .click();
+      const connDialog = page.getByRole('dialog');
+      await expect(connDialog).toBeVisible();
+
+      const ssmsAddr = await connDialog.getByTestId('conn-value-ssms-addr').innerText();
+      expect(ssmsAddr).toBe('tcp:127.0.0.1,14335');
+
+      const ado = await connDialog.getByTestId('conn-value-ado').innerText();
+      expect(ado).toContain('Encrypt=True;TrustServerCertificate=False');
+      expect(ado).toContain('HostNameInCertificate=sql-bi.corp.internal');
+      expect(ado).not.toContain('TrustServerCertificate=True');
+      expect(ado).not.toMatch(/password\s*=/i);
+
+      const odbc = await connDialog.getByTestId('conn-value-odbc').innerText();
+      expect(odbc).toContain('Encrypt=yes;TrustServerCertificate=no');
+
+      const jdbc = await connDialog.getByTestId('conn-value-jdbc').innerText();
+      expect(jdbc).toContain('encrypt=true;trustServerCertificate=false');
+
+      await connDialog.getByRole('button', { name: 'Done' }).click();
+      await expect(connDialog).toBeHidden();
+
+      monitor.assertClean();
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test('gateway role triggers drain, enforces typed-ID confirmation on protected deletion, and handles 412 conflict', async ({
+    page,
+  }) => {
+    const server = await startServer(createGatewayState());
+    const monitor = attachRuntimeMonitor(page);
+
+    try {
+      await page.goto(server.baseUrl);
+      await page.locator('button[data-nav-tab="routes"]').click();
+      await expect(page.getByRole('heading', { name: 'Routes' })).toBeVisible();
+
+      // 1. Trigger maintenance drain on sql-dev (CFG-08, MGT-11)
+      await page.getByTestId('route-card-sql-dev').getByRole('button', { name: 'Drain' }).click();
+      const drainDialog = page.getByRole('dialog');
+      await expect(drainDialog).toBeVisible();
+      await drainDialog.getByLabel(/Drain deadline/i).fill('90');
+      await drainDialog.getByRole('button', { name: 'Start Maintenance Drain' }).click();
+      await expect(drainDialog).toBeHidden();
+
+      await expect(page.getByTestId('draining-pill-sql-dev')).toBeVisible();
+      const drainCall = server.requests.find(
+        (r) => r.method === 'POST' && r.path === '/routes/sql-dev/drain',
+      );
+      expect(drainCall).toBeDefined();
+      expect(drainCall!.query).toBe('?seconds=90');
+      expect(drainCall!.headers['x-csrf-token']).toBe(CSRF_TOKEN);
+
+      // 2. 412 revision conflict preservation & reload on Edit
+      server.state.injectNextPut412 = true;
+      await page.getByTestId('route-card-sql-dev').getByRole('button', { name: 'Edit' }).click();
+      const editDialog = page.getByRole('dialog');
+      await editDialog.getByLabel('Label').fill('SQL Dev After Conflict');
+      await editDialog.getByRole('button', { name: 'Save Route' }).click();
+
+      await expect(editDialog.getByRole('alert')).toContainText('Revision conflict (412)');
+      // Draft text is preserved
+      await expect(editDialog.getByLabel('Label')).toHaveValue('SQL Dev After Conflict');
+      await editDialog.getByRole('button', { name: 'Refresh Latest Revision' }).click();
+      await expect(editDialog.getByLabel('Label')).toHaveValue('SQL Dev After Conflict');
+      await editDialog.getByRole('button', { name: 'Save Route' }).click();
+      await expect(editDialog).toBeHidden();
+      await expect(page.getByTestId('route-card-sql-dev')).toContainText('SQL Dev After Conflict');
+
+      // 3. Protected-route deletion requires typing exact route ID (SEC-12 / MGT-07)
+      await page.getByTestId('route-card-sql-prod').getByRole('button', { name: 'Delete' }).click();
+      const deleteDialog = page.getByRole('dialog');
+      await expect(deleteDialog).toBeVisible();
+      await expect(deleteDialog).toContainText('Active sessions affected: 2');
+
+      const confirmDeleteBtn = deleteDialog.getByRole('button', { name: /Confirm delete route/i });
+      await expect(confirmDeleteBtn).toBeDisabled();
+
+      const typedInput = deleteDialog.locator('#protected-route-id-input');
+      await typedInput.fill('wrong-id');
+      await expect(confirmDeleteBtn).toBeDisabled();
+
+      await typedInput.fill('sql-prod');
+      await expect(confirmDeleteBtn).toBeEnabled();
+      await confirmDeleteBtn.click();
+
+      await expect(deleteDialog).toBeHidden();
+      await expect(page.getByTestId('route-card-sql-prod')).toBeHidden();
+
+      const deletePut = server.requests
+        .filter((r) => r.method === 'PUT' && r.path === '/config' && r.statusCode === 200)
+        .at(-1);
+      expect(deletePut).toBeDefined();
+      expect(deletePut!.headers['x-confirm-production']).toBe('true');
+      expect(deletePut!.headers['x-csrf-token']).toBe(CSRF_TOKEN);
+
+      // Note: expected 412 console error from intentional conflict test; assert no page errors
+      expect(monitor.pageErrors).toEqual([]);
+    } finally {
+      await server.stop();
+    }
+  });
+});
