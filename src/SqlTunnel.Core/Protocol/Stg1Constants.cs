@@ -58,7 +58,7 @@ public static partial class Stg1Constants
     public const int DefaultHalfCloseDrainSeconds = 5;
     public const int DefaultStopDrainSeconds = 10;
 
-    public const string RouteIdPattern = "^[a-z0-9][a-z0-9_-]{0,63}$";
+    public const string RouteIdPattern = @"^[a-z0-9][a-z0-9_-]{0,63}\z";
 
     [GeneratedRegex(RouteIdPattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     public static partial Regex RouteIdRegex();

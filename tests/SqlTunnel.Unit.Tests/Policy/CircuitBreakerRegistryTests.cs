@@ -117,4 +117,27 @@ public sealed class CircuitBreakerRegistryTests
         Assert.Equal(CircuitBreakerStatus.Closed, breaker.GetState("sql-a").Status);
         Assert.True(breaker.AllowAttempt("sql-a", clock.UtcNow));
     }
+
+    [Fact]
+    public void PruneRoutes_RemovesDeletedRoutesAndKeepsActiveRoutes()
+    {
+        var clock = new FakeClock();
+        var breaker = new CircuitBreakerRegistry(enabled: true, clock: clock);
+
+        for (int i = 0; i < 5; i++)
+        {
+            breaker.RecordTransientFailure("sql-a", clock.UtcNow);
+            breaker.RecordTransientFailure("sql-deleted", clock.UtcNow);
+        }
+
+        Assert.Equal(CircuitBreakerStatus.Open, breaker.GetState("sql-a").Status);
+        Assert.Equal(CircuitBreakerStatus.Open, breaker.GetState("sql-deleted").Status);
+
+        breaker.PruneRoutes(new HashSet<string>(["sql-a"], StringComparer.Ordinal));
+
+        Assert.Equal(CircuitBreakerStatus.Open, breaker.GetState("sql-a").Status);
+        CircuitBreakerSnapshot removed = breaker.GetState("sql-deleted");
+        Assert.Equal(CircuitBreakerStatus.Closed, removed.Status);
+        Assert.Equal(0, removed.ConsecutiveFailures);
+    }
 }

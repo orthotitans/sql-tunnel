@@ -190,7 +190,8 @@ public sealed class TunnelCertificateValidator
                     return CertificateValidationResult.Failed(
                         fingerprint,
                         $"Certificate is revoked: {status.StatusInformation}".Trim(),
-                        now);
+                        now,
+                        revocationOutcome: RevocationCheckOutcome.Revoked);
                 }
 
                 if (status.Status != X509ChainStatusFlags.RevocationStatusUnknown &&
@@ -209,7 +210,11 @@ public sealed class TunnelCertificateValidator
                     string detail = statusErrors.Count > 0
                         ? string.Join("; ", statusErrors)
                         : "X.509 chain validation failed.";
-                    return CertificateValidationResult.Failed(fingerprint, detail, now);
+                    return CertificateValidationResult.Failed(
+                        fingerprint,
+                        detail,
+                        now,
+                        revocationOutcome: onlyRevocationStatusUnknown ? RevocationCheckOutcome.UnknownOrUnreachable : null);
                 }
             }
 
@@ -225,7 +230,8 @@ public sealed class TunnelCertificateValidator
                     return CertificateValidationResult.Failed(
                         fingerprint,
                         $"Revocation check failed closed: {ex.Message}",
-                        now);
+                        now,
+                        revocationOutcome: RevocationCheckOutcome.UnknownOrUnreachable);
                 }
 
                 if (revResult.Outcome != RevocationCheckOutcome.Good)
@@ -233,7 +239,8 @@ public sealed class TunnelCertificateValidator
                     return CertificateValidationResult.Failed(
                         fingerprint,
                         revResult.Reason ?? $"Revocation check failed ({revResult.Outcome}).",
-                        now);
+                        now,
+                        revocationOutcome: revResult.Outcome);
                 }
             }
 
@@ -509,18 +516,25 @@ public sealed class TunnelCertificateValidator
             return false;
         }
 
-        string suffix = sanPattern[1..]; // ".example.com"
-        if (suffix.Length < 4 || !suffix.Contains('.', StringComparison.Ordinal))
+        ReadOnlySpan<char> suffix = sanPattern.AsSpan(1); // ".example.com"
+        if (suffix.Length < 4)
         {
             return false;
         }
 
-        if (!host.EndsWith(suffix, StringComparison.Ordinal))
+        ReadOnlySpan<char> domain = suffix[1..]; // "example.com"
+        int dotIndex = domain.IndexOf('.');
+        if (dotIndex <= 0 || dotIndex == domain.Length - 1)
         {
             return false;
         }
 
-        string prefix = host[..^suffix.Length];
-        return prefix.Length > 0 && !prefix.Contains('.', StringComparison.Ordinal);
+        if (!host.AsSpan().EndsWith(suffix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> prefix = host.AsSpan(0, host.Length - suffix.Length);
+        return prefix.Length > 0 && !prefix.Contains('.');
     }
 }

@@ -86,14 +86,27 @@ public readonly record struct IpCidr
             return false;
         }
 
-        IPAddress normalized = NormalizeAddress(address);
-        if (normalized.AddressFamily != Family)
+        Span<byte> candidateBytes = stackalloc byte[16];
+        if (address.IsIPv4MappedToIPv6)
+        {
+            if (Family != AddressFamily.InterNetwork ||
+                !address.TryWriteBytes(candidateBytes, out int mappedWritten) ||
+                mappedWritten != 16)
+            {
+                return false;
+            }
+
+            return BytesMatchPrefix(_networkBytes, candidateBytes.Slice(12, 4), PrefixLength);
+        }
+
+        if (address.AddressFamily != Family ||
+            !address.TryWriteBytes(candidateBytes, out int written) ||
+            written != _networkBytes.Length)
         {
             return false;
         }
 
-        byte[] candidateBytes = normalized.GetAddressBytes();
-        return BytesMatchPrefix(_networkBytes, candidateBytes, PrefixLength);
+        return BytesMatchPrefix(_networkBytes, candidateBytes[..written], PrefixLength);
     }
 
     public bool IsCoveredBy(IReadOnlyList<IpCidr> candidates)
@@ -219,7 +232,7 @@ public readonly record struct IpCidr
         }
     }
 
-    private static bool BytesMatchPrefix(byte[] left, byte[] right, int prefixLength)
+    private static bool BytesMatchPrefix(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right, int prefixLength)
     {
         int fullBytes = prefixLength / 8;
         for (int i = 0; i < fullBytes; i++)

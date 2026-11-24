@@ -49,13 +49,11 @@ public sealed class ConfigValidatorTests
     }
 
     [Theory]
-    [InlineData("127.0.0.1", false)]
     [InlineData("10.20.0.10", false)]
     [InlineData("172.16.5.4", false)]
     [InlineData("192.168.100.2", false)]
-    [InlineData("::1", true)]
     [InlineData("fd00::10", true)]
-    public void GatewayListener_ValidPrivateOrLabAddresses_Pass(string bindAddress, bool ipv6)
+    public void GatewayListener_ValidPrivateAddresses_PassByDefault(string bindAddress, bool ipv6)
     {
         GatewayConfig gateway = LoadGatewayExample() with
         {
@@ -69,6 +67,42 @@ public sealed class ConfigValidatorTests
         ConfigValidationResult result = _validator.Validate(gateway, TunnelRole.Gateway);
 
         Assert.True(result.IsValid);
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1", false)]
+    [InlineData("::1", true)]
+    public void GatewayListener_LoopbackBind_IsRejectedByDefault_AndAllowedWhenOptedIn(string bindAddress, bool ipv6)
+    {
+        GatewayConfig gateway = LoadGatewayExample() with
+        {
+            Features = new FeaturesConfig(Ipv6: ipv6)
+        };
+        gateway = gateway with
+        {
+            Listener = gateway.Listener with { BindAddress = bindAddress }
+        };
+
+        ConfigValidationResult denied = _validator.Validate(gateway, TunnelRole.Gateway);
+        Assert.False(denied.IsValid);
+        Assert.Equal(ErrorCode.InvalidConfig, denied.ErrorCode);
+        Assert.Contains(denied.FieldErrors, e => e.Field == "/listener/bindAddress");
+
+        var labValidator = new ConfigValidator(new ConfigValidationOptions { AllowLoopbackGatewayBind = true });
+        Assert.True(labValidator.Validate(gateway, TunnelRole.Gateway).IsValid);
+
+        ConfigValidationResult viaMethodOption = _validator.Validate(
+            gateway,
+            TunnelRole.Gateway,
+            context: null,
+            new ConfigValidationOptions { AllowLoopbackGatewayBind = true });
+        Assert.True(viaMethodOption.IsValid);
+
+        ConfigValidationResult viaContextOption = _validator.Validate(
+            gateway,
+            TunnelRole.Gateway,
+            new ConfigValidationContext(FeaturesConfig.DefaultP0 with { Ipv6 = ipv6 }, AllowLoopbackGatewayBind: true));
+        Assert.True(viaContextOption.IsValid);
     }
 
     [Theory]
@@ -236,7 +270,11 @@ public sealed class ConfigValidatorTests
             Listener = gateway.Listener with { BindAddress = "127.0.0.1", Port = 8787 }
         };
 
-        ConfigValidationResult result = _validator.Validate(gateway, TunnelRole.Gateway);
+        ConfigValidationResult result = _validator.Validate(
+            gateway,
+            TunnelRole.Gateway,
+            context: null,
+            new ConfigValidationOptions { AllowLoopbackGatewayBind = true });
 
         Assert.False(result.IsValid);
         Assert.Contains(result.FieldErrors, e => e.Field == "/listener/port");
@@ -654,6 +692,121 @@ public sealed class ConfigValidatorTests
         Assert.False(result.IsValid);
         Assert.Contains(result.FieldErrors, e => e.Field == "/identities/0/allowedRouteIds/1");
     }
+
+    [Fact]
+    public void IdentifiersAndFingerprintsWithTrailingNewline_AreRejected()
+    {
+        Assert.DoesNotMatch(Stg1Constants.RouteIdRegex(), "sql-a\n");
+        Assert.Matches(Stg1Constants.RouteIdRegex(), "sql-a");
+
+        GatewayConfig gateway = LoadGatewayExample();
+        GatewayConfig badInstance = gateway with { InstanceId = "default\n" };
+        Assert.Contains(_validator.Validate(badInstance, TunnelRole.Gateway).FieldErrors, e => e.Field == "/instanceId");
+
+        GatewayConfig badRoute = gateway with
+        {
+            Routes = [gateway.Routes[0] with { Id = "sql-a\n" }, gateway.Routes[1]]
+        };
+        Assert.Contains(_validator.Validate(badRoute, TunnelRole.Gateway).FieldErrors, e => e.Field == "/routes/0/id");
+
+        GatewayConfig badIdentity = gateway with
+        {
+            Identities =
+            [
+                gateway.Identities[0] with
+                {
+                    Id = "workstation-01\n",
+                    Fingerprints = [gateway.Identities[0].Fingerprints[0] + "\n"]
+                }
+            ]
+        };
+        ConfigValidationResult idRes = _validator.Validate(badIdentity, TunnelRole.Gateway);
+        Assert.Contains(idRes.FieldErrors, e => e.Field == "/identities/0/id");
+        Assert.Contains(idRes.FieldErrors, e => e.Field == "/identities/0/fingerprints/0");
+
+        ClientConfig client = LoadClientExample();
+        ClientConfig badProfileAndMapping = client with
+        {
+            Profiles = [client.Profiles[0] with { Id = "cloud-vm\n" }],
+            Mappings = [client.Mappings[0] with { Id = "sql-a\n", RouteId = "sql-a\n" }]
+        };
+        ConfigValidationResult cliRes = _validator.Validate(badProfileAndMapping, TunnelRole.Client);
+        Assert.Contains(cliRes.FieldErrors, e => e.Field == "/profiles/0/id");
+        Assert.Contains(cliRes.FieldErrors, e => e.Field == "/mappings/0/id");
+        Assert.Contains(cliRes.FieldErrors, e => e.Field == "/mappings/0/routeId");
+    }
+
+    [Fact]
+    public void SingleLabelUnqualifiedDnsHost_IsRejectedByDefault_AndAllowedWhenOptedIn()
+    {
+        GatewayConfig gateway = LoadGatewayExample();
+        GatewayConfig singleLabelGw = gateway with
+        {
+            Routes = [gateway.Routes[0] with { Host = "sqlbox" }, gateway.Routes[1]]
+        };
+
+        ConfigValidationResult deniedGw = _validator.Validate(singleLabelGw, TunnelRole.Gateway);
+        Assert.False(deniedGw.IsValid);
+        Assert.Contains(deniedGw.FieldErrors, e => e.Field == "/routes/0/host");
+
+        ConfigValidationResult allowedGw = _validator.Validate(
+            singleLabelGw,
+            TunnelRole.Gateway,
+            context: null,
+            new ConfigValidationOptions { AllowUnqualifiedDnsHosts = true });
+        Assert.True(allowedGw.IsValid);
+
+        ClientConfig client = LoadClientExample();
+        ClientConfig singleLabelClient = client with
+        {
+            Profiles = [client.Profiles[0] with { Host = "gwbox", ExpectedServerName = "gwbox" }],
+            Mappings = [client.Mappings[0] with { SqlExpectedServerName = "sqlbox" }, client.Mappings[1]]
+        };
+
+        ConfigValidationResult deniedClient = _validator.Validate(singleLabelClient, TunnelRole.Client);
+        Assert.False(deniedClient.IsValid);
+        Assert.Contains(deniedClient.FieldErrors, e => e.Field == "/profiles/0/host");
+        Assert.Contains(deniedClient.FieldErrors, e => e.Field == "/profiles/0/expectedServerName");
+        Assert.Contains(deniedClient.FieldErrors, e => e.Field == "/mappings/0/sqlExpectedServerName");
+
+        ConfigValidationResult allowedClient = _validator.Validate(
+            singleLabelClient,
+            TunnelRole.Client,
+            context: null,
+            new ConfigValidationOptions { AllowUnqualifiedDnsHosts = true });
+        Assert.True(allowedClient.IsValid);
+    }
+
+    [Fact]
+    public void TunnelJsonOptions_ManagementDto_SerializesExplicitNullsWhileDefaultOmitsNulls()
+    {
+        var payload = new ManagementDtoSample(
+            "route-a",
+            TunnelRole.Gateway,
+            NullableText: null,
+            NullableCode: null);
+
+        string dtoJson = JsonSerializer.Serialize(payload, TunnelJsonOptions.ManagementDto);
+        string defaultJson = JsonSerializer.Serialize(payload, TunnelJsonOptions.Default);
+
+        using JsonDocument dtoDoc = JsonDocument.Parse(dtoJson);
+        Assert.Equal("route-a", dtoDoc.RootElement.GetProperty("id").GetString());
+        Assert.Equal("gateway", dtoDoc.RootElement.GetProperty("role").GetString());
+        Assert.True(dtoDoc.RootElement.TryGetProperty("nullableText", out JsonElement textEl));
+        Assert.Equal(JsonValueKind.Null, textEl.ValueKind);
+        Assert.True(dtoDoc.RootElement.TryGetProperty("nullableCode", out JsonElement codeEl));
+        Assert.Equal(JsonValueKind.Null, codeEl.ValueKind);
+
+        using JsonDocument defaultDoc = JsonDocument.Parse(defaultJson);
+        Assert.False(defaultDoc.RootElement.TryGetProperty("nullableText", out _));
+        Assert.False(defaultDoc.RootElement.TryGetProperty("nullableCode", out _));
+    }
+
+    private sealed record ManagementDtoSample(
+        string Id,
+        TunnelRole Role,
+        string? NullableText,
+        ErrorCode? NullableCode);
 
     private static GatewayConfig LoadGatewayExample()
     {

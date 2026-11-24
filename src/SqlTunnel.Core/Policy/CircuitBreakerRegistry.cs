@@ -217,6 +217,24 @@ public sealed class CircuitBreakerRegistry : ICircuitBreakerRegistry
         }
     }
 
+    public void PruneRoutes(IReadOnlySet<string> activeRouteIds)
+    {
+        ArgumentNullException.ThrowIfNull(activeRouteIds);
+
+        if (_routes.IsEmpty)
+        {
+            return;
+        }
+
+        foreach (string routeId in _routes.Keys)
+        {
+            if (!activeRouteIds.Contains(routeId))
+            {
+                _routes.TryRemove(routeId, out _);
+            }
+        }
+    }
+
     private sealed class RouteBreakerState(TimeSpan baseOpenDuration)
     {
         public Lock Sync { get; } = new();

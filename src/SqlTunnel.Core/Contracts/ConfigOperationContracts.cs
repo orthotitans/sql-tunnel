@@ -7,7 +7,9 @@ public sealed record ConfigValidationContext(
     FeaturesConfig SupportedCapabilities,
     bool RequireLocalTrustAccepted = true,
     IReadOnlySet<string>? ApprovedSourceCidrs = null,
-    IReadOnlySet<string>? ApprovedTargetCidrs = null);
+    IReadOnlySet<string>? ApprovedTargetCidrs = null,
+    bool AllowLoopbackGatewayBind = false,
+    bool AllowUnqualifiedDnsHosts = false);
 
 public sealed record ConfigValidationResult(
     bool IsValid,

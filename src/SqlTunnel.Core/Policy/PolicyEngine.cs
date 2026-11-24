@@ -45,6 +45,9 @@ public sealed class PolicyEngine : IPolicyStore
 
     public PolicySnapshot? GetSnapshot() => Volatile.Read(ref _state)?.Snapshot;
 
+    public IReadOnlySet<string> GetAllowedClientFingerprints() =>
+        Volatile.Read(ref _state)?.AllowedClientFingerprints ?? FrozenSet<string>.Empty;
+
     public bool IsRouteEnabled(string routeId)
     {
         if (string.IsNullOrWhiteSpace(routeId))
@@ -151,7 +154,34 @@ public sealed class PolicyEngine : IPolicyStore
         bool checkCircuitBreakerAttempt = true)
     {
         ArgumentNullException.ThrowIfNull(sourceIp);
+        return AuthorizeConnectionCore(
+            sourceIp,
+            fingerprintSha256,
+            routeId,
+            checkCircuitBreakerAttempt,
+            expectedGeneration: null);
+    }
 
+    public PolicyAuthorizationResult AuthorizeConnection(
+        IPAddress? sourceIp,
+        string fingerprintSha256,
+        string routeId,
+        bool checkCircuitBreakerAttempt,
+        long? expectedGeneration) =>
+        AuthorizeConnectionCore(
+            sourceIp,
+            fingerprintSha256,
+            routeId,
+            checkCircuitBreakerAttempt,
+            expectedGeneration);
+
+    private PolicyAuthorizationResult AuthorizeConnectionCore(
+        IPAddress? sourceIp,
+        string fingerprintSha256,
+        string routeId,
+        bool checkCircuitBreakerAttempt,
+        long? expectedGeneration)
+    {
         PolicyState? state = Volatile.Read(ref _state);
         if (state is null)
         {
@@ -160,7 +190,12 @@ public sealed class PolicyEngine : IPolicyStore
 
         long generation = state.Snapshot.Generation;
 
-        if (!IsAddressInList(sourceIp, state.AllowedSourceCidrs))
+        if (expectedGeneration.HasValue && generation != expectedGeneration.Value)
+        {
+            return PolicyAuthorizationResult.Denied(generation, ErrorCode.RouteDenied, "Policy generation changed.");
+        }
+
+        if (sourceIp is not null && !IsAddressInList(sourceIp, state.AllowedSourceCidrs))
         {
             return PolicyAuthorizationResult.Denied(generation, ErrorCode.AccessDenied, "Source IP is not in allowedSourceCidrs.");
         }
@@ -251,10 +286,17 @@ public sealed class PolicyEngine : IPolicyStore
             concreteRouteRegistry.SyncFromConfig(config);
         }
 
-        if (_circuitBreakerRegistry is CircuitBreakerRegistry concreteBreaker &&
-            config.Features.CircuitBreaker)
+        if (_circuitBreakerRegistry is CircuitBreakerRegistry concreteBreaker)
         {
-            concreteBreaker.SetEnabled(true);
+            if (config.Features.CircuitBreaker)
+            {
+                concreteBreaker.SetEnabled(true);
+            }
+
+            if (config is GatewayConfig)
+            {
+                concreteBreaker.PruneRoutes(nextState.RouteIds);
+            }
         }
 
         if (_sessionRegistry is SessionRegistry concreteSessions)
@@ -273,21 +315,8 @@ public sealed class PolicyEngine : IPolicyStore
     {
         ArgumentNullException.ThrowIfNull(revokedFingerprints);
 
-        if (revokedFingerprints.Count == 0)
-        {
-            return;
-        }
-
-        var normalizedSet = new HashSet<string>(StringComparer.Ordinal);
-        foreach (string fp in revokedFingerprints)
-        {
-            if (!string.IsNullOrWhiteSpace(fp))
-            {
-                normalizedSet.Add(NormalizeFingerprint(fp));
-            }
-        }
-
-        if (normalizedSet.Count == 0)
+        HashSet<string>? normalizedSet = NormalizeFingerprintSet(revokedFingerprints);
+        if (normalizedSet is null)
         {
             return;
         }
@@ -297,6 +326,66 @@ public sealed class PolicyEngine : IPolicyStore
             static (current, toAdd) => current.Union(toAdd),
             normalizedSet);
 
+        CancelSessionsForFingerprints(normalizedSet);
+    }
+
+    public void ClearSecurityRevoked(IReadOnlyCollection<string> fingerprints)
+    {
+        ArgumentNullException.ThrowIfNull(fingerprints);
+
+        HashSet<string>? normalizedSet = NormalizeFingerprintSet(fingerprints);
+        if (normalizedSet is null)
+        {
+            return;
+        }
+
+        ImmutableInterlocked.Update(
+            ref _revokedFingerprints,
+            static (current, toRemove) => current.Except(toRemove),
+            normalizedSet);
+    }
+
+    public void ClearAllSecurityRevocations()
+    {
+        Interlocked.Exchange(
+            ref _revokedFingerprints,
+            ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal));
+    }
+
+    public void DisconnectTransientRevalidationFailure(IReadOnlyCollection<string> fingerprints)
+    {
+        ArgumentNullException.ThrowIfNull(fingerprints);
+
+        HashSet<string>? normalizedSet = NormalizeFingerprintSet(fingerprints);
+        if (normalizedSet is null)
+        {
+            return;
+        }
+
+        CancelSessionsForFingerprints(normalizedSet);
+    }
+
+    private static HashSet<string>? NormalizeFingerprintSet(IReadOnlyCollection<string> fingerprints)
+    {
+        if (fingerprints.Count == 0)
+        {
+            return null;
+        }
+
+        var normalizedSet = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string fp in fingerprints)
+        {
+            if (!string.IsNullOrWhiteSpace(fp))
+            {
+                normalizedSet.Add(NormalizeFingerprint(fp));
+            }
+        }
+
+        return normalizedSet.Count == 0 ? null : normalizedSet;
+    }
+
+    private void CancelSessionsForFingerprints(HashSet<string> normalizedSet)
+    {
         if (_sessionRegistry is SessionRegistry concreteSessions)
         {
             concreteSessions.RevokeFingerprintsImmediate(normalizedSet);
@@ -305,7 +394,7 @@ public sealed class PolicyEngine : IPolicyStore
         {
             foreach (string fp in normalizedSet)
             {
-                _ = _sessionRegistry.RevokeByFingerprintAsync(fp, CancellationToken.None);
+                ObserveRevocationTask(_sessionRegistry.RevokeByFingerprintAsync(fp, CancellationToken.None));
             }
         }
     }
@@ -354,23 +443,37 @@ public sealed class PolicyEngine : IPolicyStore
 
         foreach (string routeId in diff.DisabledOrDeletedRouteIds)
         {
-            _ = _sessionRegistry.RevokeByRouteAsync(routeId, CancellationToken.None);
+            ObserveRevocationTask(_sessionRegistry.RevokeByRouteAsync(routeId, CancellationToken.None));
         }
 
         foreach (string identityId in diff.RevokedIdentityIds)
         {
-            _ = _sessionRegistry.RevokeByIdentityAsync(identityId, CancellationToken.None);
+            ObserveRevocationTask(_sessionRegistry.RevokeByIdentityAsync(identityId, CancellationToken.None));
         }
 
         foreach (string fp in diff.RevokedFingerprints)
         {
-            _ = _sessionRegistry.RevokeByFingerprintAsync(fp, CancellationToken.None);
+            ObserveRevocationTask(_sessionRegistry.RevokeByFingerprintAsync(fp, CancellationToken.None));
         }
 
         foreach (IdentityRouteGrant grant in diff.RevokedIdentityRouteGrants)
         {
-            _ = _sessionRegistry.RevokeByIdentityAsync(grant.IdentityId, CancellationToken.None);
+            ObserveRevocationTask(_sessionRegistry.RevokeByIdentityAsync(grant.IdentityId, CancellationToken.None));
         }
+    }
+
+    private static void ObserveRevocationTask(Task task)
+    {
+        if (task.IsCompletedSuccessfully)
+        {
+            return;
+        }
+
+        _ = task.ContinueWith(
+            static t => { _ = t.Exception; },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private static PolicyState BuildState(TunnelConfig config, long generation)
@@ -407,13 +510,24 @@ public sealed class PolicyEngine : IPolicyStore
 
             var identitiesById = new Dictionary<string, IdentityEntry>(gateway.Identities.Count, StringComparer.Ordinal);
             var identitiesByFp = new Dictionary<string, IdentityEntry>(StringComparer.Ordinal);
+            var allowedClientFingerprints = new HashSet<string>(StringComparer.Ordinal);
 
             foreach (IdentityConfig identity in gateway.Identities)
             {
                 var fps = new HashSet<string>(StringComparer.Ordinal);
                 foreach (string fp in identity.Fingerprints)
                 {
-                    fps.Add(NormalizeFingerprint(fp));
+                    if (string.IsNullOrWhiteSpace(fp))
+                    {
+                        continue;
+                    }
+
+                    string normalizedFp = NormalizeFingerprint(fp);
+                    fps.Add(normalizedFp);
+                    if (identity.Enabled)
+                    {
+                        allowedClientFingerprints.Add(normalizedFp);
+                    }
                 }
 
                 var allowedRoutes = new HashSet<string>(identity.AllowedRouteIds, StringComparer.Ordinal);
@@ -430,12 +544,15 @@ public sealed class PolicyEngine : IPolicyStore
                 }
             }
 
+            FrozenDictionary<string, RouteEntry> frozenRoutes = routes.ToFrozenDictionary(StringComparer.Ordinal);
             return new PolicyState(
                 snapshot,
                 sourceCidrs,
-                routes.ToFrozenDictionary(StringComparer.Ordinal),
+                frozenRoutes,
+                routes.Keys.ToFrozenSet(StringComparer.Ordinal),
                 identitiesById.ToFrozenDictionary(StringComparer.Ordinal),
-                identitiesByFp.ToFrozenDictionary(StringComparer.Ordinal));
+                identitiesByFp.ToFrozenDictionary(StringComparer.Ordinal),
+                allowedClientFingerprints.ToFrozenSet(StringComparer.Ordinal));
         }
 
         if (config is ClientConfig client)
@@ -452,12 +569,15 @@ public sealed class PolicyEngine : IPolicyStore
                     null);
             }
 
+            FrozenDictionary<string, RouteEntry> frozenRoutes = routes.ToFrozenDictionary(StringComparer.Ordinal);
             return new PolicyState(
                 snapshot,
                 [],
-                routes.ToFrozenDictionary(StringComparer.Ordinal),
+                frozenRoutes,
+                routes.Keys.ToFrozenSet(StringComparer.Ordinal),
                 FrozenDictionary<string, IdentityEntry>.Empty,
-                FrozenDictionary<string, IdentityEntry>.Empty);
+                FrozenDictionary<string, IdentityEntry>.Empty,
+                FrozenSet<string>.Empty);
         }
 
         throw new ArgumentException($"Unsupported configuration type '{config.GetType().Name}'.", nameof(config));
@@ -581,8 +701,36 @@ public sealed class PolicyEngine : IPolicyStore
         return false;
     }
 
-    internal static string NormalizeFingerprint(string fingerprintSha256) =>
-        fingerprintSha256.Trim().ToUpperInvariant();
+    internal static string NormalizeFingerprint(string fingerprintSha256)
+    {
+        ReadOnlySpan<char> trimmed = fingerprintSha256.AsSpan().Trim();
+        if (trimmed.Length == fingerprintSha256.Length)
+        {
+            bool hasLower = false;
+            foreach (char c in trimmed)
+            {
+                if (char.IsLower(c))
+                {
+                    hasLower = true;
+                    break;
+                }
+            }
+
+            if (!hasLower)
+            {
+                return fingerprintSha256;
+            }
+        }
+
+        if (trimmed.Length <= 128)
+        {
+            Span<char> buffer = stackalloc char[trimmed.Length];
+            trimmed.ToUpperInvariant(buffer);
+            return new string(buffer);
+        }
+
+        return trimmed.ToString().ToUpperInvariant();
+    }
 
     private sealed record RouteEntry(
         string Id,
@@ -602,8 +750,10 @@ public sealed class PolicyEngine : IPolicyStore
         PolicySnapshot Snapshot,
         IReadOnlyList<IpCidr> AllowedSourceCidrs,
         FrozenDictionary<string, RouteEntry> Routes,
+        FrozenSet<string> RouteIds,
         FrozenDictionary<string, IdentityEntry> IdentitiesById,
-        FrozenDictionary<string, IdentityEntry> IdentitiesByFingerprint);
+        FrozenDictionary<string, IdentityEntry> IdentitiesByFingerprint,
+        FrozenSet<string> AllowedClientFingerprints);
 
     /// <summary>
     /// Writer-preferring asynchronous reader-writer barrier with cancellation support.
@@ -723,11 +873,20 @@ public sealed class PolicyEngine : IPolicyStore
 
             public void AttachCancellation(CancellationToken cancellationToken)
             {
-                if (cancellationToken.CanBeCanceled)
+                if (!cancellationToken.CanBeCanceled)
                 {
-                    _registration = cancellationToken.Register(
-                        static state => ((Waiter)state!).TryCancel(),
-                        this);
+                    return;
+                }
+
+                CancellationTokenRegistration reg = cancellationToken.Register(
+                    static state => ((Waiter)state!).TryCancel(),
+                    this);
+
+                _registration = reg;
+                Interlocked.MemoryBarrier();
+                if (Volatile.Read(ref _state) != 0)
+                {
+                    reg.Dispose();
                 }
             }
 

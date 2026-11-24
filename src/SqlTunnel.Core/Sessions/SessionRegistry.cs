@@ -64,9 +64,9 @@ public sealed class SessionRegistry : ISessionRegistry
 
     public long PendingCount => Volatile.Read(ref _pendingCount);
 
-    public long TotalBytesUp => Volatile.Read(ref _totalBytesUp);
+    public long TotalBytesUp => Math.Min(SessionLease.MaxSafeCounterValue, Interlocked.Read(ref _totalBytesUp));
 
-    public long TotalBytesDown => Volatile.Read(ref _totalBytesDown);
+    public long TotalBytesDown => Math.Min(SessionLease.MaxSafeCounterValue, Interlocked.Read(ref _totalBytesDown));
 
     public int GetRouteSessionCount(string routeId)
     {
@@ -426,9 +426,21 @@ public sealed class SessionRegistry : ISessionRegistry
         return new PagedResult<SessionSnapshot>(page, nextCursor);
     }
 
-    internal void RecordBytesUp(long bytes) => SessionLease.SaturatingAdd(ref _totalBytesUp, bytes);
+    internal void RecordBytesUp(long bytes)
+    {
+        if (Volatile.Read(ref _totalBytesUp) < SessionLease.MaxSafeCounterValue)
+        {
+            Interlocked.Add(ref _totalBytesUp, Math.Min(bytes, SessionLease.MaxSafeCounterValue));
+        }
+    }
 
-    internal void RecordBytesDown(long bytes) => SessionLease.SaturatingAdd(ref _totalBytesDown, bytes);
+    internal void RecordBytesDown(long bytes)
+    {
+        if (Volatile.Read(ref _totalBytesDown) < SessionLease.MaxSafeCounterValue)
+        {
+            Interlocked.Add(ref _totalBytesDown, Math.Min(bytes, SessionLease.MaxSafeCounterValue));
+        }
+    }
 
     internal void ReleasePending() => Interlocked.Decrement(ref _pendingCount);
 

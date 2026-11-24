@@ -65,9 +65,9 @@ public sealed class SessionLease : ISessionLease
 
     public SessionState State => (SessionState)Volatile.Read(ref _state);
 
-    public long BytesUp => Volatile.Read(ref _bytesUp);
+    public long BytesUp => Math.Min(MaxSafeCounterValue, Interlocked.Read(ref _bytesUp));
 
-    public long BytesDown => Volatile.Read(ref _bytesDown);
+    public long BytesDown => Math.Min(MaxSafeCounterValue, Interlocked.Read(ref _bytesDown));
 
     public CancellationToken SessionToken => _cts.Token;
 
@@ -103,7 +103,11 @@ public sealed class SessionLease : ISessionLease
             return;
         }
 
-        SaturatingAdd(ref _bytesUp, bytes);
+        if (Volatile.Read(ref _bytesUp) < MaxSafeCounterValue)
+        {
+            Interlocked.Add(ref _bytesUp, Math.Min(bytes, MaxSafeCounterValue));
+        }
+
         _registry.RecordBytesUp(bytes);
     }
 
@@ -115,7 +119,11 @@ public sealed class SessionLease : ISessionLease
             return;
         }
 
-        SaturatingAdd(ref _bytesDown, bytes);
+        if (Volatile.Read(ref _bytesDown) < MaxSafeCounterValue)
+        {
+            Interlocked.Add(ref _bytesDown, Math.Min(bytes, MaxSafeCounterValue));
+        }
+
         _registry.RecordBytesDown(bytes);
     }
 
@@ -160,21 +168,5 @@ public sealed class SessionLease : ISessionLease
         }
 
         return ValueTask.CompletedTask;
-    }
-
-    internal static void SaturatingAdd(ref long location, long delta)
-    {
-        while (true)
-        {
-            long current = Volatile.Read(ref location);
-            long next = current >= MaxSafeCounterValue - delta
-                ? MaxSafeCounterValue
-                : current + delta;
-
-            if (Interlocked.CompareExchange(ref location, next, current) == current)
-            {
-                return;
-            }
-        }
     }
 }

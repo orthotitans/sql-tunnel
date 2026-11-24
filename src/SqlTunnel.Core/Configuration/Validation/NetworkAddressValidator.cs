@@ -246,7 +246,11 @@ internal static class NetworkAddressValidator
                Overlaps(cidr, Ipv6MulticastCidr);
     }
 
-    public static bool TryValidateDnsHost(string host, bool requireLowercase, out string? error)
+    public static bool TryValidateDnsHost(
+        string host,
+        bool requireLowercase,
+        out string? error,
+        bool allowUnqualified = false)
     {
         error = null;
 
@@ -284,6 +288,12 @@ internal static class NetworkAddressValidator
         }
 
         string[] labels = lower.Split('.');
+        if (!allowUnqualified && labels.Length < 2)
+        {
+            error = $"DNS host '{host}' must be a fully qualified domain name containing at least one '.'.";
+            return false;
+        }
+
         foreach (string label in labels)
         {
             if (label.Length is < 1 or > 63)

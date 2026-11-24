@@ -46,15 +46,16 @@ public sealed class StructuredLogEventStore : ILogEventStore, IDisposable
     private readonly SupportBundleExporter _supportBundleExporter;
 
     private LoggingConfig _loggingConfig;
-    private LogSeverity _minimumLevel;
+    private int _minimumLevel;
     private int _ringHead;
     private int _ringCount;
     private long _nextSequence = 1;
     private long _archiveCounter;
     private long _currentFileBytes;
     private volatile bool _isHealthy = true;
+    private bool _directoryReady;
     private string? _lastWriteError;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public StructuredLogEventStore(
         StructuredLogEventStoreOptions? options = null,
@@ -66,7 +67,7 @@ public sealed class StructuredLogEventStore : ILogEventStore, IDisposable
         _options = options ?? new StructuredLogEventStoreOptions();
         _clock = clock ?? SystemClock.Instance;
         _loggingConfig = _options.LoggingConfig;
-        _minimumLevel = _options.MinimumLevel;
+        _minimumLevel = (int)_options.MinimumLevel;
         _ringCapacity = Math.Clamp(_options.MaxInMemoryEvents, 1, StructuredLogEventStoreOptions.DefaultMaxInMemoryEvents);
         _ringBuffer = new LogEventRecord[_ringCapacity];
         _cursorCodec = new SignedLogCursorCodec(_options.CursorSigningKey);
@@ -118,7 +119,7 @@ public sealed class StructuredLogEventStore : ILogEventStore, IDisposable
             _loggingConfig = config;
             if (minimumLevel.HasValue)
             {
-                _minimumLevel = minimumLevel.Value;
+                Volatile.Write(ref _minimumLevel, (int)minimumLevel.Value);
             }
 
             if (!string.IsNullOrWhiteSpace(_options.LogDirectory))
@@ -132,20 +133,31 @@ public sealed class StructuredLogEventStore : ILogEventStore, IDisposable
     {
         ArgumentNullException.ThrowIfNull(logEvent);
 
+        if (_disposed || (int)logEvent.Level < Volatile.Read(ref _minimumLevel))
+        {
+            return;
+        }
+
+        // Redact and serialize outside _sync to avoid lock contention on hot paths.
+        LogEventRecord sanitized = LogRedactor.RedactRecord(logEvent, _clock.UtcNow, sequenceNumber: 0);
+        byte[]? lineBytes = !string.IsNullOrWhiteSpace(_options.LogDirectory)
+            ? SerializeLogLine(sanitized)
+            : null;
+
         lock (_sync)
         {
-            if (_disposed || logEvent.Level < _minimumLevel)
+            if (_disposed || (int)sanitized.Level < _minimumLevel)
             {
                 return;
             }
 
             long seq = _nextSequence++;
-            LogEventRecord sanitized = LogRedactor.RedactRecord(logEvent, _clock.UtcNow, seq);
-            AppendToRingBufferLocked(sanitized);
+            LogEventRecord finalRecord = sanitized with { SequenceNumber = seq };
+            AppendToRingBufferLocked(finalRecord);
 
-            if (!string.IsNullOrWhiteSpace(_options.LogDirectory))
+            if (lineBytes is not null)
             {
-                WriteJsonlLineSafeLocked(sanitized);
+                WriteJsonlLineSafeLocked(lineBytes);
             }
         }
     }
@@ -328,6 +340,7 @@ public sealed class StructuredLogEventStore : ILogEventStore, IDisposable
             {
                 string directory = _options.LogDirectory!;
                 Directory.CreateDirectory(directory);
+                _directoryReady = true;
 
                 TryPruneFilesLocked();
                 LoadExistingLogsIntoRingBufferLocked(directory);
@@ -338,6 +351,7 @@ public sealed class StructuredLogEventStore : ILogEventStore, IDisposable
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
             {
+                _directoryReady = false;
                 _isHealthy = false;
                 _lastWriteError = LogRedactor.Redact(ex.Message);
             }
@@ -361,7 +375,6 @@ public sealed class StructuredLogEventStore : ILogEventStore, IDisposable
             files.Add(activePath);
         }
 
-        var loaded = new List<LogEventRecord>();
         foreach (string file in files)
         {
             foreach (string line in File.ReadLines(file, Encoding.UTF8))
@@ -388,7 +401,7 @@ public sealed class StructuredLogEventStore : ILogEventStore, IDisposable
                         dto.CorrelationId,
                         dto.ErrorCode);
 
-                    loaded.Add(LogRedactor.RedactRecord(raw, _clock.UtcNow, _nextSequence++));
+                    AppendToRingBufferLocked(LogRedactor.RedactRecord(raw, _clock.UtcNow, _nextSequence++));
                 }
                 catch (JsonException)
                 {
@@ -396,35 +409,38 @@ public sealed class StructuredLogEventStore : ILogEventStore, IDisposable
                 }
             }
         }
-
-        int start = Math.Max(0, loaded.Count - _ringCapacity);
-        for (int i = start; i < loaded.Count; i++)
-        {
-            AppendToRingBufferLocked(loaded[i]);
-        }
     }
 
-    private void WriteJsonlLineSafeLocked(LogEventRecord record)
+    private static byte[] SerializeLogLine(LogEventRecord record)
+    {
+        var dto = new LogEventWireDto(
+            record.Timestamp,
+            record.EventId,
+            record.Level,
+            record.Message,
+            record.RouteId,
+            record.CorrelationId,
+            record.ErrorCode);
+
+        byte[] jsonBytes = JsonSerializer.SerializeToUtf8Bytes(dto, JsonlOptions);
+        byte[] lineBytes = new byte[jsonBytes.Length + 1];
+        Buffer.BlockCopy(jsonBytes, 0, lineBytes, 0, jsonBytes.Length);
+        lineBytes[^1] = (byte)'\n';
+        return lineBytes;
+    }
+
+    private void WriteJsonlLineSafeLocked(byte[] lineBytes)
     {
         try
         {
             string directory = _options.LogDirectory!;
-            Directory.CreateDirectory(directory);
+            if (!_directoryReady)
+            {
+                Directory.CreateDirectory(directory);
+                _directoryReady = true;
+            }
+
             string activePath = Path.Combine(directory, ActiveFileName);
-
-            var dto = new LogEventWireDto(
-                record.Timestamp,
-                record.EventId,
-                record.Level,
-                record.Message,
-                record.RouteId,
-                record.CorrelationId,
-                record.ErrorCode);
-
-            byte[] jsonBytes = JsonSerializer.SerializeToUtf8Bytes(dto, JsonlOptions);
-            byte[] lineBytes = new byte[jsonBytes.Length + 1];
-            Buffer.BlockCopy(jsonBytes, 0, lineBytes, 0, jsonBytes.Length);
-            lineBytes[^1] = (byte)'\n';
 
             long maxFileBytes = GetMaxFileBytes();
             if (_currentFileBytes > 0 && _currentFileBytes + lineBytes.Length > maxFileBytes)
@@ -450,6 +466,7 @@ public sealed class StructuredLogEventStore : ILogEventStore, IDisposable
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
         {
+            _directoryReady = false;
             _isHealthy = false;
             _lastWriteError = LogRedactor.Redact(ex.Message);
         }

@@ -38,16 +38,35 @@ public sealed partial class ConfigValidator : IConfigValidator
         "agListenerRedirection"
     };
 
-    [GeneratedRegex("^[a-z0-9][a-z0-9_-]{0,63}$", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private readonly ConfigValidationOptions _options;
+
+    public ConfigValidator()
+        : this(options: null)
+    {
+    }
+
+    public ConfigValidator(ConfigValidationOptions? options)
+    {
+        _options = options ?? new ConfigValidationOptions();
+    }
+
+    [GeneratedRegex(@"^[a-z0-9][a-z0-9_-]{0,63}\z", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex LowercaseIdRegex();
 
-    [GeneratedRegex("^[A-Fa-f0-9]{64}$", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    [GeneratedRegex(@"^[A-Fa-f0-9]{64}\z", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex Sha256HexRegex();
 
     public ConfigValidationResult Validate(
         TunnelConfig candidate,
         TunnelRole expectedRole,
-        ConfigValidationContext? context = null)
+        ConfigValidationContext? context = null) =>
+        Validate(candidate, expectedRole, context, _options);
+
+    public ConfigValidationResult Validate(
+        TunnelConfig candidate,
+        TunnelRole expectedRole,
+        ConfigValidationContext? context,
+        ConfigValidationOptions? options)
     {
         ArgumentNullException.ThrowIfNull(candidate);
 
@@ -72,7 +91,8 @@ public sealed partial class ConfigValidator : IConfigValidator
         using JsonDocument doc = JsonDocument.Parse(utf8Json);
         EvaluateSchema(doc.RootElement, expectedRole, errors);
 
-        ValidateSemantics(candidate, expectedRole, context, errors);
+        ConfigValidationOptions effectiveOptions = ResolveEffectiveOptions(options ?? _options, context);
+        ValidateSemantics(candidate, expectedRole, context, effectiveOptions, errors);
 
         return errors.Count == 0
             ? ConfigValidationResult.Valid()
@@ -83,7 +103,15 @@ public sealed partial class ConfigValidator : IConfigValidator
         ReadOnlySpan<byte> utf8Json,
         TunnelRole expectedRole,
         out TunnelConfig? parsedConfig,
-        ConfigValidationContext? context = null)
+        ConfigValidationContext? context = null) =>
+        ValidateJson(utf8Json, expectedRole, out parsedConfig, context, _options);
+
+    public ConfigValidationResult ValidateJson(
+        ReadOnlySpan<byte> utf8Json,
+        TunnelRole expectedRole,
+        out TunnelConfig? parsedConfig,
+        ConfigValidationContext? context,
+        ConfigValidationOptions? options)
     {
         parsedConfig = null;
         var errors = new List<FieldValidationError>();
@@ -143,7 +171,8 @@ public sealed partial class ConfigValidator : IConfigValidator
             return ConfigValidationResult.Invalid(FinalizeErrors(errors), ErrorCode.InvalidConfig);
         }
 
-        ValidateSemantics(deserialized, expectedRole, context, errors);
+        ConfigValidationOptions effectiveOptions = ResolveEffectiveOptions(options ?? _options, context);
+        ValidateSemantics(deserialized, expectedRole, context, effectiveOptions, errors);
 
         if (errors.Count > 0)
         {
@@ -153,6 +182,17 @@ public sealed partial class ConfigValidator : IConfigValidator
         parsedConfig = deserialized;
         return ConfigValidationResult.Valid();
     }
+
+    private static ConfigValidationOptions ResolveEffectiveOptions(
+        ConfigValidationOptions baseOptions,
+        ConfigValidationContext? context) =>
+        context is null
+            ? baseOptions
+            : new ConfigValidationOptions
+            {
+                AllowLoopbackGatewayBind = baseOptions.AllowLoopbackGatewayBind || context.AllowLoopbackGatewayBind,
+                AllowUnqualifiedDnsHosts = baseOptions.AllowUnqualifiedDnsHosts || context.AllowUnqualifiedDnsHosts
+            };
 
     private static bool ValidateRoleMatch(TunnelConfig config, TunnelRole expectedRole, List<FieldValidationError> errors)
     {
@@ -340,17 +380,18 @@ public sealed partial class ConfigValidator : IConfigValidator
         TunnelConfig config,
         TunnelRole expectedRole,
         ConfigValidationContext? context,
+        ConfigValidationOptions options,
         List<FieldValidationError> errors)
     {
         ValidateGeneralSemantics(config, expectedRole, context, errors);
 
         if (config is GatewayConfig gateway)
         {
-            ValidateGatewaySemantics(gateway, context, errors);
+            ValidateGatewaySemantics(gateway, context, options, errors);
         }
         else if (config is ClientConfig client)
         {
-            ValidateClientSemantics(client, context, errors);
+            ValidateClientSemantics(client, context, options, errors);
         }
     }
 
@@ -490,9 +531,10 @@ public sealed partial class ConfigValidator : IConfigValidator
     private static void ValidateGatewaySemantics(
         GatewayConfig gateway,
         ConfigValidationContext? context,
+        ConfigValidationOptions options,
         List<FieldValidationError> errors)
     {
-        ValidateGatewayListener(gateway, context, errors);
+        ValidateGatewayListener(gateway, context, options, errors);
 
         var routeIds = new HashSet<string>(StringComparer.Ordinal);
         List<CanonicalCidr>? approvedTargetCidrs = ParseApprovedCidrSet(context?.ApprovedTargetCidrs);
@@ -552,7 +594,7 @@ public sealed partial class ConfigValidator : IConfigValidator
                 parsedRouteCidrs.Add(cidr);
             }
 
-            ValidateGatewayRouteHost(route, routePtr, gateway.Features.Ipv6, parsedRouteCidrs, errors);
+            ValidateGatewayRouteHost(route, routePtr, gateway.Features.Ipv6, parsedRouteCidrs, options, errors);
 
             if (route.Protected && !gateway.Features.ProductionProtection)
             {
@@ -581,6 +623,7 @@ public sealed partial class ConfigValidator : IConfigValidator
     private static void ValidateGatewayListener(
         GatewayConfig gateway,
         ConfigValidationContext? context,
+        ConfigValidationOptions options,
         List<FieldValidationError> errors)
     {
         ListenerConfig listener = gateway.Listener;
@@ -599,13 +642,15 @@ public sealed partial class ConfigValidator : IConfigValidator
 
             bool isAllowedGatewayIp = !NetworkAddressValidator.IsDisallowedSpecialAddress(bindIp) &&
                                       (NetworkAddressValidator.IsPrivateRfc1918Or4193(bindIp) ||
-                                       NetworkAddressValidator.IsLoopback(bindIp));
+                                       (options.AllowLoopbackGatewayBind && NetworkAddressValidator.IsLoopback(bindIp)));
 
             if (!isAllowedGatewayIp)
             {
                 errors.Add(CreateError(
                     $"{listenerPtr}/bindAddress",
-                    $"Gateway bindAddress '{listener.BindAddress}' must be an explicit RFC1918, RFC4193, or lab loopback IP (never 0.0.0.0, ::, *, multicast, link-local, or public IP)."));
+                    options.AllowLoopbackGatewayBind
+                        ? $"Gateway bindAddress '{listener.BindAddress}' must be an explicit RFC1918, RFC4193, or lab loopback IP (never 0.0.0.0, ::, *, multicast, link-local, or public IP)."
+                        : $"Gateway bindAddress '{listener.BindAddress}' must be an explicit RFC1918 or RFC4193 private IP (never loopback, 0.0.0.0, ::, *, multicast, link-local, or public IP)."));
             }
 
             if (NetworkAddressValidator.TryParseStrictLiteralIp(gateway.Management.BindAddress, out IPAddress mgmtIp, out _) &&
@@ -672,6 +717,7 @@ public sealed partial class ConfigValidator : IConfigValidator
         string routePtr,
         bool ipv6Enabled,
         List<CanonicalCidr> parsedRouteCidrs,
+        ConfigValidationOptions options,
         List<FieldValidationError> errors)
     {
         string hostPtr = $"{routePtr}/host";
@@ -707,7 +753,11 @@ public sealed partial class ConfigValidator : IConfigValidator
             return;
         }
 
-        if (!NetworkAddressValidator.TryValidateDnsHost(route.Host, requireLowercase: true, out string? dnsError))
+        if (!NetworkAddressValidator.TryValidateDnsHost(
+            route.Host,
+            requireLowercase: true,
+            out string? dnsError,
+            allowUnqualified: options.AllowUnqualifiedDnsHosts))
         {
             errors.Add(CreateError(hostPtr, dnsError!));
             return;
@@ -788,6 +838,7 @@ public sealed partial class ConfigValidator : IConfigValidator
     private static void ValidateClientSemantics(
         ClientConfig client,
         ConfigValidationContext? context,
+        ConfigValidationOptions options,
         List<FieldValidationError> errors)
     {
         if (!client.Features.MultipleGateways && client.Profiles.Count > 1)
@@ -815,8 +866,8 @@ public sealed partial class ConfigValidator : IConfigValidator
                 errors.Add(CreateError($"{profilePtr}/label", "Profile label cannot be empty or whitespace."));
             }
 
-            ValidateClientProfileHost(profile.Host, $"{profilePtr}/host", client.Features.Ipv6, errors);
-            ValidateClientProfileHost(profile.ExpectedServerName, $"{profilePtr}/expectedServerName", client.Features.Ipv6, errors);
+            ValidateClientProfileHost(profile.Host, $"{profilePtr}/host", client.Features.Ipv6, options, errors);
+            ValidateClientProfileHost(profile.ExpectedServerName, $"{profilePtr}/expectedServerName", client.Features.Ipv6, options, errors);
 
             if (profile.Transport == TransportKind.WebSocket)
             {
@@ -909,12 +960,17 @@ public sealed partial class ConfigValidator : IConfigValidator
 
             if (mapping.SqlExpectedServerName is not null)
             {
-                ValidateClientProfileHost(mapping.SqlExpectedServerName, $"{mappingPtr}/sqlExpectedServerName", client.Features.Ipv6, errors);
+                ValidateClientProfileHost(mapping.SqlExpectedServerName, $"{mappingPtr}/sqlExpectedServerName", client.Features.Ipv6, options, errors);
             }
         }
     }
 
-    private static void ValidateClientProfileHost(string value, string pointer, bool ipv6Enabled, List<FieldValidationError> errors)
+    private static void ValidateClientProfileHost(
+        string value,
+        string pointer,
+        bool ipv6Enabled,
+        ConfigValidationOptions options,
+        List<FieldValidationError> errors)
     {
         if (NetworkAddressValidator.TryParseStrictLiteralIp(value, out IPAddress ip, out _))
         {
@@ -937,7 +993,11 @@ public sealed partial class ConfigValidator : IConfigValidator
             return;
         }
 
-        if (!NetworkAddressValidator.TryValidateDnsHost(value, requireLowercase: true, out string? dnsError))
+        if (!NetworkAddressValidator.TryValidateDnsHost(
+            value,
+            requireLowercase: true,
+            out string? dnsError,
+            allowUnqualified: options.AllowUnqualifiedDnsHosts))
         {
             errors.Add(CreateError(pointer, dnsError!));
         }
