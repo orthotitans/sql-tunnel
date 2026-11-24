@@ -46,6 +46,9 @@ public sealed class CertificateExpiryMonitor : IAsyncDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
+        CancellationTokenSource? ctsToStop = null;
+        Task? loopToAwait = null;
+
         lock (_gate)
         {
             if (enabled == _enabled)
@@ -58,15 +61,79 @@ public sealed class CertificateExpiryMonitor : IAsyncDisposable
             {
                 _cts = new CancellationTokenSource();
                 _loopTask = RunLoopAsync(_cts.Token);
+                return;
             }
-            else
+
+            ctsToStop = _cts;
+            loopToAwait = _loopTask;
+            _cts = null;
+            _loopTask = null;
+        }
+
+        if (ctsToStop is not null)
+        {
+            ctsToStop.Cancel();
+        }
+
+        if (loopToAwait is not null)
+        {
+            try
             {
-                _cts?.Cancel();
-                _cts?.Dispose();
-                _cts = null;
-                _loopTask = null;
+                loopToAwait.GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
             }
         }
+
+        ctsToStop?.Dispose();
+    }
+
+    public async Task SetEnabledAsync(bool enabled)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        CancellationTokenSource? ctsToStop = null;
+        Task? loopToAwait = null;
+
+        lock (_gate)
+        {
+            if (enabled == _enabled)
+            {
+                return;
+            }
+
+            _enabled = enabled;
+            if (enabled)
+            {
+                _cts = new CancellationTokenSource();
+                _loopTask = RunLoopAsync(_cts.Token);
+                return;
+            }
+
+            ctsToStop = _cts;
+            loopToAwait = _loopTask;
+            _cts = null;
+            _loopTask = null;
+        }
+
+        if (ctsToStop is not null)
+        {
+            await ctsToStop.CancelAsync().ConfigureAwait(false);
+        }
+
+        if (loopToAwait is not null)
+        {
+            try
+            {
+                await loopToAwait.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        ctsToStop?.Dispose();
     }
 
     public async Task CheckOnceAsync(CancellationToken cancellationToken)
@@ -140,7 +207,6 @@ public sealed class CertificateExpiryMonitor : IAsyncDisposable
         if (cts is not null)
         {
             await cts.CancelAsync().ConfigureAwait(false);
-            cts.Dispose();
         }
 
         if (loopTask is not null)
@@ -153,6 +219,8 @@ public sealed class CertificateExpiryMonitor : IAsyncDisposable
             {
             }
         }
+
+        cts?.Dispose();
     }
 
     public async ValueTask DisposeAsync()

@@ -483,6 +483,76 @@ public sealed class GatewayCliRunnerTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task Status_ResolvesInstanceIdFromDataRootConfigJson_AndAdminStatusReturns4WhenDegraded()
+    {
+        string instanceId = $"dr-inst-{Guid.NewGuid():N}"[..24];
+        string dataRoot = Path.Combine(_tempRoot, "data-root-resolve");
+        Directory.CreateDirectory(dataRoot);
+        string currentSid = WindowsIdentity.GetCurrent().User!.Value;
+        GatewayConfig config = CreateTestGatewayConfig(instanceId, currentSid, FeaturesConfig.DefaultP0);
+        await File.WriteAllBytesAsync(
+            Path.Combine(dataRoot, AtomicFileConfigStore.ActiveConfigFileName),
+            JsonSerializer.SerializeToUtf8Bytes<TunnelConfig>(config, TunnelJsonOptions.Indented));
+
+        string? capturedInstanceId = null;
+        var adminHandler = new AdminPipeCliHandler(id =>
+        {
+            capturedInstanceId = id;
+            return new StubDegradedStatusPipeClient(id);
+        });
+        var runner = new GatewayCliRunner(adminHandler: adminHandler);
+
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        CliExitCode exit = await runner.ExecuteAsync(
+            new GatewayCliOptions
+            {
+                Command = GatewayCommandKind.Admin,
+                AdminSubcommand = AdminSubcommandKind.Status,
+                DataRoot = dataRoot
+            },
+            stdout,
+            stderr,
+            TextReader.Null,
+            CancellationToken.None);
+
+        Assert.Equal(instanceId, capturedInstanceId);
+        Assert.Equal(CliExitCode.ServiceStoppedOrDegraded, exit);
+    }
+
+    private sealed class StubDegradedStatusPipeClient(string instanceId) : IGatewayPipeClient
+    {
+        public string PipeName => $"SqlTunnel-Gateway-{instanceId}";
+
+        public Task<NamedPipeResponseDto> SendAsync(
+            NamedPipeRequestDto request,
+            TimeSpan? timeoutOverride = null,
+            CancellationToken cancellationToken = default)
+        {
+            StatusDto dto = new(
+                TunnelRole.Gateway,
+                "2.0.0",
+                instanceId,
+                1,
+                ServiceState.Degraded,
+                ReadinessState.Degraded,
+                false,
+                true,
+                true,
+                DateTimeOffset.UtcNow,
+                DateTimeOffset.UtcNow,
+                0,
+                0,
+                0,
+                0,
+                FeaturesConfig.DefaultP0,
+                true);
+            JsonElement body = JsonSerializer.SerializeToElement(dto, TunnelJsonOptions.Default);
+            return Task.FromResult(new NamedPipeResponseDto(200, body, null, Guid.NewGuid()));
+        }
+    }
+
     private static async Task<CliExitCode> RunValidateAsync(GatewayCliRunner runner, string configPath)
     {
         using var stdout = new StringWriter();

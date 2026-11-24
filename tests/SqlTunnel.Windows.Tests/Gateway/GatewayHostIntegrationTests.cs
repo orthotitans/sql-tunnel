@@ -6,7 +6,9 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using SqlTunnel.Core.Abstractions;
+using SqlTunnel.Core.Audit;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
@@ -382,6 +384,344 @@ public sealed class GatewayHostIntegrationTests : IDisposable
         Assert.False(manager.ValidatePeerCertificate(pki.UntrustedClientCert, chain: null, ctx));
         Assert.False(manager.ValidatePeerCertificate(pki.RevokedClientCert, chain: null, ctx));
         Assert.True(metrics.RejectedHandshakes >= 4);
+    }
+
+    [Fact]
+    public async Task GatewayHostedService_InvalidConfig_ThrowsFromStartAsyncBeforeServiceRunning()
+    {
+        var eventLog = new RecordingEventLogSink();
+        var lifecycle = new FailingStartupLifecycle(new InvalidDataException("Missing or invalid gateway config."));
+        var hostedService = new GatewayHostedService(
+            lifecycle,
+            new DummyHostLifetime(),
+            eventLog,
+            new SystemClock());
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => hostedService.StartAsync(CancellationToken.None));
+        Assert.Equal(CliExitCode.UsageOrValidation, hostedService.StartupExitCode);
+        Assert.Contains(eventLog.FatalReports, r => r.Category == ErrorCode.InvalidConfig);
+    }
+
+    [Fact]
+    public async Task GatewayHost_LivePutConfigFailure_RollsBackConfigPolicyAndRestoresListener()
+    {
+        using var pki = new FakePkiFixture();
+        string instanceId = $"gw-rb-{Guid.NewGuid():N}"[..24];
+        string dataRoot = Path.Combine(_tempRoot, "rb-data");
+        int listenerPort = GetUnusedLoopbackPort();
+        int mgmtPort = GetUnusedLoopbackPort();
+        string currentSid = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+
+        GatewayConfig config = CreateGatewayConfig(
+            instanceId,
+            listenerPort,
+            mgmtPort,
+            currentSid,
+            pki,
+            TransportKind.TcpTls,
+            FeaturesConfig.DefaultP0);
+
+        string configPath = Path.Combine(_tempRoot, "gateway-rb.json");
+        await File.WriteAllBytesAsync(configPath, JsonSerializer.SerializeToUtf8Bytes<TunnelConfig>(config, TunnelJsonOptions.Indented));
+
+        var fakeEventLog = new RecordingEventLogSink();
+        using var stopCts = new CancellationTokenSource();
+
+        Task<CliExitCode> hostTask = Program.RunHostAsync(
+            new GatewayCliOptions
+            {
+                Command = GatewayCommandKind.RunConsole,
+                ConfigPath = configPath,
+                DataRoot = dataRoot,
+                InstanceId = instanceId
+            },
+            consoleMode: true,
+            configureTestServices: services => ConfigureFakePkiServices(services, pki, fakeEventLog),
+            configureHostOptions: opts => opts with { StopDrainTimeoutOverride = TimeSpan.FromSeconds(1) },
+            cancellationToken: stopCts.Token);
+
+        try
+        {
+            StatusDto status = await WaitForRunningStatusAsync(instanceId, TimeSpan.FromSeconds(15));
+            Assert.Equal(1, status.Revision);
+
+            var pipeClient = new NamedPipeManagementClient(TunnelRole.Gateway, instanceId);
+
+            // 1. Live commit with missing server cert fingerprint -> fails & rolls back without dropping listener.
+            GatewayConfig missingCertCandidate = config with
+            {
+                Listener = config.Listener with
+                {
+                    Certificate = new CertificateRef(CertificateStoreLocation.LocalMachine, new string('F', 64))
+                }
+            };
+            NamedPipeResponseDto missingCertResp = await pipeClient.SendAsync(
+                new NamedPipeRequestDto(
+                    NamedPipeConstants.ProtocolVersion,
+                    OperationIds.PutConfig,
+                    Body: JsonSerializer.SerializeToElement<TunnelConfig>(missingCertCandidate, TunnelJsonOptions.Default),
+                    ExpectedRevision: "\"1\""));
+
+            Assert.NotEqual(200, missingCertResp.Status);
+            Assert.Equal(503, missingCertResp.Status);
+
+            // 2. Live commit targeting an already-occupied port -> fails with 409 BIND_FAILED & rolls back.
+            using var occupyingListener = new TcpListener(IPAddress.Loopback, 0);
+            occupyingListener.Start();
+            int occupiedPort = ((IPEndPoint)occupyingListener.LocalEndpoint).Port;
+
+            GatewayConfig occupiedPortCandidate = config with
+            {
+                Listener = config.Listener with { Port = occupiedPort }
+            };
+            NamedPipeResponseDto occupiedResp = await pipeClient.SendAsync(
+                new NamedPipeRequestDto(
+                    NamedPipeConstants.ProtocolVersion,
+                    OperationIds.PutConfig,
+                    Body: JsonSerializer.SerializeToElement<TunnelConfig>(occupiedPortCandidate, TunnelJsonOptions.Default),
+                    ExpectedRevision: "\"1\""));
+
+            Assert.Equal(409, occupiedResp.Status);
+
+            // Revision must remain 1 and original listener on listenerPort must still accept connections.
+            NamedPipeResponseDto postStatusResp = await pipeClient.SendAsync(
+                new NamedPipeRequestDto(NamedPipeConstants.ProtocolVersion, OperationIds.GetStatus));
+            StatusDto? postStatus = postStatusResp.Body?.Deserialize<StatusDto>(TunnelJsonOptions.Default);
+            Assert.NotNull(postStatus);
+            Assert.Equal(1, postStatus.Revision);
+            Assert.Equal(ServiceState.Running, postStatus.ServiceState);
+            Assert.Equal(ReadinessState.Ready, postStatus.Readiness);
+
+            using var tcpProbe = new TcpClient();
+            await tcpProbe.ConnectAsync(IPAddress.Loopback, listenerPort);
+            Assert.True(tcpProbe.Connected);
+        }
+        finally
+        {
+            await stopCts.CancelAsync();
+        }
+
+        Assert.Equal(CliExitCode.Success, await hostTask.WaitAsync(TimeSpan.FromSeconds(15)));
+    }
+
+    [Fact]
+    public async Task GatewayListenerManager_ReconcileAndStopDuringActiveRecoveryLoop_DoNotDeadlock()
+    {
+        using var pki = new FakePkiFixture();
+        using var occupyingListener = new TcpListener(IPAddress.Loopback, 0);
+        occupyingListener.Start();
+        int occupiedPort = ((IPEndPoint)occupyingListener.LocalEndpoint).Port;
+        int freePort = GetUnusedLoopbackPort();
+        string currentSid = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+
+        GatewayConfig occupiedConfig = CreateGatewayConfig(
+            "deadlock-test",
+            occupiedPort,
+            GetUnusedLoopbackPort(),
+            currentSid,
+            pki,
+            TransportKind.TcpTls,
+            FeaturesConfig.DefaultP0);
+
+        GatewayConfig freeConfig = occupiedConfig with
+        {
+            Listener = occupiedConfig.Listener with { Port = freePort }
+        };
+
+        var clock = new SystemClock();
+        var certStore = new InMemoryCertStoreReader([pki.GatewayServerCert]);
+        var rootProvider = new InMemoryRootProvider([pki.RootCa]);
+        var certValidator = new TunnelCertificateValidator(clock, rootProvider, new InMemoryRevocationChecker(pki));
+        var routeRegistry = new RouteRegistry(clock);
+        var breaker = new CircuitBreakerRegistry(false, clock);
+        var sessionRegistry = new SessionRegistry(clock: clock, routeRegistry: routeRegistry);
+        var policyStore = new PolicyEngine(sessionRegistry, routeRegistry, breaker, clock);
+        policyStore.Publish(occupiedConfig, 1);
+
+        var certInventory = new WindowsCertificateInventory(certStore, clock);
+        var metrics = new TunnelMetricsRegistry(clock);
+        using var logStore = new StructuredLogEventStore(new StructuredLogEventStoreOptions(), clock);
+        var forwardingEngine = new SqlTunnel.Transport.Relay.GatewayForwardingEngine(
+            policyStore,
+            sessionRegistry,
+            routeRegistry,
+            breaker,
+            new SqlTunnel.Transport.Relay.PolicyCheckedTargetDialer(),
+            new SqlTunnel.Transport.Relay.BoundedDuplexRelay(clock),
+            clock,
+            logStore);
+
+        await using var manager = new GatewayListenerManager(
+            clock,
+            policyStore,
+            certInventory,
+            certValidator,
+            forwardingEngine,
+            logStore,
+            metrics,
+            new RecordingEventLogSink());
+
+        // Start recovery loop on occupied port.
+        await manager.ReconcileAsync(occupiedConfig, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(manager.IsBound);
+
+        // Trigger early wake and concurrently reconcile to a free port (previously deadlocked).
+        manager.TriggerEarlyRecovery();
+        await manager.ReconcileAsync(freeConfig, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(manager.IsBound);
+
+        // Also verify StopAsync completes without deadlocking if recovery loop is running.
+        await manager.ReconcileAsync(occupiedConfig, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        manager.TriggerEarlyRecovery();
+        await manager.StopAsync(TimeSpan.FromSeconds(1), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task GatewayListenerManager_AuditsTlsRejection_AndDoesNotBlacklistTransientRevocationErrors()
+    {
+        using var pki = new FakePkiFixture();
+        string dataRoot = Path.Combine(_tempRoot, "audit-rev-data");
+        Directory.CreateDirectory(dataRoot);
+        string currentSid = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+
+        GatewayConfig config = CreateGatewayConfig(
+            "audit-rev-test",
+            GetUnusedLoopbackPort(),
+            GetUnusedLoopbackPort(),
+            currentSid,
+            pki,
+            TransportKind.TcpTls,
+            FeaturesConfig.DefaultP0);
+
+        var clock = new SystemClock();
+        var certStore = new InMemoryCertStoreReader([pki.GatewayServerCert]);
+        var rootProvider = new InMemoryRootProvider([pki.RootCa]);
+        var switchingRevChecker = new SwitchableRevocationChecker();
+        var certValidator = new TunnelCertificateValidator(clock, rootProvider, switchingRevChecker);
+        var routeRegistry = new RouteRegistry(clock);
+        var breaker = new CircuitBreakerRegistry(false, clock);
+        var sessionRegistry = new SessionRegistry(clock: clock, routeRegistry: routeRegistry);
+        var policyStore = new PolicyEngine(sessionRegistry, routeRegistry, breaker, clock);
+        policyStore.Publish(config, 1);
+
+        var certInventory = new WindowsCertificateInventory(certStore, clock);
+        var metrics = new TunnelMetricsRegistry(clock);
+        using var logStore = new StructuredLogEventStore(new StructuredLogEventStoreOptions(), clock);
+        var auditSink = new RecordingAuditSink();
+        var forwardingEngine = new SqlTunnel.Transport.Relay.GatewayForwardingEngine(
+            policyStore,
+            sessionRegistry,
+            routeRegistry,
+            breaker,
+            new SqlTunnel.Transport.Relay.PolicyCheckedTargetDialer(),
+            new SqlTunnel.Transport.Relay.BoundedDuplexRelay(clock),
+            clock,
+            logStore);
+
+        await using var manager = new GatewayListenerManager(
+            clock,
+            policyStore,
+            certInventory,
+            certValidator,
+            forwardingEngine,
+            logStore,
+            metrics,
+            new RecordingEventLogSink(),
+            auditSink);
+
+        var ctx = new PeerCertificateValidationContext(
+            IsServerSide: true,
+            ExpectedServerName: null,
+            Trust: config.Listener.Trust,
+            RemoteAddress: IPAddress.Loopback,
+            RemotePort: 50000,
+            Transport: TransportKind.TcpTls);
+
+        // 1. Peer cert rejection emits IAuditSink record.
+        Assert.False(manager.ValidatePeerCertificate(pki.UntrustedClientCert, chain: null, ctx));
+        Assert.Contains(auditSink.Events, e => e.Action == AuditActions.CertificateValidationFailed && e.Outcome == "rejected");
+
+        // 2. Transient revocation failure during active session revalidation terminates session & audits without blacklisting.
+        switchingRevChecker.NextResult = new RevocationCheckResult(RevocationCheckOutcome.UnknownOrUnreachable, "OCSP responder unreachable");
+        bool transientValid = await manager.RevalidateActivePeerCertificateAsync(
+            pki.ClientAuthCert,
+            "workstation-01",
+            pki.ClientAuthFingerprintSha256,
+            ctx,
+            "sql-a",
+            CancellationToken.None);
+        Assert.False(transientValid);
+        Assert.False(policyStore.IsFingerprintRevoked(pki.ClientAuthFingerprintSha256));
+        Assert.Contains(auditSink.Events, e => e.Action == AuditActions.SessionRevoked);
+
+        // 3. Explicit revocation DOES blacklist fingerprint & audit cert.revoked.
+        switchingRevChecker.NextResult = new RevocationCheckResult(RevocationCheckOutcome.Revoked, "Certificate revoked in CRL.");
+        bool revokedValid = await manager.RevalidateActivePeerCertificateAsync(
+            pki.ClientAuthCert,
+            "workstation-01",
+            pki.ClientAuthFingerprintSha256,
+            ctx,
+            "sql-a",
+            CancellationToken.None);
+        Assert.False(revokedValid);
+        Assert.True(policyStore.IsFingerprintRevoked(pki.ClientAuthFingerprintSha256));
+        Assert.Contains(auditSink.Events, e => e.Action == AuditActions.CertificateRevoked && e.Outcome == "revoked");
+
+        // 4. Concurrently disposed peer certificate during revalidation fails closed without throwing or blacklisting.
+        using X509Certificate2 disposedCert = X509CertificateLoader.LoadPkcs12(pki.ClientAuthCert.Export(X509ContentType.Pfx), null);
+        disposedCert.Dispose();
+        bool disposedValid = await manager.RevalidateActivePeerCertificateAsync(
+            disposedCert,
+            "workstation-01",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            ctx,
+            "sql-a",
+            CancellationToken.None);
+        Assert.False(disposedValid);
+    }
+
+    private sealed class FailingStartupLifecycle(Exception exceptionToThrow) : IServiceLifecycleController
+    {
+        public ServiceState State => ServiceState.Stopped;
+        public ReadinessState Readiness => ReadinessState.NotReady;
+        public DateTimeOffset StartedAtUtc => DateTimeOffset.UtcNow;
+        public bool IsDataPlaneActive => false;
+        public Task StartAsync(CancellationToken cancellationToken) => Task.FromException(exceptionToThrow);
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public StatusSnapshot GetStatus() => throw new NotSupportedException();
+    }
+
+    private sealed class DummyHostLifetime : IHostApplicationLifetime
+    {
+        public CancellationToken ApplicationStarted => CancellationToken.None;
+        public CancellationToken ApplicationStopping => CancellationToken.None;
+        public CancellationToken ApplicationStopped => CancellationToken.None;
+        public void StopApplication() { }
+    }
+
+    private sealed class SwitchableRevocationChecker : ICertificateRevocationChecker
+    {
+        public RevocationCheckResult NextResult { get; set; } = new(RevocationCheckOutcome.Good);
+
+        public RevocationCheckResult CheckRevocation(
+            X509Certificate2 leafCertificate,
+            IReadOnlyList<X509Certificate2> chainCertificates,
+            TrustConfig trustConfig) => NextResult;
+    }
+
+    private sealed class RecordingAuditSink : IAuditSink
+    {
+        public bool IsHealthy => true;
+        public List<AuditEvent> Events { get; } = [];
+
+        public Task WriteAsync(AuditEvent auditEvent, CancellationToken cancellationToken)
+        {
+            Events.Add(auditEvent);
+            return Task.CompletedTask;
+        }
+
+        public Task<byte[]> ExportArchiveAsync(long maxBytes, CancellationToken cancellationToken) =>
+            Task.FromResult(Array.Empty<byte>());
     }
 
     private static void ConfigureFakePkiServices(

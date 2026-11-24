@@ -213,28 +213,53 @@ public sealed class GatewayCliRunner
             return options.InstanceId.Trim();
         }
 
-        if (!string.IsNullOrWhiteSpace(options.ConfigPath) && File.Exists(options.ConfigPath))
+        if (!string.IsNullOrWhiteSpace(options.ConfigPath) &&
+            TryReadInstanceIdFromFile(options.ConfigPath, out string? configInstance))
         {
-            try
-            {
-                using JsonDocument doc = JsonDocument.Parse(File.ReadAllBytes(options.ConfigPath));
-                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
-                    doc.RootElement.TryGetProperty("instanceId", out JsonElement idEl) &&
-                    idEl.ValueKind == JsonValueKind.String)
-                {
-                    string? candidate = idEl.GetString();
-                    if (!string.IsNullOrWhiteSpace(candidate))
-                    {
-                        return candidate;
-                    }
-                }
-            }
-            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
-            {
-            }
+            return configInstance;
+        }
+
+        string dataRoot = !string.IsNullOrWhiteSpace(options.DataRoot)
+            ? Path.GetFullPath(options.DataRoot)
+            : GatewayPaths.GetDefaultDataRoot(consoleMode: false);
+
+        if (TryReadInstanceIdFromFile(Path.Combine(dataRoot, "config.json"), out string? activeInstance) ||
+            TryReadInstanceIdFromFile(Path.Combine(dataRoot, "settings.json"), out activeInstance))
+        {
+            return activeInstance;
         }
 
         return "default";
+    }
+
+    private static bool TryReadInstanceIdFromFile(string path, out string instanceId)
+    {
+        instanceId = string.Empty;
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("instanceId", out JsonElement idEl) &&
+                idEl.ValueKind == JsonValueKind.String)
+            {
+                string? candidate = idEl.GetString();
+                if (!string.IsNullOrWhiteSpace(candidate))
+                {
+                    instanceId = candidate.Trim();
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return false;
     }
 
     private static void ExecuteHelp(TextWriter stdout)

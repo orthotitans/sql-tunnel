@@ -153,7 +153,7 @@ public sealed class AdminPipeCliHandler
         {
             return options.AdminSubcommand switch
             {
-                AdminSubcommandKind.Status => await SendSimpleAsync(client, OperationIds.GetStatus, null, options.JsonOutput, stdout, stderr, cancellationToken),
+                AdminSubcommandKind.Status => await ExecuteAdminStatusAsync(client, options.JsonOutput, stdout, stderr, cancellationToken),
                 AdminSubcommandKind.ConfigGet => await SendSimpleAsync(client, OperationIds.GetConfig, null, options.JsonOutput, stdout, stderr, cancellationToken),
                 AdminSubcommandKind.ConfigSet => await ExecuteConfigSetAsync(client, options, stdout, stderr, cancellationToken),
                 AdminSubcommandKind.ConfigValidate => await ExecuteConfigValidateAsync(client, options, stdout, stderr, cancellationToken),
@@ -185,6 +185,35 @@ public sealed class AdminPipeCliHandler
             stderr.WriteLine($"CONNECTIVITY_FAILURE: Failed to communicate with gateway pipe '{client.PipeName}': {ex.Message}");
             return CliExitCode.ConnectivityFailure;
         }
+    }
+
+    private static async Task<CliExitCode> ExecuteAdminStatusAsync(
+        IGatewayPipeClient client,
+        bool jsonOutput,
+        TextWriter stdout,
+        TextWriter stderr,
+        CancellationToken cancellationToken)
+    {
+        NamedPipeResponseDto response = await client.SendAsync(
+            new NamedPipeRequestDto(NamedPipeConstants.ProtocolVersion, OperationIds.GetStatus),
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        if (response.Status >= 400)
+        {
+            return WriteProblemAndMapExitCode(response, stderr, jsonOutput);
+        }
+
+        StatusDto? status = DeserializeBody<StatusDto>(response.Body);
+        if (status is null)
+        {
+            stderr.WriteLine("INTERNAL_ERROR: Invalid status payload returned from gateway.");
+            return CliExitCode.InternalFailure;
+        }
+
+        WriteJsonBody(stdout, response.Body, jsonOutput);
+        return status.ServiceState == ServiceState.Running && status.Readiness == ReadinessState.Ready
+            ? CliExitCode.Success
+            : CliExitCode.ServiceStoppedOrDegraded;
     }
 
     private static async Task<CliExitCode> SendSimpleAsync(

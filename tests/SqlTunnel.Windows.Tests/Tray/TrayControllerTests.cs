@@ -148,6 +148,50 @@ public sealed class TrayControllerTests
         Assert.Equal(new Uri("http://127.0.0.1:9123/"), controller.ManagementUiUri);
     }
 
+    [Fact]
+    public async Task ConnectionStringsGateAndMarsQualified_AreRespectedByTrayControllerAndContext()
+    {
+        FakeTrayApi api = new();
+        FakeClipboard clipboard = new();
+        TrayCliOptions options = new("default", 8788, PreferPipe: false, ShowVersion: false, ShowHelp: false);
+        RouteSummaryDto route = CreateRoute("m1", true, ListenerState.Bound, ReachabilityState.Reachable, "127.0.0.1:14331", "sql.corp.internal");
+        api.NextRoutes = [route];
+
+        using TrayController controller = new(options, api, clipboard);
+
+        // 1. features.connectionStrings=false gates CopyConnectionString & menu enablement
+        api.NextStatus = CreateStatus(ServiceState.Running, ReadinessState.Ready, 0) with
+        {
+            Features = new FeaturesConfig(Tray: true, ConnectionStrings: false, MarsQualified: false)
+        };
+        TrayStateSnapshot disabledSnap = await controller.RefreshAsync();
+        Assert.False(controller.AreConnectionStringsEnabled);
+        Assert.False(TrayApplicationContext.IsCopyConnectionStringEnabled(disabledSnap, route));
+        Assert.Throws<InvalidOperationException>(() => controller.CopyConnectionString(route, ConnectionStringFormat.AdoNet));
+
+        // 2. features.connectionStrings=true, marsQualified=false omits MARS
+        api.NextStatus = CreateStatus(ServiceState.Running, ReadinessState.Ready, 0) with
+        {
+            Features = new FeaturesConfig(Tray: true, ConnectionStrings: true, MarsQualified: false)
+        };
+        TrayStateSnapshot enabledSnap = await controller.RefreshAsync();
+        Assert.True(controller.AreConnectionStringsEnabled);
+        Assert.True(TrayApplicationContext.IsCopyConnectionStringEnabled(enabledSnap, route));
+        string noMars = controller.CopyConnectionString(route, ConnectionStringFormat.AdoNet);
+        Assert.DoesNotContain("MultipleActiveResultSets", noMars, StringComparison.Ordinal);
+
+        // 3. features.connectionStrings=true, marsQualified=true emits MARS
+        api.NextStatus = CreateStatus(ServiceState.Running, ReadinessState.Ready, 0) with
+        {
+            Features = new FeaturesConfig(Tray: true, ConnectionStrings: true, MarsQualified: true)
+        };
+        await controller.RefreshAsync();
+        string withMars = controller.CopyConnectionString(route, ConnectionStringFormat.AdoNet);
+        Assert.Contains("MultipleActiveResultSets=True", withMars, StringComparison.Ordinal);
+        SqlConnectionStringBundle bundle = controller.GetConnectionStrings(route);
+        Assert.Contains("MARS_Connection=yes", bundle.Odbc, StringComparison.Ordinal);
+    }
+
     private static StatusDto CreateStatus(ServiceState serviceState, ReadinessState readiness, long activeSessions) =>
         new(
             Role: TunnelRole.Client,

@@ -109,7 +109,10 @@ public static class GatewayServiceCollectionExtensions
             expectedRole: TunnelRole.Gateway,
             validationContext: sp.GetRequiredService<ConfigValidationContext>()));
 
-        services.TryAddSingleton(sp => new GatewayConfigStoreCoordinator(sp.GetRequiredService<AtomicFileConfigStore>()));
+        services.TryAddSingleton(sp => new GatewayConfigStoreCoordinator(
+            sp.GetRequiredService<AtomicFileConfigStore>(),
+            sp.GetRequiredService<IAuditSink>(),
+            sp.GetRequiredService<IClock>()));
         services.TryAddSingleton<IConfigStore>(sp => sp.GetRequiredService<GatewayConfigStoreCoordinator>());
 
         services.TryAddSingleton<IDnsResolver>(SystemDnsResolver.Instance);

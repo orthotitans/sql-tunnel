@@ -15,4 +15,8 @@
     <ProjectReference Include="..\SqlTunnel.Transport\SqlTunnel.Transport.csproj" />
     <ProjectReference Include="..\SqlTunnel.Management\SqlTunnel.Management.csproj" />
   </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="SqlTunnel.Windows.Tests" />
+  </ItemGroup>
 </Project>

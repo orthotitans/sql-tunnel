@@ -10,7 +10,7 @@ using Xunit;
 public sealed class ConnectionStringBuilderTests
 {
     [Fact]
-    public void Build_StandardIpv4Mapping_EnforcesStrictEncryptionAndExpectedHostname()
+    public void Build_StandardIpv4Mapping_DefaultsToSqlAuthAndEnforcesStrictEncryption()
     {
         RouteSummaryDto route = CreateRoute("127.0.0.1:14331", "sql-a.internal.example");
 
@@ -19,15 +19,42 @@ public sealed class ConnectionStringBuilderTests
         Assert.Equal("tcp:127.0.0.1,14331", bundle.SsmsAddress);
         Assert.Equal("127.0.0.1,14331", bundle.SsmsServerArgument);
         Assert.Equal(
-            "Server=127.0.0.1,14331;Database=YourDatabase;Encrypt=True;TrustServerCertificate=False;HostNameInCertificate=sql-a.internal.example;Integrated Security=True;",
+            "Server=127.0.0.1,14331;Database=YourDatabase;Encrypt=True;TrustServerCertificate=False;HostNameInCertificate=sql-a.internal.example;Integrated Security=False;",
             bundle.AdoNet);
         Assert.Equal(
-            "Driver={ODBC Driver 18 for SQL Server};Server=tcp:127.0.0.1,14331;Database=YourDatabase;Encrypt=yes;TrustServerCertificate=no;HostNameInCertificate=sql-a.internal.example;Trusted_Connection=yes;",
+            "Driver={ODBC Driver 18 for SQL Server};Server=tcp:127.0.0.1,14331;Database=YourDatabase;Encrypt=yes;TrustServerCertificate=no;HostNameInCertificate=sql-a.internal.example;Trusted_Connection=no;",
             bundle.Odbc);
         Assert.Equal(
-            "jdbc:sqlserver://127.0.0.1:14331;databaseName=YourDatabase;encrypt=true;trustServerCertificate=false;hostNameInCertificate=sql-a.internal.example;integratedSecurity=true;",
+            "jdbc:sqlserver://127.0.0.1:14331;databaseName=YourDatabase;encrypt=true;trustServerCertificate=false;hostNameInCertificate=sql-a.internal.example;integratedSecurity=false;",
             bundle.Jdbc);
 
+        Assert.DoesNotContain("Integrated Security=True", bundle.AdoNet, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Trusted_Connection=yes", bundle.Odbc, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("integratedSecurity=true", bundle.Jdbc, StringComparison.OrdinalIgnoreCase);
+        AssertNeverWeakensValidationOrEmbedsSecrets(bundle);
+    }
+
+    [Fact]
+    public void Build_WindowsKerberosOptIn_EmitsIntegratedSecurityAndServerSpn()
+    {
+        RouteSummaryDto route = CreateRoute("127.0.0.1:14331", "sql-a.internal.example");
+
+        SqlConnectionStringBundle bundle = ConnectionStringBuilder.Build(
+            route,
+            databaseName: "ReportingDb",
+            includeMars: true,
+            authMode: SqlAuthMode.WindowsKerberos,
+            sqlServerSpn: "MSSQLSvc/sql-a.internal.example:1433");
+
+        Assert.Equal(
+            "Server=127.0.0.1,14331;Database=ReportingDb;Encrypt=True;TrustServerCertificate=False;HostNameInCertificate=sql-a.internal.example;MultipleActiveResultSets=True;Integrated Security=True;ServerSPN=MSSQLSvc/sql-a.internal.example:1433;",
+            bundle.AdoNet);
+        Assert.Equal(
+            "Driver={ODBC Driver 18 for SQL Server};Server=tcp:127.0.0.1,14331;Database=ReportingDb;Encrypt=yes;TrustServerCertificate=no;HostNameInCertificate=sql-a.internal.example;MARS_Connection=yes;Trusted_Connection=yes;ServerSPN=MSSQLSvc/sql-a.internal.example:1433;",
+            bundle.Odbc);
+        Assert.Equal(
+            "jdbc:sqlserver://127.0.0.1:14331;databaseName=ReportingDb;encrypt=true;trustServerCertificate=false;hostNameInCertificate=sql-a.internal.example;integratedSecurity=true;serverSpn=MSSQLSvc/sql-a.internal.example:1433;",
+            bundle.Jdbc);
         AssertNeverWeakensValidationOrEmbedsSecrets(bundle);
     }
 

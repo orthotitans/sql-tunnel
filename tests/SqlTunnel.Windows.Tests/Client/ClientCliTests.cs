@@ -132,12 +132,30 @@ public sealed class ClientCliTests
     [InlineData(ErrorCode.Conflict, CliExitCode.Conflict)]
     [InlineData(ErrorCode.RevisionMismatch, CliExitCode.Conflict)]
     [InlineData(ErrorCode.FeatureDisabled, CliExitCode.Conflict)]
+    [InlineData(ErrorCode.RateLimited, CliExitCode.ConnectivityFailure)]
     [InlineData(ErrorCode.GatewayUnreachable, CliExitCode.ConnectivityFailure)]
     [InlineData(ErrorCode.TlsValidationFailed, CliExitCode.ConnectivityFailure)]
     [InlineData(ErrorCode.InternalError, CliExitCode.InternalFailure)]
     public void MapErrorCodeToExitCode_MapsErrorCatalogCodes(ErrorCode errorCode, CliExitCode expectedExitCode)
     {
         Assert.Equal(expectedExitCode, ClientAdminCommands.MapErrorCodeToExitCode(errorCode));
+    }
+
+    [Fact]
+    public async Task InteractiveRunWithoutConsoleOrPortable_ReturnsUsageOrValidation()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+
+        int code = await Program.RunCliAsync(
+            [],
+            stdout,
+            stderr,
+            TextReader.Null,
+            isUserInteractiveOverride: true);
+
+        Assert.Equal((int)CliExitCode.UsageOrValidation, code);
+        Assert.Contains("--console", stderr.ToString(), StringComparison.Ordinal);
     }
 
     private static string FindRepoRoot()

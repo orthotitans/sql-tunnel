@@ -91,7 +91,7 @@ public sealed class WindowsEventLogSink
 
             return true;
         }
-        catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or InvalidOperationException or Win32Exception or PlatformNotSupportedException)
+        catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or InvalidOperationException or Win32Exception or PlatformNotSupportedException or ArgumentException)
         {
             return false;
         }
@@ -104,7 +104,19 @@ public sealed class WindowsEventLogSink
         EventLogEntryType entryType,
         int eventId)
     {
-        string targetSource = EventLog.SourceExists(sourceName) ? sourceName : DefaultLogName;
-        EventLog.WriteEntry(targetSource, safeMessage, entryType, eventId);
+        try
+        {
+            EventLog.WriteEntry(sourceName, safeMessage, entryType, eventId);
+        }
+        catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or InvalidOperationException or Win32Exception or PlatformNotSupportedException or ArgumentException)
+        {
+            try
+            {
+                EventLog.WriteEntry(DefaultLogName, $"[{sourceName}] {safeMessage}", entryType, eventId);
+            }
+            catch (Exception fallbackEx) when (fallbackEx is SecurityException or UnauthorizedAccessException or InvalidOperationException or Win32Exception or PlatformNotSupportedException or ArgumentException)
+            {
+            }
+        }
     }
 }

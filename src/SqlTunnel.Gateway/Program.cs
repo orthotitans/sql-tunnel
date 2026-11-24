@@ -95,6 +95,11 @@ public static class Program
         {
             return CliExitCode.Success;
         }
+        catch (Exception ex) when (hostedService.StartupExitCode != CliExitCode.Success)
+        {
+            _ = ex;
+            return hostedService.StartupExitCode;
+        }
         catch (Exception ex)
         {
             IGatewayEventLogSink? eventLog = host.Services.GetService<IGatewayEventLogSink>();

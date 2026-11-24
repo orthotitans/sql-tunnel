@@ -745,13 +745,32 @@ public static class ClientAdminCommands
         exportRequest.Headers.TryAddWithoutValidation("Origin", baseOrigin);
         exportRequest.Headers.TryAddWithoutValidation("X-CSRF-Token", csrf.Token);
 
-        using HttpResponseMessage exportResponse = await http.SendAsync(exportRequest, cancellationToken).ConfigureAwait(false);
+        using HttpResponseMessage exportResponse = await http.SendAsync(
+            exportRequest,
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken).ConfigureAwait(false);
         if (!exportResponse.IsSuccessStatusCode)
         {
             return await HandleHttpProblemAsync(exportResponse, cli.JsonOutput, stderr, cancellationToken).ConfigureAwait(false);
         }
 
-        byte[] zipBytes = await exportResponse.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        const int maxZipExportBytes = 10 * 1024 * 1024;
+        if (exportResponse.Content.Headers.ContentLength is > maxZipExportBytes)
+        {
+            WriteError(cli.JsonOutput, ErrorCode.InvalidRequest, $"Export archive exceeds maximum allowed size of {maxZipExportBytes} bytes.", null, stderr);
+            return (int)CliExitCode.UsageOrValidation;
+        }
+
+        byte[] zipBytes;
+        try
+        {
+            zipBytes = await ReadBoundedBytesAsync(exportResponse.Content, maxZipExportBytes, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            WriteError(cli.JsonOutput, ErrorCode.InvalidRequest, ex.Message, null, stderr);
+            return (int)CliExitCode.UsageOrValidation;
+        }
         try
         {
             string? dir = Path.GetDirectoryName(outputZipPath);
@@ -844,13 +863,44 @@ public static class ClientAdminCommands
         if (isStatusCommand && response.Body.HasValue)
         {
             StatusDto? status = response.Body.Value.Deserialize<StatusDto>(TunnelJsonOptions.Default);
-            if (status is not null && status.ServiceState == ServiceState.Stopped)
+            if (status is not null &&
+                (status.ServiceState != ServiceState.Running || status.Readiness != ReadinessState.Ready))
             {
                 return (int)CliExitCode.ServiceStoppedOrDegraded;
             }
         }
 
         return (int)CliExitCode.Success;
+    }
+
+    private static async Task<byte[]> ReadBoundedBytesAsync(
+        HttpContent content,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        await using Stream stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var buffer = new MemoryStream();
+        byte[] chunk = new byte[16 * 1024];
+        int totalRead = 0;
+
+        while (true)
+        {
+            int read = await stream.ReadAsync(chunk, cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            totalRead += read;
+            if (totalRead > maxBytes)
+            {
+                throw new InvalidOperationException($"Export archive exceeds maximum allowed size of {maxBytes} bytes.");
+            }
+
+            buffer.Write(chunk, 0, read);
+        }
+
+        return buffer.ToArray();
     }
 
     private static void PrintResponseBody(NamedPipeResponseDto response, bool jsonOutput, TextWriter stdout)
@@ -936,16 +986,17 @@ public static class ClientAdminCommands
         return (int)MapErrorCodeToExitCode(fallback, (int)response.StatusCode);
     }
 
-    public static CliExitCode MapErrorCodeToExitCode(ErrorCode code, int httpStatus = 500) =>
-        code switch
+    public static CliExitCode MapErrorCodeToExitCode(ErrorCode code, int httpStatus = 500)
+    {
+        try
         {
-            ErrorCode.InvalidConfig or ErrorCode.InvalidRequest or ErrorCode.NotFound => CliExitCode.UsageOrValidation,
-            ErrorCode.AuthRequired or ErrorCode.AccessDenied or ErrorCode.OriginDenied or ErrorCode.RouteDenied => CliExitCode.AccessDenied,
-            ErrorCode.Conflict or ErrorCode.RevisionMismatch or ErrorCode.PreconditionRequired or ErrorCode.FeatureDisabled or ErrorCode.BindFailed or ErrorCode.RateLimited => CliExitCode.Conflict,
-            ErrorCode.GatewayUnreachable or ErrorCode.TlsValidationFailed or ErrorCode.DnsFailed or ErrorCode.TargetPolicyFailed or ErrorCode.TargetRefused or ErrorCode.TargetTimeout or ErrorCode.TargetUnavailable or ErrorCode.CapacityExceeded or ErrorCode.CircuitOpen or ErrorCode.ProtocolUnsupported or ErrorCode.ProtocolInvalid => CliExitCode.ConnectivityFailure,
-            ErrorCode.AuditUnavailable or ErrorCode.RollbackFailed or ErrorCode.InternalError => CliExitCode.InternalFailure,
-            _ => httpStatus is 401 or 403 ? CliExitCode.AccessDenied : CliExitCode.GeneralError
-        };
+            return ErrorCatalog.Get(code).CliExitCode;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return httpStatus is 401 or 403 ? CliExitCode.AccessDenied : CliExitCode.GeneralError;
+        }
+    }
 
     private static Dictionary<string, string> BuildLogFilterParameters(ClientCliOptions cli, bool includePaging)
     {

@@ -11,6 +11,12 @@ public enum ConnectionStringFormat
     Jdbc
 }
 
+public enum SqlAuthMode
+{
+    SqlAuthentication = 0,
+    WindowsKerberos = 1
+}
+
 public sealed record ConnectionEndpoint(string BindAddress, int LocalPort)
 {
     public string HostLiteral => string.Equals(BindAddress, "::1", StringComparison.Ordinal)
@@ -170,7 +176,12 @@ public static class ConnectionStringBuilder
 {
     public const string DefaultDatabasePlaceholder = "YourDatabase";
 
-    public static SqlConnectionStringBundle Build(RouteSummaryDto route, string? databaseName = null, bool includeMars = false)
+    public static SqlConnectionStringBundle Build(
+        RouteSummaryDto route,
+        string? databaseName = null,
+        bool includeMars = false,
+        SqlAuthMode authMode = SqlAuthMode.SqlAuthentication,
+        string? sqlServerSpn = null)
     {
         ArgumentNullException.ThrowIfNull(route);
         if (!ConnectionEndpoint.TryParse(route.LocalEndpoint, out ConnectionEndpoint? endpoint) || endpoint is null)
@@ -179,24 +190,27 @@ public static class ConnectionStringBuilder
                 $"Route '{route.Id}' does not have a valid local loopback endpoint.");
         }
 
-        return Build(endpoint, route.SqlExpectedServerName, databaseName, includeMars);
+        return Build(endpoint, route.SqlExpectedServerName, databaseName, includeMars, authMode, sqlServerSpn);
     }
 
     public static SqlConnectionStringBundle Build(
         ConnectionEndpoint endpoint,
         string? sqlExpectedServerName = null,
         string? databaseName = null,
-        bool includeMars = false)
+        bool includeMars = false,
+        SqlAuthMode authMode = SqlAuthMode.SqlAuthentication,
+        string? sqlServerSpn = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ConnectionEndpoint validatedEndpoint = ConnectionEndpoint.CreateValidated(endpoint.BindAddress, endpoint.LocalPort);
 
         string? normalizedExpectedServer = NormalizeOptionalValue(sqlExpectedServerName, nameof(sqlExpectedServerName));
         string normalizedDatabase = NormalizeOptionalValue(databaseName, nameof(databaseName)) ?? DefaultDatabasePlaceholder;
+        string? normalizedSpn = NormalizeOptionalValue(sqlServerSpn, nameof(sqlServerSpn));
 
-        string adoNet = BuildAdoNet(validatedEndpoint, normalizedExpectedServer, normalizedDatabase, includeMars);
-        string odbc = BuildOdbc(validatedEndpoint, normalizedExpectedServer, normalizedDatabase, includeMars);
-        string jdbc = BuildJdbc(validatedEndpoint, normalizedExpectedServer, normalizedDatabase);
+        string adoNet = BuildAdoNet(validatedEndpoint, normalizedExpectedServer, normalizedDatabase, includeMars, authMode, normalizedSpn);
+        string odbc = BuildOdbc(validatedEndpoint, normalizedExpectedServer, normalizedDatabase, includeMars, authMode, normalizedSpn);
+        string jdbc = BuildJdbc(validatedEndpoint, normalizedExpectedServer, normalizedDatabase, authMode, normalizedSpn);
 
         return new SqlConnectionStringBundle(
             validatedEndpoint.SsmsAddress,
@@ -211,7 +225,9 @@ public static class ConnectionStringBuilder
         ConnectionEndpoint endpoint,
         string? expectedServerName,
         string databaseName,
-        bool includeMars)
+        bool includeMars,
+        SqlAuthMode authMode,
+        string? serverSpn)
     {
         List<string> parts =
         [
@@ -231,7 +247,19 @@ public static class ConnectionStringBuilder
             parts.Add("MultipleActiveResultSets=True");
         }
 
-        parts.Add("Integrated Security=True");
+        if (authMode == SqlAuthMode.WindowsKerberos)
+        {
+            parts.Add("Integrated Security=True");
+            if (serverSpn is not null)
+            {
+                parts.Add($"ServerSPN={EscapeAdoNetValue(serverSpn)}");
+            }
+        }
+        else
+        {
+            parts.Add("Integrated Security=False");
+        }
+
         return string.Join(';', parts) + ";";
     }
 
@@ -239,7 +267,9 @@ public static class ConnectionStringBuilder
         ConnectionEndpoint endpoint,
         string? expectedServerName,
         string databaseName,
-        bool includeMars)
+        bool includeMars,
+        SqlAuthMode authMode,
+        string? serverSpn)
     {
         List<string> parts =
         [
@@ -260,14 +290,28 @@ public static class ConnectionStringBuilder
             parts.Add("MARS_Connection=yes");
         }
 
-        parts.Add("Trusted_Connection=yes");
+        if (authMode == SqlAuthMode.WindowsKerberos)
+        {
+            parts.Add("Trusted_Connection=yes");
+            if (serverSpn is not null)
+            {
+                parts.Add($"ServerSPN={EscapeBraceDelimitedValue(serverSpn, escapeSpecialOdbcChars: true)}");
+            }
+        }
+        else
+        {
+            parts.Add("Trusted_Connection=no");
+        }
+
         return string.Join(';', parts) + ";";
     }
 
     private static string BuildJdbc(
         ConnectionEndpoint endpoint,
         string? expectedServerName,
-        string databaseName)
+        string databaseName,
+        SqlAuthMode authMode,
+        string? serverSpn)
     {
         string urlServer = string.Create(CultureInfo.InvariantCulture, $"jdbc:sqlserver://{endpoint.HostLiteral}:{endpoint.LocalPort}");
         List<string> parts =
@@ -283,7 +327,19 @@ public static class ConnectionStringBuilder
             parts.Add($"hostNameInCertificate={EscapeBraceDelimitedValue(expectedServerName, escapeSpecialOdbcChars: false)}");
         }
 
-        parts.Add("integratedSecurity=true");
+        if (authMode == SqlAuthMode.WindowsKerberos)
+        {
+            parts.Add("integratedSecurity=true");
+            if (serverSpn is not null)
+            {
+                parts.Add($"serverSpn={EscapeBraceDelimitedValue(serverSpn, escapeSpecialOdbcChars: false)}");
+            }
+        }
+        else
+        {
+            parts.Add("integratedSecurity=false");
+        }
+
         return string.Join(';', parts) + ";";
     }
 
