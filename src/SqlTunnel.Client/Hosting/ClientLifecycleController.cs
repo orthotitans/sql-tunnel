@@ -21,6 +21,7 @@ using SqlTunnel.Management.Hosting;
 using SqlTunnel.Management.Pipe;
 using SqlTunnel.Transport.Health;
 using SqlTunnel.Transport.Relay;
+using SqlTunnel.Transport.Tls;
 
 /// <summary>
 /// Host configuration options for <see cref="ClientLifecycleController"/>.
@@ -52,6 +53,8 @@ public sealed record ClientHostOptions
     public TimeSpan? CertificateCheckIntervalOverride { get; init; }
 
     public int? ManagementPortOverride { get; init; }
+
+    public bool AllowMarsQualified { get; init; }
 }
 
 /// <summary>
@@ -107,7 +110,13 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
         _eventLogSink = new WindowsEventLogSink(WindowsEventLogSink.DefaultEventSource, paths.IsPortable);
         _validator = new ConfigValidator();
         _auditSink = new JsonlAuditSink(paths.AuditDirectory, clock: _clock);
-        _configStore = new ClientConfigStore(paths, _validator, _clock, _auditSink, _options.ManagementPortOverride);
+        _configStore = new ClientConfigStore(
+            paths,
+            _validator,
+            _clock,
+            _auditSink,
+            _options.ManagementPortOverride,
+            _options.AllowMarsQualified);
         _circuitBreakerRegistry = new CircuitBreakerRegistry(enabled: false, clock: _clock);
 
         SessionRegistry? sessionRegistryRef = null;
@@ -191,7 +200,7 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
 
         _csrfTokenService = new CsrfTokenService(_clock);
         _csrfTokenIssuer = new CsrfTokenIssuerAdapter(_csrfTokenService);
-        _configStore.ConfigCommitted += OnConfigCommitted;
+        _configStore.AttachCommitHandler(ApplyLiveConfigReloadAsync);
 
         _ = loggerFactory;
     }
@@ -293,7 +302,9 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
             _diagnosticProbe,
             this,
             _csrfTokenIssuer,
-            new ConfigValidationContext(ClientConfigStore.SupportedClientCapabilities, RequireLocalTrustAccepted: true));
+            new ConfigValidationContext(
+                ClientConfigStore.GetSupportedCapabilities(_options.AllowMarsQualified),
+                RequireLocalTrustAccepted: true));
 
         await StartManagementPlaneAsync(initialConfig, hostOptions, cancellationToken).ConfigureAwait(false);
 
@@ -348,11 +359,13 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
 
         await _forwardingEngine.StopAsync(drainCts.Token).ConfigureAwait(false);
 
+        using var mgmtStopCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+
         if (_pipeServer is not null)
         {
             try
             {
-                await _pipeServer.StopAsync(drainCts.Token).ConfigureAwait(false);
+                await _pipeServer.StopAsync(mgmtStopCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -366,7 +379,7 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
         {
             try
             {
-                await _httpApp.StopAsync(drainCts.Token).ConfigureAwait(false);
+                await _httpApp.StopAsync(mgmtStopCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -479,13 +492,16 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
             return;
         }
 
-        _configStore.ConfigCommitted -= OnConfigCommitted;
-
         await StopAsync(CancellationToken.None).ConfigureAwait(false);
         await _certificateExpiryMonitor.DisposeAsync().ConfigureAwait(false);
         await _networkChangeMonitor.DisposeAsync().ConfigureAwait(false);
         await _diagnosticProbe.DisposeAsync().ConfigureAwait(false);
         await _forwardingEngine.DisposeAsync().ConfigureAwait(false);
+        if (_options.TransportConnectorOverride is null && _connector is IDisposable disposableConnector)
+        {
+            disposableConnector.Dispose();
+        }
+
         _dispatcher?.Dispose();
         _logStore.Dispose();
         _metricsRegistry.Dispose();
@@ -590,15 +606,45 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
             }
         };
 
-    private void OnConfigCommitted(ClientConfig committed)
+    internal Task ApplyLiveConfigReloadAsync(ClientConfig updated) =>
+        ApplyLiveConfigReloadAsync(updated, CancellationToken.None);
+
+    internal async Task ApplyLiveConfigReloadAsync(ClientConfig updated, CancellationToken cancellationToken)
     {
-        _ = Task.Run(async () =>
+        await _reloadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
+            ClientConfig? previousConfig = _policyEngine.CurrentConfig as ClientConfig;
+            var previousMappings = previousConfig?.Mappings.ToDictionary(static m => m.Id, StringComparer.Ordinal)
+                ?? new Dictionary<string, MappingConfig>(StringComparer.Ordinal);
+            var previousStates = _routeRegistry.GetAllRoutes()
+                .ToDictionary(static r => r.Id, static r => r.ListenerState, StringComparer.Ordinal);
+            bool trustNewlyAccepted = (previousConfig is null || !previousConfig.LocalTrustAccepted) && updated.LocalTrustAccepted;
+
             try
             {
-                await ApplyLiveConfigReloadAsync(committed).ConfigureAwait(false);
+                await ApplyRuntimeConfigAsync(updated, cancellationToken).ConfigureAwait(false);
+
+                if (updated.LocalTrustAccepted)
+                {
+                    await VerifyActivatedMappingsBoundAsync(
+                        updated,
+                        previousMappings,
+                        previousStates,
+                        trustNewlyAccepted,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                _logStore.Record(new LogEventRecord(
+                    _clock.UtcNow,
+                    "CLIENT_CONFIG_RELOADED",
+                    LogSeverity.Info,
+                    $"Applied configuration revision {updated.Revision} (localTrustAccepted={updated.LocalTrustAccepted}).",
+                    null,
+                    null,
+                    null));
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 _logStore.Record(new LogEventRecord(
                     _clock.UtcNow,
@@ -607,50 +653,122 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
                     $"Live configuration reload failed: {ex.Message}",
                     null,
                     null,
-                    ErrorCode.InternalError));
+                    ex is TransportException tex ? tex.ErrorCode : ErrorCode.BindFailed));
+
+                if (previousConfig is not null)
+                {
+                    try
+                    {
+                        await ApplyRuntimeConfigAsync(previousConfig, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception rollbackEx) when (rollbackEx is not OutOfMemoryException)
+                    {
+                        throw new TransportException(
+                            ErrorCode.RollbackFailed,
+                            $"Live configuration activation failed ({ex.Message}) and rollback failed ({rollbackEx.Message}).",
+                            ex);
+                    }
+                }
+
+                throw;
             }
-        }, CancellationToken.None);
-    }
-
-    internal async Task ApplyLiveConfigReloadAsync(ClientConfig updated)
-    {
-        await _reloadGate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            _logStore.UpdateLoggingConfig(updated.Logging);
-            _circuitBreakerRegistry.SetEnabled(updated.Features.CircuitBreaker);
-
-            long gen = Interlocked.Increment(ref _policyGeneration);
-            _policyEngine.Publish(updated, gen);
-            _metricsRegistry.SetConfigRevision(updated.Revision);
-            _metricsRegistry.SetActiveRoutes(updated.Mappings.Count(static m => m.Enabled));
-
-            await _forwardingEngine.ReconfigureAsync(updated, CancellationToken.None).ConfigureAwait(false);
-
-            _networkChangeMonitor.SetEnabled(updated.Features.NetworkChangeMonitoring);
-            if (updated.Features.PeriodicProbes)
-            {
-                _diagnosticProbe.StartPeriodicProbing(CancellationToken.None);
-            }
-            else
-            {
-                await _diagnosticProbe.StopPeriodicProbingAsync().ConfigureAwait(false);
-            }
-
-            _certificateExpiryMonitor.SetEnabled(updated.Features.CertificateAlerts);
-
-            _logStore.Record(new LogEventRecord(
-                _clock.UtcNow,
-                "CLIENT_CONFIG_RELOADED",
-                LogSeverity.Info,
-                $"Applied configuration revision {updated.Revision} (localTrustAccepted={updated.LocalTrustAccepted}).",
-                null,
-                null,
-                null));
         }
         finally
         {
             _reloadGate.Release();
+        }
+    }
+
+    private async Task ApplyRuntimeConfigAsync(ClientConfig config, CancellationToken cancellationToken)
+    {
+        _logStore.UpdateLoggingConfig(config.Logging);
+        _circuitBreakerRegistry.SetEnabled(config.Features.CircuitBreaker);
+
+        long gen = Interlocked.Increment(ref _policyGeneration);
+        _policyEngine.Publish(config, gen);
+        _metricsRegistry.SetConfigRevision(config.Revision);
+        _metricsRegistry.SetActiveRoutes(config.Mappings.Count(static m => m.Enabled));
+
+        await _forwardingEngine.ReconfigureAsync(config, cancellationToken).ConfigureAwait(false);
+
+        _networkChangeMonitor.SetEnabled(config.Features.NetworkChangeMonitoring);
+        if (config.Features.PeriodicProbes)
+        {
+            _diagnosticProbe.StartPeriodicProbing(CancellationToken.None);
+        }
+        else
+        {
+            await _diagnosticProbe.StopPeriodicProbingAsync().ConfigureAwait(false);
+        }
+
+        await _certificateExpiryMonitor.SetEnabledAsync(config.Features.CertificateAlerts).ConfigureAwait(false);
+    }
+
+    private async Task VerifyActivatedMappingsBoundAsync(
+        ClientConfig updated,
+        Dictionary<string, MappingConfig> previousMappings,
+        Dictionary<string, ListenerState> previousStates,
+        bool trustNewlyAccepted,
+        CancellationToken cancellationToken)
+    {
+        var guardedIds = new List<string>();
+        foreach (MappingConfig mapping in updated.Mappings)
+        {
+            if (!mapping.Enabled)
+            {
+                continue;
+            }
+
+            bool wasPreviouslyDegraded = previousStates.TryGetValue(mapping.Id, out ListenerState prevState) &&
+                                         prevState == ListenerState.BindFailed;
+            bool endpointOrActivationChanged = trustNewlyAccepted ||
+                                               !previousMappings.TryGetValue(mapping.Id, out MappingConfig? prev) ||
+                                               !prev.Enabled ||
+                                               !string.Equals(prev.BindAddress, mapping.BindAddress, StringComparison.Ordinal) ||
+                                               prev.LocalPort != mapping.LocalPort;
+
+            if (endpointOrActivationChanged || !wasPreviouslyDegraded)
+            {
+                guardedIds.Add(mapping.Id);
+            }
+        }
+
+        if (guardedIds.Count == 0)
+        {
+            return;
+        }
+
+        DateTimeOffset deadline = DateTimeOffset.UtcNow + TimeSpan.FromMilliseconds(500);
+        while (true)
+        {
+            bool anyStarting = false;
+            foreach (string id in guardedIds)
+            {
+                RouteRuntimeStatus? status = _routeRegistry.GetRoute(id);
+                if (status is null || status.ListenerState == ListenerState.Starting)
+                {
+                    anyStarting = true;
+                    break;
+                }
+            }
+
+            if (!anyStarting || DateTimeOffset.UtcNow >= deadline)
+            {
+                break;
+            }
+
+            await Task.Delay(15, cancellationToken).ConfigureAwait(false);
+        }
+
+        foreach (string id in guardedIds)
+        {
+            RouteRuntimeStatus? status = _routeRegistry.GetRoute(id);
+            if (status is { ListenerState: ListenerState.BindFailed })
+            {
+                throw new TransportException(
+                    status.LastErrorCode ?? ErrorCode.BindFailed,
+                    $"Local listener for mapping '{id}' failed to bind.");
+            }
         }
     }
 

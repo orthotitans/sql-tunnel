@@ -14,11 +14,16 @@ using SqlTunnel.Transport.Wss;
 /// Routes outbound gateway connections explicitly according to <see cref="ProfileConfig.Transport"/>
 /// (<see cref="TransportKind.TcpTls"/> or P1 <see cref="TransportKind.WebSocket"/>) without any fallback.
 /// </summary>
-public sealed class ProfileRoutingTransportConnector : ITransportConnector
+public sealed class ProfileRoutingTransportConnector : ITransportConnector, IDisposable
 {
+    private const int MaxCachedCertificates = 64;
+
     private readonly IPolicyStore _policyStore;
     private readonly ICertificateStoreReader _storeReader;
     private readonly TunnelCertificateValidator _certificateValidator;
+    private readonly Lock _cacheSync = new();
+    private readonly Dictionary<(CertificateStoreLocation Store, string Fingerprint), X509Certificate2> _certificateCache = [];
+    private bool _disposed;
 
     public ProfileRoutingTransportConnector(
         IPolicyStore policyStore,
@@ -41,6 +46,7 @@ public sealed class ProfileRoutingTransportConnector : ITransportConnector
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(profile);
+        ObjectDisposedException.ThrowIf(_disposed, this);
 
         TunnelConfig? config = _policyStore.CurrentConfig;
         LimitsConfig limits = config?.Limits ?? new LimitsConfig();
@@ -67,6 +73,25 @@ public sealed class ProfileRoutingTransportConnector : ITransportConnector
         };
     }
 
+    public void Dispose()
+    {
+        lock (_cacheSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            foreach (X509Certificate2 cert in _certificateCache.Values)
+            {
+                cert.Dispose();
+            }
+
+            _certificateCache.Clear();
+        }
+    }
+
     private X509Certificate2 ResolveClientCertificate(CertificateRef certRef)
     {
         if (!WindowsCertificateInventory.TryNormalizeSha256(certRef.FingerprintSha256, out string normalized))
@@ -74,6 +99,16 @@ public sealed class ProfileRoutingTransportConnector : ITransportConnector
             throw new TransportException(
                 ErrorCode.TlsValidationFailed,
                 "Configured client certificate fingerprint is invalid.");
+        }
+
+        var key = (certRef.Store, normalized);
+        lock (_cacheSync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_certificateCache.TryGetValue(key, out X509Certificate2? cached))
+            {
+                return cached;
+            }
         }
 
         X509Certificate2? cert = _storeReader.FindBySha256Fingerprint(certRef.Store, normalized);
@@ -92,7 +127,32 @@ public sealed class ProfileRoutingTransportConnector : ITransportConnector
                 $"Private key for client certificate '{normalized}' in '{certRef.Store}\\My' is inaccessible.");
         }
 
-        return cert;
+        lock (_cacheSync)
+        {
+            if (_disposed)
+            {
+                cert.Dispose();
+                throw new ObjectDisposedException(nameof(ProfileRoutingTransportConnector));
+            }
+
+            if (_certificateCache.TryGetValue(key, out X509Certificate2? existing))
+            {
+                cert.Dispose();
+                return existing;
+            }
+
+            if (_certificateCache.Count >= MaxCachedCertificates)
+            {
+                (CertificateStoreLocation Store, string Fingerprint) firstKey = _certificateCache.Keys.First();
+                if (_certificateCache.Remove(firstKey, out X509Certificate2? evicted))
+                {
+                    evicted.Dispose();
+                }
+            }
+
+            _certificateCache[key] = cert;
+            return cert;
+        }
     }
 
     private bool ValidateGatewayCertificate(

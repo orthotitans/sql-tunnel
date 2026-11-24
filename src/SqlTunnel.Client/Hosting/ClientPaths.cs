@@ -29,10 +29,12 @@ public sealed partial record ClientPaths
 
     public required bool IsPortable { get; init; }
 
+    public bool IsConsole { get; init; }
+
     public string? PortableOwnerSid { get; init; }
 
     public CertificateStoreLocation DefaultCertificateStore =>
-        IsPortable ? CertificateStoreLocation.CurrentUser : CertificateStoreLocation.LocalMachine;
+        (IsPortable || IsConsole) ? CertificateStoreLocation.CurrentUser : CertificateStoreLocation.LocalMachine;
 
     public string ServiceName =>
         string.Equals(InstanceId, DefaultInstanceId, StringComparison.Ordinal)
@@ -73,6 +75,7 @@ public sealed partial record ClientPaths
             AuditDirectory = Path.Combine(dataRoot, "audit"),
             ExplicitConfigPath = explicitConfigPath,
             IsPortable = cli.Portable,
+            IsConsole = cli.ConsoleMode,
             PortableOwnerSid = portableOwnerSid
         };
     }
@@ -88,7 +91,7 @@ public sealed partial record ClientPaths
             return Path.GetFullPath(cli.DataRoot);
         }
 
-        string baseFolder = cli.Portable
+        string baseFolder = (cli.Portable || cli.ConsoleMode)
             ? (localAppDataOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData))
             : (programDataOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData));
 

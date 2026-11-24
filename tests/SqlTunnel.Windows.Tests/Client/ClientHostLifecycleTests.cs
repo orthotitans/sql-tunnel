@@ -2,16 +2,26 @@ namespace SqlTunnel.Windows.Tests.Client;
 
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 using SqlTunnel.Client;
 using SqlTunnel.Client.Cli;
 using SqlTunnel.Client.Hosting;
+using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
+using SqlTunnel.Core.Observability;
+using SqlTunnel.Core.Policy;
+using SqlTunnel.Core.Security;
 using SqlTunnel.Management.Contracts;
 using SqlTunnel.Management.Pipe;
+using SqlTunnel.TestFixtures;
 using SqlTunnel.Transport.Tls;
 using Xunit;
 
@@ -431,6 +441,191 @@ public sealed class ClientHostLifecycleTests
             blocker.Stop();
             TryDeleteDir(tempRoot);
         }
+    }
+
+    [Fact]
+    public void ClientHostBuilder_Configures15SecondShutdownTimeout_AndDefaultsMarsQualifiedFalse()
+    {
+        ClientPaths paths = CreatePortablePaths("timeout-check", CreateTempDir(), explicitConfigPath: null);
+        try
+        {
+            using IHost host = ClientHostBuilder.BuildHost(paths);
+            HostOptions hostOptions = host.Services.GetRequiredService<IOptions<HostOptions>>().Value;
+            Assert.Equal(TimeSpan.FromSeconds(15), hostOptions.ShutdownTimeout);
+            Assert.False(ClientConfigStore.SupportedClientCapabilities.MarsQualified);
+        }
+        finally
+        {
+            TryDeleteDir(paths.DataRoot);
+        }
+    }
+
+    [Fact]
+    public async Task LivePutConfig_WhenNewMappingPortOccupied_RollsBackConfigAndPreservesPreviousListener()
+    {
+        string tempRoot = CreateTempDir();
+        using var occupyingListener = new TcpListener(IPAddress.Loopback, 0);
+        occupyingListener.Start();
+        int occupiedPort = ((IPEndPoint)occupyingListener.LocalEndpoint).Port;
+
+        try
+        {
+            string instanceId = $"cl-rb-{Guid.NewGuid():N}"[..24];
+            int mgmtPort = GetFreeLoopbackPort();
+            int initialPort = GetFreeLoopbackPort();
+
+            ClientConfig initialConfig = CreateClientConfig(instanceId, mgmtPort, initialPort, localTrustAccepted: true);
+            string configPath = Path.Combine(tempRoot, "seed.json");
+            await File.WriteAllBytesAsync(configPath, JsonSerializer.SerializeToUtf8Bytes<TunnelConfig>(initialConfig, TunnelJsonOptions.Indented));
+
+            ClientPaths paths = CreatePortablePaths(instanceId, tempRoot, configPath);
+            await using var controller = new ClientLifecycleController(paths);
+            await controller.StartAsync(CancellationToken.None);
+
+            var pipeClient = new NamedPipeManagementClient(
+                TunnelRole.Client,
+                instanceId,
+                requireCurrentUserServer: OperatingSystem.IsWindows());
+
+            ClientConfig badCandidate = initialConfig with
+            {
+                Mappings = [initialConfig.Mappings[0] with { LocalPort = occupiedPort }]
+            };
+            JsonElement body = JsonSerializer.SerializeToElement<TunnelConfig>(badCandidate, TunnelJsonOptions.Default);
+
+            NamedPipeResponseDto putResp = await pipeClient.SendAsync(
+                new NamedPipeRequestDto(
+                    NamedPipeConstants.ProtocolVersion,
+                    OperationIds.PutConfig,
+                    Body: body,
+                    ExpectedRevision: "\"1\""));
+
+            Assert.NotEqual(200, putResp.Status);
+            Assert.Equal(409, putResp.Status);
+
+            // Revision must remain 1 and previous listener on initialPort must stay active.
+            NamedPipeResponseDto statusResp = await pipeClient.SendAsync(
+                new NamedPipeRequestDto(NamedPipeConstants.ProtocolVersion, OperationIds.GetStatus));
+            StatusDto? status = statusResp.Body?.Deserialize<StatusDto>(TunnelJsonOptions.Default);
+            Assert.NotNull(status);
+            Assert.Equal(1, status.Revision);
+
+            using (var tcpCheck = new TcpClient(AddressFamily.InterNetwork))
+            {
+                await tcpCheck.ConnectAsync(IPAddress.Loopback, initialPort);
+                Assert.True(tcpCheck.Connected);
+            }
+
+            // admin status returns 4 when ServiceState is Degraded (simulated via occupied mgmt HTTP port is separate, verify healthy returns 0)
+            using var adminOut = new StringWriter();
+            using var adminErr = new StringWriter();
+            int adminExit = await Program.RunCliAsync(
+                ["--portable", "--instance", instanceId, "--data-root", tempRoot, "admin", "status"],
+                adminOut,
+                adminErr,
+                TextReader.Null);
+            Assert.Equal((int)CliExitCode.Success, adminExit);
+
+            await controller.StopAsync(CancellationToken.None);
+        }
+        finally
+        {
+            occupyingListener.Stop();
+            TryDeleteDir(tempRoot);
+        }
+    }
+
+    [Fact]
+    public async Task ProfileRoutingTransportConnector_CachesResolvedCertificateWithoutPerConnectionLeak()
+    {
+        using var pki = new FakePkiFixture();
+        var storeReader = new CountingCertStoreReader([pki.ClientAuthCert]);
+        var policyStore = new PolicyEngine();
+        ClientConfig config = new()
+        {
+            SchemaVersion = 1,
+            Revision = 1,
+            InstanceId = "cert-cache",
+            Management = new ManagementConfig(true, "127.0.0.1", GetFreeLoopbackPort(), "SqlTunnelAdmins", "SqlTunnelOperators"),
+            Limits = new LimitsConfig(ClientSetupSeconds: 1, HandshakeSeconds: 1),
+            Logging = new LoggingConfig(),
+            Features = FeaturesConfig.DefaultP0,
+            LocalTrustAccepted = true,
+            Profiles =
+            [
+                new ProfileConfig(
+                    "gw-1",
+                    "Gateway 1",
+                    "127.0.0.1",
+                    GetFreeLoopbackPort(),
+                    TransportKind.TcpTls,
+                    "gateway.internal.example",
+                    new CertificateRef(CertificateStoreLocation.CurrentUser, pki.ClientAuthFingerprintSha256),
+                    new TrustConfig([pki.RootCaFingerprintSha256], RevocationModeSetting.Online))
+            ],
+            Mappings = []
+        };
+        policyStore.Publish(config, 1);
+
+        using var connector = new ProfileRoutingTransportConnector(policyStore, storeReader: storeReader);
+
+        // Two failed connects to unused loopback port resolve the client certificate only once via cache.
+        await Assert.ThrowsAsync<TransportException>(() =>
+            connector.ConnectAsync(config.Profiles[0], IPAddress.Loopback, CancellationToken.None));
+        await Assert.ThrowsAsync<TransportException>(() =>
+            connector.ConnectAsync(config.Profiles[0], IPAddress.Loopback, CancellationToken.None));
+
+        Assert.Equal(1, storeReader.FindCount);
+    }
+
+    [Fact]
+    public async Task CertificateExpiryMonitor_SetEnabledFalse_CleanlyCancelsAndAwaitsLoopBeforeDispose()
+    {
+        var clock = new SystemClock();
+        var policyStore = new PolicyEngine();
+        var inventory = new WindowsCertificateInventory(new CountingCertStoreReader([]), clock);
+        using var logStore = new StructuredLogEventStore(new StructuredLogEventStoreOptions(), clock);
+        var eventLog = new WindowsEventLogSink(WindowsEventLogSink.DefaultEventSource, isPortable: true);
+
+        await using var monitor = new CertificateExpiryMonitor(
+            policyStore,
+            inventory,
+            logStore,
+            eventLog,
+            clock,
+            checkInterval: TimeSpan.FromMilliseconds(20));
+
+        monitor.SetEnabled(true);
+        await Task.Delay(30);
+        monitor.SetEnabled(false);
+        monitor.SetEnabled(true);
+        await monitor.SetEnabledAsync(false);
+    }
+
+    private sealed class CountingCertStoreReader(IReadOnlyList<X509Certificate2> certs) : ICertificateStoreReader
+    {
+        private int _findCount;
+        public int FindCount => Volatile.Read(ref _findCount);
+
+        public IReadOnlyList<X509Certificate2> ReadMyStore(CertificateStoreLocation storeLocation) =>
+            certs.Select(static c => X509CertificateLoader.LoadPkcs12(c.Export(X509ContentType.Pfx), null)).ToArray();
+
+        public X509Certificate2? FindBySha256Fingerprint(CertificateStoreLocation storeLocation, string normalizedFingerprintSha256)
+        {
+            Interlocked.Increment(ref _findCount);
+            foreach (X509Certificate2 cert in certs)
+            {
+                string fp = cert.GetCertHashString(HashAlgorithmName.SHA256).ToUpperInvariant();
+                if (string.Equals(fp, normalizedFingerprintSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    return X509CertificateLoader.LoadPkcs12(cert.Export(X509ContentType.Pfx), null);
+                }
+            }
+
+            return null;
+        }
+
+        public bool HasAccessiblePrivateKey(X509Certificate2 certificate) => certificate.HasPrivateKey;
     }
 
     private sealed class FakeNetworkChangeSource : SqlTunnel.Transport.Health.INetworkChangeSource

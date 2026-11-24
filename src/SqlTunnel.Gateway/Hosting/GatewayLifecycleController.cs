@@ -325,6 +325,8 @@ public sealed class GatewayLifecycleController : IServiceLifecycleController, IA
 
     private async Task ApplyActiveConfigLockedAsync(GatewayConfig config, bool isStartup, CancellationToken cancellationToken)
     {
+        GatewayConfig? previousConfig = _policyStore.CurrentConfig as GatewayConfig;
+
         using (await _policyStore.AcquireWriteBarrierAsync(cancellationToken).ConfigureAwait(false))
         {
             long nextGeneration = _policyStore.CurrentGeneration + 1;
@@ -337,8 +339,28 @@ public sealed class GatewayLifecycleController : IServiceLifecycleController, IA
         _metrics.SetActiveSessions(_sessionRegistry.ActiveCount);
         _metrics.SetPendingSessions(_sessionRegistry.PendingCount);
 
-        // Start/reconcile data-plane listener before management servers.
-        await _listenerManager.ReconcileAsync(config, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // Start/reconcile data-plane listener before management servers.
+            await _listenerManager.ReconcileAsync(config, throwOnFailure: !isStartup, cancellationToken).ConfigureAwait(false);
+        }
+        catch when (!isStartup)
+        {
+            if (previousConfig is not null)
+            {
+                using (await _policyStore.AcquireWriteBarrierAsync(CancellationToken.None).ConfigureAwait(false))
+                {
+                    long rollbackGen = _policyStore.CurrentGeneration + 1;
+                    _policyStore.Publish(previousConfig, rollbackGen);
+                }
+
+                _logStore.UpdateLoggingConfig(previousConfig.Logging);
+                _metrics.SetConfigRevision(previousConfig.Revision);
+                _metrics.SetActiveRoutes(previousConfig.Routes.Count(static r => r.Enabled));
+            }
+
+            throw;
+        }
 
         bool managementChanged = isStartup ||
                                  !string.Equals(_activeInstanceId, config.InstanceId, StringComparison.Ordinal) ||

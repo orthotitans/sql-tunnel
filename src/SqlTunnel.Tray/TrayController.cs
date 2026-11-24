@@ -203,19 +203,38 @@ public sealed class TrayController : IDisposable
         _ssmsLauncher.OpenManagementUi(_options.ManagementUiUri);
     }
 
-    public SqlConnectionStringBundle GetConnectionStrings(RouteSummaryDto route, string? databaseName = null)
+    public bool AreConnectionStringsEnabled =>
+        _currentState.Status?.Features.ConnectionStrings == true;
+
+    public SqlConnectionStringBundle GetConnectionStrings(
+        RouteSummaryDto route,
+        string? databaseName = null,
+        SqlAuthMode authMode = SqlAuthMode.SqlAuthentication,
+        string? sqlServerSpn = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(route);
-        return ConnectionStringBuilder.Build(route, databaseName);
+        bool includeMars = _currentState.Status?.Features.MarsQualified == true;
+        return ConnectionStringBuilder.Build(route, databaseName, includeMars, authMode, sqlServerSpn);
     }
 
-    public string CopyConnectionString(RouteSummaryDto route, ConnectionStringFormat format, string? databaseName = null)
+    public string CopyConnectionString(
+        RouteSummaryDto route,
+        ConnectionStringFormat format,
+        string? databaseName = null,
+        SqlAuthMode authMode = SqlAuthMode.SqlAuthentication,
+        string? sqlServerSpn = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(route);
+        if (_currentState.Status is { Features.ConnectionStrings: false })
+        {
+            throw new InvalidOperationException(
+                "Connection string generation is disabled because features.connectionStrings is false.");
+        }
 
-        SqlConnectionStringBundle bundle = ConnectionStringBuilder.Build(route, databaseName);
+        bool includeMars = _currentState.Status?.Features.MarsQualified == true;
+        SqlConnectionStringBundle bundle = ConnectionStringBuilder.Build(route, databaseName, includeMars, authMode, sqlServerSpn);
         string text = bundle.GetByFormat(format);
         _clipboard.SetText(text);
         return text;

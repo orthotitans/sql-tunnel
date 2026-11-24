@@ -75,7 +75,7 @@ public static class WindowsServiceInstaller
         if (!string.IsNullOrWhiteSpace(sourceConfig) && !File.Exists(sourceConfig))
         {
             stderr.WriteLine($"Specified configuration file was not found: '{sourceConfig}'. No changes were made.");
-            return (int)CliExitCode.InstallOrUpgradeFailure;
+            return (int)CliExitCode.UsageOrValidation;
         }
 
         if (!string.IsNullOrWhiteSpace(effectiveConfig) && File.Exists(effectiveConfig))

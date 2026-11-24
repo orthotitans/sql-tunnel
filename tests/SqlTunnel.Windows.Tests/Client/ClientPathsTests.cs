@@ -64,4 +64,24 @@ public sealed class ClientPathsTests
         Assert.Equal(Path.Combine(Path.GetFullPath(customRoot), "logs"), paths.LogsDirectory);
         Assert.Equal(Path.Combine(Path.GetFullPath(customRoot), "audit"), paths.AuditDirectory);
     }
+
+    [Fact]
+    public void ConsoleMode_WithoutPortable_DefaultsDataRootToLocalAppData_AndCurrentUserCertStore()
+    {
+        bool parsed = ClientCliParser.TryParse(["--console", "--instance", "devbox"], out ClientCliOptions cli, out string? error);
+        Assert.True(parsed, error);
+
+        string fakeLocalAppData = Path.Combine(Path.GetTempPath(), "sqltunnel-localappdata");
+        string fakeProgramData = Path.Combine(Path.GetTempPath(), "sqltunnel-programdata");
+
+        ClientPaths paths = ClientPaths.Resolve(
+            cli,
+            localAppDataOverride: fakeLocalAppData,
+            programDataOverride: fakeProgramData);
+
+        Assert.False(paths.IsPortable);
+        Assert.True(paths.IsConsole);
+        Assert.Equal(Path.GetFullPath(Path.Combine(fakeLocalAppData, "SqlTunnel", "Client-devbox")), paths.DataRoot);
+        Assert.Equal(CertificateStoreLocation.CurrentUser, paths.DefaultCertificateStore);
+    }
 }

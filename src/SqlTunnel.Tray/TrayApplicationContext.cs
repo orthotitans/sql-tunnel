@@ -181,9 +181,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
         else
         {
+            bool connectionStringsEnabled = snapshot.Status?.Features.ConnectionStrings == true;
             foreach (RouteSummaryDto route in snapshot.Routes)
             {
-                _menuStrip.Items.Add(BuildRouteSubmenu(route));
+                _menuStrip.Items.Add(BuildRouteSubmenu(route, connectionStringsEnabled));
             }
         }
 
@@ -198,7 +199,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _menuStrip.Items.Add(exitItem);
     }
 
-    private ToolStripMenuItem BuildRouteSubmenu(RouteSummaryDto route)
+    internal static bool IsCopyConnectionStringEnabled(TrayStateSnapshot snapshot, RouteSummaryDto route)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        ArgumentNullException.ThrowIfNull(route);
+
+        return snapshot.Status?.Features.ConnectionStrings == true &&
+               ConnectionEndpoint.TryParse(route.LocalEndpoint, out _);
+    }
+
+    private ToolStripMenuItem BuildRouteSubmenu(RouteSummaryDto route, bool connectionStringsEnabled)
     {
         bool hasEndpoint = ConnectionEndpoint.TryParse(route.LocalEndpoint, out ConnectionEndpoint? endpoint) && endpoint is not null;
         string stateTag = !route.Enabled
@@ -211,19 +221,22 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         ToolStripMenuItem copyAdoNetItem = new("Copy Connection String (ADO.NET)")
         {
-            Enabled = hasEndpoint
+            Enabled = hasEndpoint && connectionStringsEnabled,
+            Visible = connectionStringsEnabled
         };
         copyAdoNetItem.Click += (_, _) => HandleCopyConnectionString(route, ConnectionStringFormat.AdoNet, "ADO.NET");
 
         ToolStripMenuItem copyOdbcItem = new("Copy Connection String (ODBC)")
         {
-            Enabled = hasEndpoint
+            Enabled = hasEndpoint && connectionStringsEnabled,
+            Visible = connectionStringsEnabled
         };
         copyOdbcItem.Click += (_, _) => HandleCopyConnectionString(route, ConnectionStringFormat.Odbc, "ODBC");
 
         ToolStripMenuItem copyJdbcItem = new("Copy Connection String (JDBC)")
         {
-            Enabled = hasEndpoint
+            Enabled = hasEndpoint && connectionStringsEnabled,
+            Visible = connectionStringsEnabled
         };
         copyJdbcItem.Click += (_, _) => HandleCopyConnectionString(route, ConnectionStringFormat.Jdbc, "JDBC");
 
@@ -289,7 +302,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             _controller.CopyConnectionString(route, format);
             ShowBalloon(
                 "Connection String Copied",
-                $"Copied {formatLabel} connection string for '{route.Label}' (Encrypt=True, certificate verification enabled).",
+                $"Copied {formatLabel} SQL-auth connection string for '{route.Label}' (Encrypt=True, certificate verification enabled).",
                 ToolTipIcon.Info);
         }
         catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or ExternalException)

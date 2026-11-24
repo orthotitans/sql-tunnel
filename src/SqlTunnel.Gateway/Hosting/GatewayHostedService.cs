@@ -7,7 +7,7 @@ using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Core.Observability;
 
-public sealed class GatewayHostedService : BackgroundService
+public sealed class GatewayHostedService : IHostedService
 {
     private readonly IServiceLifecycleController _lifecycle;
     private readonly IHostApplicationLifetime _appLifetime;
@@ -28,15 +28,17 @@ public sealed class GatewayHostedService : BackgroundService
 
     public CliExitCode StartupExitCode { get; private set; } = CliExitCode.Success;
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    public async Task StartAsync(CancellationToken cancellationToken)
     {
+        _ = _appLifetime;
+
         try
         {
-            await _lifecycle.StartAsync(stoppingToken).ConfigureAwait(false);
+            await _lifecycle.StartAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            return;
+            throw;
         }
         catch (Exception ex) when (ex is FileNotFoundException or InvalidDataException)
         {
@@ -48,8 +50,7 @@ public sealed class GatewayHostedService : BackgroundService
                 exception: ex,
                 clock: _clock,
                 platformSink: _eventLog.WriteFatal);
-            _appLifetime.StopApplication();
-            return;
+            throw;
         }
         catch (Exception ex)
         {
@@ -61,22 +62,10 @@ public sealed class GatewayHostedService : BackgroundService
                 exception: ex,
                 clock: _clock,
                 platformSink: _eventLog.WriteFatal);
-            _appLifetime.StopApplication();
-            return;
-        }
-
-        try
-        {
-            await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
+            throw;
         }
     }
 
-    public override async Task StopAsync(CancellationToken cancellationToken)
-    {
-        await base.StopAsync(cancellationToken).ConfigureAwait(false);
-        await _lifecycle.StopAsync(cancellationToken).ConfigureAwait(false);
-    }
+    public Task StopAsync(CancellationToken cancellationToken) =>
+        _lifecycle.StopAsync(cancellationToken);
 }

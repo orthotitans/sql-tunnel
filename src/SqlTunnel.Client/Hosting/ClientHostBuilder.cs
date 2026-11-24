@@ -18,8 +18,12 @@ public static class ClientHostBuilder
 
         HostApplicationBuilder builder = Host.CreateApplicationBuilder();
         builder.Logging.ClearProviders();
+        builder.Services.Configure<HostOptions>(host =>
+        {
+            host.ShutdownTimeout = TimeSpan.FromSeconds(15);
+        });
 
-        if (!paths.IsPortable && OperatingSystem.IsWindows())
+        if (!paths.IsPortable && !paths.IsConsole && OperatingSystem.IsWindows())
         {
             builder.Services.AddWindowsService(svc => svc.ServiceName = paths.ServiceName);
         }
