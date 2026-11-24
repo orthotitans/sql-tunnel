@@ -196,4 +196,35 @@ public sealed class SessionRegistryTests
         await lB.DisposeAsync();
         await lC!.DisposeAsync();
     }
+
+    [Fact]
+    public async Task RecordBytesUpAndDown_AccumulatesConcurrentlyAndSaturatesAtMaxSafeCounterValue()
+    {
+        var registry = new SessionRegistry();
+        Assert.True(registry.TryReserveSession(
+            Guid.NewGuid(), Guid.NewGuid(), "sql-a", "id-1", null, 1, null, out ISessionLease? lease));
+        SessionLease concreteLease = Assert.IsType<SessionLease>(lease);
+
+        await Task.WhenAll(
+            Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+            {
+                for (int i = 0; i < 1000; i++)
+                {
+                    concreteLease.RecordBytesUp(100);
+                    concreteLease.RecordBytesDown(200);
+                }
+            })));
+
+        Assert.Equal(800_000, concreteLease.BytesUp);
+        Assert.Equal(1_600_000, concreteLease.BytesDown);
+        Assert.Equal(800_000, registry.TotalBytesUp);
+        Assert.Equal(1_600_000, registry.TotalBytesDown);
+
+        concreteLease.RecordBytesUp(SessionLease.MaxSafeCounterValue);
+        concreteLease.RecordBytesUp(1000);
+        Assert.Equal(SessionLease.MaxSafeCounterValue, concreteLease.BytesUp);
+        Assert.Equal(SessionLease.MaxSafeCounterValue, registry.TotalBytesUp);
+
+        await concreteLease.DisposeAsync();
+    }
 }

@@ -58,18 +58,20 @@ public sealed record CertificateValidationResult(
     ErrorCode? ErrorCode,
     string? FailureReason,
     IReadOnlyList<string> ChainFingerprintsSha256,
-    DateTimeOffset ValidatedAtUtc)
+    DateTimeOffset ValidatedAtUtc,
+    RevocationCheckOutcome? RevocationOutcome = null)
 {
     public static CertificateValidationResult Valid(
         string fingerprintSha256,
         IReadOnlyList<string> chainFingerprintsSha256,
         DateTimeOffset validatedAtUtc) =>
-        new(true, fingerprintSha256, null, null, chainFingerprintsSha256, validatedAtUtc);
+        new(true, fingerprintSha256, null, null, chainFingerprintsSha256, validatedAtUtc, RevocationCheckOutcome.Good);
 
     public static CertificateValidationResult Failed(
         string? fingerprintSha256,
         string failureReason,
         DateTimeOffset validatedAtUtc,
-        ErrorCode errorCode = Errors.ErrorCode.TlsValidationFailed) =>
-        new(false, fingerprintSha256, errorCode, failureReason, [], validatedAtUtc);
+        ErrorCode errorCode = Errors.ErrorCode.TlsValidationFailed,
+        RevocationCheckOutcome? revocationOutcome = null) =>
+        new(false, fingerprintSha256, errorCode, failureReason, [], validatedAtUtc, revocationOutcome);
 }

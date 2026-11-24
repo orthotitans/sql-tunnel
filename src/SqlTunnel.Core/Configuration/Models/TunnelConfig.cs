@@ -131,15 +131,17 @@ public sealed class TunnelConfigJsonConverter : JsonConverter<TunnelConfig>
 
 public static class TunnelJsonOptions
 {
-    public static JsonSerializerOptions Default { get; } = CreateDefault(indented: false);
+    public static JsonSerializerOptions Default { get; } = CreateOptions(indented: false, JsonIgnoreCondition.WhenWritingNull);
 
-    public static JsonSerializerOptions Indented { get; } = CreateDefault(indented: true);
+    public static JsonSerializerOptions Indented { get; } = CreateOptions(indented: true, JsonIgnoreCondition.WhenWritingNull);
 
-    private static JsonSerializerOptions CreateDefault(bool indented) =>
+    public static JsonSerializerOptions ManagementDto { get; } = CreateOptions(indented: false, JsonIgnoreCondition.Never);
+
+    private static JsonSerializerOptions CreateOptions(bool indented, JsonIgnoreCondition ignoreCondition) =>
         new()
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            DefaultIgnoreCondition = ignoreCondition,
             UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
             WriteIndented = indented
         };

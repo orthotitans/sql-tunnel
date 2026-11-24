@@ -303,6 +303,182 @@ public sealed class PolicyEngineTests
         Assert.Throws<ArgumentOutOfRangeException>(() => engine.Publish(config, 0));
     }
 
+    [Fact]
+    public void GetAllowedClientFingerprints_ReturnsCachedImmutableSetPerSnapshot()
+    {
+        var engine = new PolicyEngine();
+        Assert.Empty(engine.GetAllowedClientFingerprints());
+
+        GatewayConfig config = CreateGatewayConfig(
+            revision: 1,
+            sourceCidrs: ["10.30.0.0/24"],
+            routes: [new RouteConfig("sql-a", "SQL A", RouteEnvironment.Dev, "sql-a.internal", 1433, ["10.20.1.0/24"], true, false)],
+            identities:
+            [
+                new IdentityConfig("id-1", true, [Fp1.ToLowerInvariant()], ["sql-a"]),
+                new IdentityConfig("id-disabled", false, [Fp2], ["sql-a"])
+            ]);
+
+        engine.Publish(config, 1);
+
+        IReadOnlySet<string> first = engine.GetAllowedClientFingerprints();
+        IReadOnlySet<string> second = engine.GetAllowedClientFingerprints();
+        Assert.Same(first, second);
+        Assert.Contains(Fp1, first);
+        Assert.DoesNotContain(Fp2, first);
+
+        GatewayConfig updated = config with
+        {
+            Revision = 2,
+            Identities = [new IdentityConfig("id-2", true, [Fp3.ToLowerInvariant()], ["sql-a"])]
+        };
+        engine.Publish(updated, 2);
+
+        IReadOnlySet<string> reloaded = engine.GetAllowedClientFingerprints();
+        Assert.NotSame(first, reloaded);
+        Assert.Contains(Fp3, reloaded);
+        Assert.DoesNotContain(Fp1, reloaded);
+    }
+
+    [Fact]
+    public void AuthorizeConnection_WithExpectedGeneration_ValidatesSinglePassAndRejectsStaleGeneration()
+    {
+        var clock = new FakeClock();
+        var engine = new PolicyEngine(clock: clock);
+        GatewayConfig config = CreateGatewayConfig(
+            revision: 1,
+            sourceCidrs: ["10.30.0.0/24"],
+            routes: [new RouteConfig("sql-a", "SQL A", RouteEnvironment.Dev, "sql-a.internal", 1433, ["10.20.1.0/24"], true, false)],
+            identities: [new IdentityConfig("id-1", true, [Fp1], ["sql-a"])]);
+
+        engine.Publish(config, 1);
+
+        PolicyAuthorizationResult ok = engine.AuthorizeConnection(
+            sourceIp: null,
+            Fp1,
+            "sql-a",
+            checkCircuitBreakerAttempt: false,
+            expectedGeneration: 1);
+        Assert.True(ok.IsAuthorized);
+        Assert.Equal("id-1", ok.IdentityId);
+
+        PolicyAuthorizationResult stale = engine.AuthorizeConnection(
+            sourceIp: null,
+            Fp1,
+            "sql-a",
+            checkCircuitBreakerAttempt: false,
+            expectedGeneration: 99);
+        Assert.False(stale.IsAuthorized);
+        Assert.Equal(ErrorCode.RouteDenied, stale.ErrorCode);
+    }
+
+    [Fact]
+    public async Task DisconnectTransientRevalidationFailure_AndClearSecurityRevoked_SeparateTransientFromPermanentBan()
+    {
+        var clock = new FakeClock();
+        var sessions = new SessionRegistry(clock: clock);
+        var engine = new PolicyEngine(sessions, clock: clock);
+
+        engine.Publish(CreateGatewayConfig(
+            revision: 1,
+            sourceCidrs: ["10.30.0.0/24"],
+            routes: [new RouteConfig("sql-a", "SQL A", RouteEnvironment.Dev, "sql-a.internal", 1433, ["10.20.1.0/24"], true, false)],
+            identities: [new IdentityConfig("id-1", true, [Fp1], ["sql-a"])]), 1);
+
+        Assert.True(sessions.TryReserveSession(
+            Guid.NewGuid(), Guid.NewGuid(), "sql-a", "id-1", Fp1, 1, null, out ISessionLease? s1));
+
+        // Transient revalidation failure cancels active session without permanent ban.
+        engine.DisconnectTransientRevalidationFailure([Fp1.ToLowerInvariant()]);
+        Assert.True(s1!.SessionToken.IsCancellationRequested);
+        Assert.False(engine.IsFingerprintRevoked(Fp1));
+        Assert.True(engine.TryAuthorizeIdentity(Fp1, "sql-a", out _));
+        await s1.DisposeAsync();
+
+        // Permanent revocation blocks until explicitly cleared.
+        engine.MarkSecurityRevoked([Fp1]);
+        Assert.True(engine.IsFingerprintRevoked(Fp1));
+        Assert.False(engine.TryAuthorizeIdentity(Fp1, "sql-a", out _));
+
+        engine.ClearSecurityRevoked([Fp1.ToLowerInvariant()]);
+        Assert.False(engine.IsFingerprintRevoked(Fp1));
+        Assert.True(engine.TryAuthorizeIdentity(Fp1, "sql-a", out _));
+
+        engine.MarkSecurityRevoked([Fp1, Fp2]);
+        engine.ClearAllSecurityRevocations();
+        Assert.False(engine.IsFingerprintRevoked(Fp1));
+        Assert.False(engine.IsFingerprintRevoked(Fp2));
+    }
+
+    [Fact]
+    public async Task PolicyBarrier_CancelledWaiter_ReleasesCleanlyWithoutBlockingSubsequentWaiters()
+    {
+        var engine = new PolicyEngine();
+
+        IDisposable r1 = await engine.AcquireReadBarrierAsync(CancellationToken.None);
+
+        using var preCancelled = new CancellationTokenSource();
+        preCancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => engine.AcquireWriteBarrierAsync(preCancelled.Token).AsTask());
+
+        using var cancelQueued = new CancellationTokenSource();
+        ValueTask<IDisposable> queuedWriter = engine.AcquireWriteBarrierAsync(cancelQueued.Token);
+        ValueTask<IDisposable> queuedReader = engine.AcquireReadBarrierAsync(CancellationToken.None);
+        Assert.False(queuedWriter.IsCompleted);
+
+        cancelQueued.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queuedWriter.AsTask());
+
+        r1.Dispose();
+        IDisposable grantedReader = await queuedReader.AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        grantedReader.Dispose();
+    }
+
+    [Fact]
+    public void Publish_PrunesDeletedRoutesFromCircuitBreakerRegistry()
+    {
+        var clock = new FakeClock();
+        var breaker = new CircuitBreakerRegistry(enabled: true, clock: clock);
+        var engine = new PolicyEngine(circuitBreakerRegistry: breaker, clock: clock);
+
+        GatewayConfig initial = CreateGatewayConfig(
+            revision: 1,
+            sourceCidrs: ["10.30.0.0/24"],
+            routes:
+            [
+                new RouteConfig("sql-a", "SQL A", RouteEnvironment.Dev, "sql-a.internal", 1433, ["10.20.1.0/24"], true, false),
+                new RouteConfig("sql-old", "SQL Old", RouteEnvironment.Dev, "sql-old.internal", 1433, ["10.20.1.0/24"], true, false)
+            ],
+            identities: [new IdentityConfig("id-1", true, [Fp1], ["sql-a", "sql-old"])],
+            circuitBreakerEnabled: true);
+
+        engine.Publish(initial, 1);
+
+        for (int i = 0; i < 5; i++)
+        {
+            breaker.RecordTransientFailure("sql-a", clock.UtcNow);
+            breaker.RecordTransientFailure("sql-old", clock.UtcNow);
+        }
+
+        Assert.Equal(CircuitBreakerStatus.Open, breaker.GetState("sql-a").Status);
+        Assert.Equal(CircuitBreakerStatus.Open, breaker.GetState("sql-old").Status);
+
+        GatewayConfig reloaded = initial with
+        {
+            Revision = 2,
+            Routes = [initial.Routes[0]],
+            Identities = [new IdentityConfig("id-1", true, [Fp1], ["sql-a"])]
+        };
+
+        engine.Publish(reloaded, 2);
+
+        Assert.Equal(CircuitBreakerStatus.Open, breaker.GetState("sql-a").Status);
+        CircuitBreakerSnapshot pruned = breaker.GetState("sql-old");
+        Assert.Equal(CircuitBreakerStatus.Closed, pruned.Status);
+        Assert.Equal(0, pruned.ConsecutiveFailures);
+    }
+
     private static GatewayConfig CreateGatewayConfig(
         long revision,
         IReadOnlyList<string> sourceCidrs,

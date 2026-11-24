@@ -366,4 +366,73 @@ public sealed class StructuredLogEventStoreTests : IDisposable
         Assert.Single(result.Items);
         Assert.DoesNotContain("ShouldNotBePersisted", result.Items[0].Message, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Startup_StreamsLargeJsonlHistoryIntoBounded10kRingBuffer()
+    {
+        var clock = new FakeClock(new DateTimeOffset(2026, 11, 24, 12, 0, 0, TimeSpan.Zero));
+        string logDir = Path.Combine(_tempRoot, "stream-reload");
+        Directory.CreateDirectory(logDir);
+
+        string activePath = Path.Combine(logDir, "diagnostics.jsonl");
+        using (var writer = new StreamWriter(activePath, append: false, System.Text.Encoding.UTF8))
+        {
+            for (int i = 0; i < 10_250; i++)
+            {
+                string ts = clock.UtcNow.AddMilliseconds(i).ToString("O");
+                writer.WriteLine(
+                    $"{{\"timestamp\":\"{ts}\",\"eventId\":\"evt.stream\",\"level\":\"info\",\"message\":\"Line {i}\",\"routeId\":\"r1\",\"correlationId\":null,\"errorCode\":null}}");
+            }
+        }
+
+        using var store = new StructuredLogEventStore(
+            new StructuredLogEventStoreOptions { LogDirectory = logDir },
+            clock);
+
+        Assert.Equal(10_000, store.InMemoryCount);
+        PagedResult<LogEventRecord> firstPage = store.Query(new LogQueryFilter(), limit: 1);
+        Assert.Equal("Line 10249", firstPage.Items[0].Message);
+    }
+
+    [Fact]
+    public async Task Record_ConcurrentWriters_PreserveAllRecordsAndValidJsonl()
+    {
+        var clock = new FakeClock();
+        string logDir = Path.Combine(_tempRoot, "concurrent-write");
+        var options = new StructuredLogEventStoreOptions
+        {
+            LogDirectory = logDir,
+            LoggingConfig = new LoggingConfig(DiagnosticFileMiB: 10, DiagnosticFileCount: 5)
+        };
+
+        using (var store = new StructuredLogEventStore(options, clock))
+        {
+            await Task.WhenAll(Enumerable.Range(0, 8).Select(worker => Task.Run(() =>
+            {
+                for (int i = 0; i < 50; i++)
+                {
+                    store.Record(new LogEventRecord(
+                        clock.UtcNow,
+                        "concurrent.evt",
+                        LogSeverity.Info,
+                        $"Worker {worker} entry {i} Password=Secret{i}",
+                        "r1",
+                        null,
+                        null));
+                }
+            })));
+
+            Assert.Equal(400, store.InMemoryCount);
+            Assert.True(store.IsHealthy);
+        }
+
+        string[] lines = File.ReadAllLines(Path.Combine(logDir, "diagnostics.jsonl"));
+        Assert.Equal(400, lines.Length);
+        Assert.All(lines, line =>
+        {
+            Assert.DoesNotContain("Secret", line, StringComparison.Ordinal);
+            using JsonDocument doc = JsonDocument.Parse(line);
+            Assert.Equal("concurrent.evt", doc.RootElement.GetProperty("eventId").GetString());
+        });
+    }
 }

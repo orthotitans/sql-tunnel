@@ -23,12 +23,16 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
     private readonly IPersistenceFaultInjector? _faultInjector;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
-    private TunnelConfig? _current;
-    private long _currentRevision;
-    private string _currentSha256 = string.Empty;
-    private DateTimeOffset _loadedAtUtc;
-    private DateTimeOffset? _lastCommittedAtUtc;
-    private bool _disposed;
+    private sealed record LoadedConfigState(
+        TunnelConfig Config,
+        long Revision,
+        string Sha256,
+        DateTimeOffset LoadedAtUtc,
+        DateTimeOffset? LastCommittedAtUtc);
+
+    private LoadedConfigState? _state;
+    private int _disposed;
+    private int _gateRefCount = 1;
 
     public AtomicFileConfigStore(
         string dataRootPath,
@@ -72,18 +76,22 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
 
     public string DataRootPath { get; }
 
-    public TunnelConfig? Current => Volatile.Read(ref _current);
+    public TunnelConfig? Current => Volatile.Read(ref _state)?.Config;
 
-    public long CurrentRevision => Volatile.Read(ref _currentRevision);
+    public long CurrentRevision => Volatile.Read(ref _state)?.Revision ?? 0;
 
     public async Task<TunnelConfig> LoadInitialAsync(CancellationToken cancellationToken)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
+        AcquireGateRef();
+        bool gateAcquired = false;
 
-        await _gate.WaitAsync(cancellationToken);
         try
         {
+            await _gate.WaitAsync(cancellationToken);
+            gateAcquired = true;
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
             Directory.CreateDirectory(DataRootPath);
             PersistenceFileHelper.CleanupTempFiles(DataRootPath, ActiveConfigFileName);
             PersistenceFileHelper.CleanupTempFiles(DataRootPath, LkgConfigFileName);
@@ -101,14 +109,18 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
                 await RecoverWithGenericJournalAsync(cancellationToken);
             }
 
-            if (TryLoadAndValidate(ConfigFilePath, out TunnelConfig? activeConfig, out byte[]? activeBytes))
+            (bool activeValid, TunnelConfig? activeConfig, byte[]? activeBytes) =
+                await TryLoadAndValidateAsync(ConfigFilePath, cancellationToken);
+            if (activeValid)
             {
                 await EnsureLkgMatchesAsync(activeBytes!, cancellationToken);
                 SetLoadedState(activeConfig!, activeBytes!);
                 return activeConfig!;
             }
 
-            if (TryLoadAndValidate(LkgFilePath, out TunnelConfig? lkgConfig, out byte[]? lkgBytes))
+            (bool lkgValid, TunnelConfig? lkgConfig, byte[]? lkgBytes) =
+                await TryLoadAndValidateAsync(LkgFilePath, cancellationToken);
+            if (lkgValid)
             {
                 await PersistenceFileHelper.WriteAtomicAsync(ConfigFilePath, lkgBytes!, cancellationToken);
                 SetLoadedState(lkgConfig!, lkgBytes!);
@@ -136,7 +148,12 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
         }
         finally
         {
-            _gate.Release();
+            if (gateAcquired)
+            {
+                _gate.Release();
+            }
+
+            ReleaseGateRef();
         }
     }
 
@@ -147,36 +164,45 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
         bool confirmProduction,
         CancellationToken cancellationToken)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(candidate);
         ArgumentException.ThrowIfNullOrWhiteSpace(actorSid);
         cancellationToken.ThrowIfCancellationRequested();
 
-        await _gate.WaitAsync(cancellationToken);
+        AcquireGateRef();
+        bool gateAcquired = false;
+
         try
         {
-            if (_current is null && (File.Exists(ConfigFilePath) || File.Exists(LkgFilePath)))
+            await _gate.WaitAsync(cancellationToken);
+            gateAcquired = true;
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+            LoadedConfigState? currentState = Volatile.Read(ref _state);
+            TunnelConfig? currentConfig = currentState?.Config;
+            long currentRevision = currentState?.Revision ?? 0;
+
+            if (currentConfig is null && (File.Exists(ConfigFilePath) || File.Exists(LkgFilePath)))
             {
                 throw new InvalidOperationException(
                     "Configuration store must be loaded via LoadInitialAsync before committing changes.");
             }
 
-            if (expectedRevision != _currentRevision)
+            if (expectedRevision != currentRevision)
             {
                 return new ConfigCommitOutcome(
                     false,
-                    _current,
-                    _currentRevision,
+                    currentConfig,
+                    currentRevision,
                     ErrorCode.Conflict,
-                    $"Expected revision {expectedRevision} does not match current revision {_currentRevision}.");
+                    $"Expected revision {expectedRevision} does not match current revision {currentRevision}.");
             }
 
-            if (_currentRevision >= MaxSafeRevision)
+            if (currentRevision >= MaxSafeRevision)
             {
                 return new ConfigCommitOutcome(
                     false,
-                    _current,
-                    _currentRevision,
+                    currentConfig,
+                    currentRevision,
                     ErrorCode.Conflict,
                     "Configuration revision has reached the maximum safe integer limit.");
             }
@@ -185,25 +211,25 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
             {
                 return new ConfigCommitOutcome(
                     false,
-                    _current,
-                    _currentRevision,
+                    currentConfig,
+                    currentRevision,
                     ErrorCode.AuditUnavailable,
                     "Audit storage is unavailable; configuration mutations are blocked.");
             }
 
-            TunnelRole targetRole = _expectedRole ?? _current?.Role ?? candidate.Role;
+            TunnelRole targetRole = _expectedRole ?? currentConfig?.Role ?? candidate.Role;
             if (candidate.Role != targetRole)
             {
                 return new ConfigCommitOutcome(
                     false,
-                    _current,
-                    _currentRevision,
+                    currentConfig,
+                    currentRevision,
                     ErrorCode.InvalidConfig,
                     $"Configuration role '{candidate.Role}' does not match store role '{targetRole}'.",
                     [new FieldValidationError("role", $"Expected role '{targetRole}'.")]);
             }
 
-            long nextRevision = _currentRevision + 1;
+            long nextRevision = currentRevision + 1;
             TunnelConfig updatedCandidate = candidate with { Revision = nextRevision };
 
             ConfigValidationResult validation = _validator.Validate(updatedCandidate, targetRole, _validationContext);
@@ -211,19 +237,19 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
             {
                 return new ConfigCommitOutcome(
                     false,
-                    _current,
-                    _currentRevision,
+                    currentConfig,
+                    currentRevision,
                     validation.ErrorCode ?? ErrorCode.InvalidConfig,
                     "Configuration validation failed; active configuration was not modified.",
                     validation.FieldErrors);
             }
 
-            if (!confirmProduction && RequiresProductionConfirmation(_current, updatedCandidate))
+            if (!confirmProduction && RequiresProductionConfirmation(currentConfig, updatedCandidate))
             {
                 return new ConfigCommitOutcome(
                     false,
-                    _current,
-                    _currentRevision,
+                    currentConfig,
+                    currentRevision,
                     ErrorCode.PreconditionRequired,
                     "Explicit production confirmation is required to modify protected routes.");
             }
@@ -251,7 +277,7 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
                 var intentRecord = new ConfigIntentRecord(
                     intentId,
                     correlationId,
-                    _currentRevision,
+                    currentRevision,
                     nextRevision,
                     actorSid,
                     now,
@@ -278,10 +304,14 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
             await _intentJournal.MarkCommittedAsync(intentId, nextRevision, cancellationToken);
             await _intentJournal.MarkCompletedAsync(intentId, cancellationToken);
 
-            Volatile.Write(ref _current, updatedCandidate);
-            Volatile.Write(ref _currentRevision, nextRevision);
-            _currentSha256 = candidateSha256;
-            _lastCommittedAtUtc = now;
+            Volatile.Write(
+                ref _state,
+                new LoadedConfigState(
+                    updatedCandidate,
+                    nextRevision,
+                    candidateSha256,
+                    currentState?.LoadedAtUtc ?? now,
+                    now));
 
             if (_auditSink is not null)
             {
@@ -325,18 +355,24 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
         }
         finally
         {
-            _gate.Release();
+            if (gateAcquired)
+            {
+                _gate.Release();
+            }
+
+            ReleaseGateRef();
         }
     }
 
     public ConfigSummary? GetSummary()
     {
-        TunnelConfig? config = Volatile.Read(ref _current);
-        if (config is null)
+        LoadedConfigState? state = Volatile.Read(ref _state);
+        if (state is null)
         {
             return null;
         }
 
+        TunnelConfig config = state.Config;
         int routeCount;
         int enabledRouteCount;
         int identityCount;
@@ -365,12 +401,12 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
         }
 
         return new ConfigSummary(
-            config.Revision,
+            state.Revision,
             config.Role,
             config.InstanceId,
-            _currentSha256,
-            _loadedAtUtc,
-            _lastCommittedAtUtc,
+            state.Sha256,
+            state.LoadedAtUtc,
+            state.LastCommittedAtUtc,
             routeCount,
             enabledRouteCount,
             identityCount,
@@ -380,16 +416,37 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
-        _gate.Dispose();
-        if (_ownsJournal && _intentJournal is IDisposable disposableJournal)
+        ReleaseGateRef();
+    }
+
+    private void AcquireGateRef()
+    {
+        while (true)
         {
-            disposableJournal.Dispose();
+            int current = Volatile.Read(ref _gateRefCount);
+            ObjectDisposedException.ThrowIf(current <= 0 || Volatile.Read(ref _disposed) != 0, this);
+
+            if (Interlocked.CompareExchange(ref _gateRefCount, current + 1, current) == current)
+            {
+                return;
+            }
+        }
+    }
+
+    private void ReleaseGateRef()
+    {
+        if (Interlocked.Decrement(ref _gateRefCount) == 0)
+        {
+            _gate.Dispose();
+            if (_ownsJournal && _intentJournal is IDisposable disposableJournal)
+            {
+                disposableJournal.Dispose();
+            }
         }
     }
 
@@ -486,7 +543,8 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
             }
         }
 
-        if (TryLoadAndValidate(LkgFilePath, out _, out byte[]? lkgBytes))
+        (bool lkgValid, _, byte[]? lkgBytes) = await TryLoadAndValidateAsync(LkgFilePath, cancellationToken);
+        if (lkgValid)
         {
             await PersistenceFileHelper.WriteAtomicAsync(ConfigFilePath, lkgBytes!, cancellationToken);
         }
@@ -509,30 +567,28 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
         await PersistenceFileHelper.WriteAtomicAsync(LkgFilePath, activeBytes, cancellationToken);
     }
 
-    private bool TryLoadAndValidate(string path, out TunnelConfig? config, out byte[]? bytes)
+    private async Task<(bool Success, TunnelConfig? Config, byte[]? Bytes)> TryLoadAndValidateAsync(
+        string path,
+        CancellationToken cancellationToken)
     {
-        config = null;
-        bytes = null;
-
         if (!File.Exists(path))
         {
-            return false;
+            return (false, null, null);
         }
 
         try
         {
-            byte[] raw = File.ReadAllBytes(path);
-            if (!TryValidateBytes(raw, out config))
+            byte[] raw = await File.ReadAllBytesAsync(path, cancellationToken);
+            if (!TryValidateBytes(raw, out TunnelConfig? config))
             {
-                return false;
+                return (false, null, null);
             }
 
-            bytes = raw;
-            return true;
+            return (true, config, raw);
         }
         catch (IOException)
         {
-            return false;
+            return (false, null, null);
         }
     }
 
@@ -596,10 +652,14 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
 
     private void SetLoadedState(TunnelConfig config, byte[] configBytes)
     {
-        Volatile.Write(ref _current, config);
-        Volatile.Write(ref _currentRevision, config.Revision);
-        _currentSha256 = PersistenceFileHelper.ComputeSha256Hex(configBytes);
-        _loadedAtUtc = _clock.UtcNow;
+        Volatile.Write(
+            ref _state,
+            new LoadedConfigState(
+                config,
+                config.Revision,
+                PersistenceFileHelper.ComputeSha256Hex(configBytes),
+                _clock.UtcNow,
+                null));
     }
 
     private async Task TryWriteAuditAsync(

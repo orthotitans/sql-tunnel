@@ -189,6 +189,7 @@ public sealed class TunnelCertificateValidatorTests : IDisposable
 
         Assert.False(result.IsValid);
         Assert.Equal(ErrorCode.TlsValidationFailed, result.ErrorCode);
+        Assert.Equal(RevocationCheckOutcome.Revoked, result.RevocationOutcome);
         Assert.Contains("revoked", result.FailureReason, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -223,6 +224,7 @@ public sealed class TunnelCertificateValidatorTests : IDisposable
             TrustedRootCertificatesOverride: [_pki.RootCa]));
 
         Assert.False(unreachableResult.IsValid);
+        Assert.Equal(RevocationCheckOutcome.UnknownOrUnreachable, unreachableResult.RevocationOutcome);
 
         // 3. Injectable checker throwing exception fails closed.
         var throwingValidator = new TunnelCertificateValidator(
@@ -302,6 +304,65 @@ public sealed class TunnelCertificateValidatorTests : IDisposable
             TrustedRootCertificatesOverride: [_pki.RootCa]));
 
         Assert.False(wrongIp.IsValid);
+    }
+
+    [Fact]
+    public void WildcardSan_RejectsTopLevelDomainWildcard_MatchesSingleSubdomainLabelOnly()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var clock = new FakeClock(now);
+        var revocationChecker = new CrlCertificateRevocationChecker(_pki.CrlDer, clock);
+        var validator = new TunnelCertificateValidator(clock, revocationChecker: revocationChecker);
+        var trust = new TrustConfig([_pki.RootCaFingerprintSha256], RevocationModeSetting.Online);
+
+        using X509Certificate2 tldWildcardCert = CreateServerLeafWithDnsSan(
+            "CN=tld-wildcard",
+            "*.com",
+            _pki.RootCa,
+            now.AddDays(-1),
+            now.AddYears(1));
+
+        Assert.False(validator.Validate(new CertificateValidationRequest(
+            tldWildcardCert,
+            CertificateValidationRole.Server,
+            trust,
+            ExpectedServerName: "evil.com",
+            TrustedRootCertificatesOverride: [_pki.RootCa])).IsValid);
+
+        Assert.False(validator.Validate(new CertificateValidationRequest(
+            tldWildcardCert,
+            CertificateValidationRole.Server,
+            trust,
+            ExpectedServerName: "sub.evil.com",
+            TrustedRootCertificatesOverride: [_pki.RootCa])).IsValid);
+
+        using X509Certificate2 multiLabelWildcardCert = CreateServerLeafWithDnsSan(
+            "CN=domain-wildcard",
+            "*.internal.example",
+            _pki.RootCa,
+            now.AddDays(-1),
+            now.AddYears(1));
+
+        Assert.True(validator.Validate(new CertificateValidationRequest(
+            multiLabelWildcardCert,
+            CertificateValidationRole.Server,
+            trust,
+            ExpectedServerName: "gw.internal.example",
+            TrustedRootCertificatesOverride: [_pki.RootCa])).IsValid);
+
+        Assert.False(validator.Validate(new CertificateValidationRequest(
+            multiLabelWildcardCert,
+            CertificateValidationRole.Server,
+            trust,
+            ExpectedServerName: "internal.example",
+            TrustedRootCertificatesOverride: [_pki.RootCa])).IsValid);
+
+        Assert.False(validator.Validate(new CertificateValidationRequest(
+            multiLabelWildcardCert,
+            CertificateValidationRole.Server,
+            trust,
+            ExpectedServerName: "a.b.internal.example",
+            TrustedRootCertificatesOverride: [_pki.RootCa])).IsValid);
     }
 
     [Fact]
@@ -455,6 +516,33 @@ public sealed class TunnelCertificateValidatorTests : IDisposable
         Span<byte> serial = stackalloc byte[16];
         RandomNumberGenerator.Fill(serial);
         serial[0] = 0x20;
+
+        using X509Certificate2 signed = request.Create(issuer, notBefore, notAfter, serial);
+        using X509Certificate2 withKey = signed.CopyWithPrivateKey(rsa);
+        return X509CertificateLoader.LoadPkcs12(withKey.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable);
+    }
+
+    private static X509Certificate2 CreateServerLeafWithDnsSan(
+        string subjectName,
+        string dnsSan,
+        X509Certificate2 issuer,
+        DateTimeOffset notBefore,
+        DateTimeOffset notAfter)
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest(subjectName, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, critical: true));
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([FakePkiFixture.ServerAuthOid], critical: false));
+        request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
+
+        var sanBuilder = new SubjectAlternativeNameBuilder();
+        sanBuilder.AddDnsName(dnsSan);
+        request.CertificateExtensions.Add(sanBuilder.Build());
+
+        Span<byte> serial = stackalloc byte[16];
+        RandomNumberGenerator.Fill(serial);
+        serial[0] = 0x21;
 
         using X509Certificate2 signed = request.Create(issuer, notBefore, notAfter, serial);
         using X509Certificate2 withKey = signed.CopyWithPrivateKey(rsa);

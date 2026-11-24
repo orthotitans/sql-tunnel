@@ -18,6 +18,13 @@ public sealed class IpCidrTests
         Assert.True(IpCidr.TryParse("::ffff:10.30.0.5/24", out IpCidr mapped));
         Assert.Equal("10.30.0.0/24", mapped.ToString());
         Assert.True(mapped.Contains(IPAddress.Parse("10.30.0.200")));
+
+        Assert.True(IpCidr.TryParse("fd00:10::1/64", out IpCidr v6));
+        Assert.Equal("fd00:10::/64", v6.ToString());
+        Assert.True(v6.Contains(IPAddress.Parse("fd00:10::abcd")));
+        Assert.False(v6.Contains(IPAddress.Parse("fd00:11::1")));
+        Assert.False(v6.Contains(IPAddress.Parse("10.20.1.99")));
+        Assert.False(v6.Contains(IPAddress.Parse("::ffff:10.20.1.99")));
     }
 
     [Fact]
