@@ -2,6 +2,8 @@ namespace SqlTunnel.Management.Hosting;
 
 using System.Net;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Authentication.Negotiate;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -15,6 +17,27 @@ using SqlTunnel.Core.Errors;
 using SqlTunnel.Management.Auth;
 using SqlTunnel.Management.Contracts;
 using SqlTunnel.Management.Endpoints;
+
+internal sealed class DefaultManagementSecurityConfigurer : IManagementSecurityConfigurer
+{
+    public void ConfigureServices(IServiceCollection services, ManagementHostOptions options)
+    {
+        if (options.EnableNegotiateAuthentication)
+        {
+            services.AddAuthentication(NegotiateDefaults.AuthenticationScheme)
+                .AddNegotiate();
+        }
+
+        services.AddAuthorization();
+    }
+
+    public void ConfigureMiddleware(IApplicationBuilder app, ManagementHostOptions options)
+    {
+        app.UseAuthentication();
+        app.UseMiddleware<ManagementSecurityMiddleware>(options);
+        app.UseAuthorization();
+    }
+}
 
 public static class ManagementServiceCollectionExtensions
 {
@@ -88,7 +111,7 @@ public static class ManagementHttpHost
             builder.WebHost.UseKestrel(kestrel =>
             {
                 kestrel.AddServerHeader = false;
-                kestrel.Limits.MaxRequestBodySize = ManagementHttpConstants.MaxRequestBodyBytes;
+                kestrel.Limits.MaxRequestBodySize = ManagementSecurityOptions.DefaultMaxRequestBodyBytes;
                 kestrel.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(NamedPipeConstants.ReadCommandDeadlineSeconds);
                 kestrel.Listen(bindIp, options.ManagementConfig.Port);
             });
@@ -97,9 +120,13 @@ public static class ManagementHttpHost
 
         builder.Services.ConfigureHttpJsonOptions(json =>
         {
-            json.SerializerOptions.PropertyNamingPolicy = TunnelJsonOptions.Default.PropertyNamingPolicy;
-            json.SerializerOptions.DefaultIgnoreCondition = TunnelJsonOptions.Default.DefaultIgnoreCondition;
-            json.SerializerOptions.UnmappedMemberHandling = TunnelJsonOptions.Default.UnmappedMemberHandling;
+            json.SerializerOptions.PropertyNamingPolicy = ManagementJsonOptions.Default.PropertyNamingPolicy;
+            json.SerializerOptions.DefaultIgnoreCondition = ManagementJsonOptions.Default.DefaultIgnoreCondition;
+            json.SerializerOptions.UnmappedMemberHandling = ManagementJsonOptions.Default.UnmappedMemberHandling;
+            foreach (JsonConverter converter in ManagementJsonOptions.Default.Converters)
+            {
+                json.SerializerOptions.Converters.Add(converter);
+            }
         });
 
         builder.Services.AddSingleton(options);
@@ -140,10 +167,13 @@ public static class ManagementHttpHost
                 return;
             }
 
-            Guid correlationId = httpContext.Items.TryGetValue(ManagementHttpConstants.CorrelationIdItemKey, out object? raw) && raw is Guid g
-                ? g
-                : Guid.NewGuid();
-            DefaultManagementSecurityMiddleware.ApplySecurityHeaders(httpContext.Response, correlationId);
+            Guid correlationId = httpContext.GetManagementCorrelationId();
+            if (correlationId == Guid.Empty)
+            {
+                correlationId = Guid.NewGuid();
+            }
+
+            ManagementSecurityMiddleware.ApplySecurityHeaders(httpContext.Response, correlationId);
 
             int status = httpContext.Response.StatusCode;
             ErrorCode code = status switch
@@ -165,7 +195,7 @@ public static class ManagementHttpHost
             }
 
             httpContext.Response.ContentType = "application/problem+json; charset=utf-8";
-            await JsonSerializer.SerializeAsync(httpContext.Response.Body, problem, TunnelJsonOptions.Default, httpContext.RequestAborted);
+            await JsonSerializer.SerializeAsync(httpContext.Response.Body, problem, ManagementJsonOptions.Default, httpContext.RequestAborted);
         });
 
         app.UseRouting();

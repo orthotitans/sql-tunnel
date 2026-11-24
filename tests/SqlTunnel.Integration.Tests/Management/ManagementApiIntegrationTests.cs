@@ -264,7 +264,7 @@ public sealed class ManagementApiIntegrationTests
             await AssertProblemResponseAsync(resp, HttpStatusCode.Conflict, ErrorCode.Conflict);
         }
 
-        // Protected route edit without X-Confirm-Production -> 409 CONFLICT
+        // Protected route edit without X-Confirm-Production -> 428 PRECONDITION_REQUIRED
         GatewayConfig protectedEdit = candidate with
         {
             Routes =
@@ -281,7 +281,7 @@ public sealed class ManagementApiIntegrationTests
         {
             req.Headers.TryAddWithoutValidation("If-Match", "\"1\"");
             using HttpResponseMessage resp = await harness.Client.SendAsync(req);
-            await AssertProblemResponseAsync(resp, HttpStatusCode.Conflict, ErrorCode.Conflict);
+            await AssertProblemResponseAsync(resp, (HttpStatusCode)428, ErrorCode.PreconditionRequired);
         }
 
         // Protected route edit WITH X-Confirm-Production: true -> 200 and new ETag "2"
@@ -561,6 +561,197 @@ public sealed class ManagementApiIntegrationTests
         }
     }
 
+    [Fact]
+    public async Task OpenApiDtos_SerializeRequiredNullablePropertiesExplicitlyAsNull()
+    {
+        var allP1 = new FeaturesConfig(
+            Drain: true,
+            ProfileImportExport: true,
+            SupportBundle: true,
+            AuditExport: true);
+        await using var harness = await ManagementTestHarness.CreateAsync(allP1);
+        string opCsrf = await harness.FetchCsrfTokenAsync(OperatorSid, OperatorRole);
+        string adminCsrf = await harness.FetchCsrfTokenAsync(AdminSid, AdminRole);
+
+        // 1. RoutePageDto & RouteSummaryDto: explicit nextCursor: null, lastCheckedAt: null, localEndpoint: null, lastErrorCode: null
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/routes", OperatorSid, OperatorRole))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            AssertExplicitNull(doc.RootElement, "nextCursor");
+
+            JsonElement disabledRoute = doc.RootElement
+                .GetProperty("items")
+                .EnumerateArray()
+                .Single(e => e.GetProperty("id").GetString() == "sql-disabled");
+            AssertExplicitNull(disabledRoute, "lastCheckedAt");
+            AssertExplicitNull(disabledRoute, "localEndpoint");
+            AssertExplicitNull(disabledRoute, "lastErrorCode");
+        }
+
+        // 2. SessionPageDto & SessionDto (including explicit identityId: null via ManagementJsonOptions)
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/sessions", OperatorSid, OperatorRole))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            AssertExplicitNull(doc.RootElement, "nextCursor");
+        }
+
+        var nullIdentitySessionPage = new SessionPageDto(
+            [new SessionDto(Guid.NewGuid(), Guid.NewGuid(), "sql-a", null, SessionState.Connecting, harness.Clock.UtcNow, 0, 0)],
+            null);
+        using (JsonDocument sessionDoc = JsonDocument.Parse(JsonSerializer.Serialize(nullIdentitySessionPage, ManagementJsonOptions.Default)))
+        {
+            AssertExplicitNull(sessionDoc.RootElement, "nextCursor");
+            AssertExplicitNull(sessionDoc.RootElement.GetProperty("items")[0], "identityId");
+        }
+
+        // 3. LogPageDto & LogEventDto: explicit nextCursor: null, errorCode: null (plus routeId/correlationId null)
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/logs", OperatorSid, OperatorRole))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            AssertExplicitNull(doc.RootElement, "nextCursor");
+            JsonElement evt4 = doc.RootElement.GetProperty("items")[0];
+            AssertExplicitNull(evt4, "errorCode");
+        }
+
+        var nullFieldsLogPage = new LogPageDto(
+            [new LogEventDto(harness.Clock.UtcNow, "EVT-NULL", LogSeverity.Info, "msg", null, null, null)],
+            null);
+        using (JsonDocument logDoc = JsonDocument.Parse(JsonSerializer.Serialize(nullFieldsLogPage, ManagementJsonOptions.Default)))
+        {
+            AssertExplicitNull(logDoc.RootElement, "nextCursor");
+            JsonElement logItem = logDoc.RootElement.GetProperty("items")[0];
+            AssertExplicitNull(logItem, "routeId");
+            AssertExplicitNull(logItem, "correlationId");
+            AssertExplicitNull(logItem, "errorCode");
+        }
+
+        // 4. CertificatePageDto: explicit nextCursor: null (and non-nullable optional fields omitted when null)
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/certificates", OperatorSid, OperatorRole))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            AssertExplicitNull(doc.RootElement, "nextCursor");
+        }
+
+        // 5. DiagnosticStageDto: explicit code: null
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/routes/sql-a/test", OperatorSid, OperatorRole, opCsrf))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            JsonElement stage0 = doc.RootElement.GetProperty("stages")[0];
+            AssertExplicitNull(stage0, "code");
+        }
+
+        // 6. ImportPreviewDto: explicit candidate: null when invalid
+        GatewayConfig invalidCandidate = ManagementTestHarness.CreateSampleGatewayConfig(allP1) with { InstanceId = "" };
+        string invalidJson = JsonSerializer.Serialize<TunnelConfig>(invalidCandidate, TunnelJsonOptions.Default);
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/profiles/import-preview", AdminSid, AdminRole, adminCsrf,
+            new StringContent(invalidJson, Encoding.UTF8, "application/json")))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            AssertExplicitNull(doc.RootElement, "candidate");
+        }
+    }
+
+    [Fact]
+    public async Task CorrelationId_IsPreservedAcrossMiddlewareDispatcherHeadersBodyAndAudit()
+    {
+        await using var harness = await ManagementTestHarness.CreateAsync();
+        string opCsrf = await harness.FetchCsrfTokenAsync(OperatorSid, OperatorRole);
+
+        // 200 OK DiagnosticDto: header correlationId == body.correlationId == auditEvent.CorrelationId
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/routes/sql-a/test", OperatorSid, OperatorRole, opCsrf))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            Guid headerCorr = Guid.Parse(resp.Headers.GetValues("X-Correlation-ID").Single());
+            DiagnosticDto? diag = JsonSerializer.Deserialize<DiagnosticDto>(await resp.Content.ReadAsStringAsync(), ManagementJsonOptions.Default);
+            Assert.NotNull(diag);
+            Assert.Equal(headerCorr, diag.CorrelationId);
+            Assert.Contains(harness.AuditSink.Events, e => e.Action == OperationIds.TestRoute && e.CorrelationId == headerCorr);
+        }
+
+        // 404 NOT_FOUND problem: header correlationId == problem.correlationId
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/routes/does-not-exist/test", OperatorSid, OperatorRole, opCsrf))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await AssertProblemResponseAsync(resp, HttpStatusCode.NotFound, ErrorCode.NotFound);
+        }
+    }
+
+    [Fact]
+    public async Task Dispatcher_InternalTimeout_MapsToInternalError_NotTargetTimeout()
+    {
+        var clock = new SqlTunnel.TestFixtures.FakeClock();
+        GatewayConfig cfg = ManagementTestHarness.CreateSampleGatewayConfig(FeaturesConfig.DefaultP0);
+        using var dispatcher = new SqlTunnel.Management.Endpoints.ManagementCommandDispatcher(
+            clock,
+            new SlowConfigStore(cfg),
+            new FakeConfigValidator(),
+            new FakePolicyStore(cfg),
+            new FakeRouteRegistry([]),
+            new FakeSessionRegistry([]),
+            new FakeCertificateInventory([]),
+            new FakeLogEventStore([]),
+            new FakeAuditSink(),
+            new TimeoutDiagnosticProbe(),
+            new FakeLifecycleController(clock, new FakeConfigStore(cfg), new FakeSessionRegistry([]), new FakeAuditSink(), new FakeLogEventStore([])),
+            new StubCsrfIssuer());
+
+        var caller = new AuthIdentity(OperatorSid, "DOMAIN\\op", ManagementRole.Operator, false);
+        ManagementCommandResponse response = await dispatcher.DispatchAsync(
+            new ManagementCommandRequest(1, OperationIds.TestRoute, new Dictionary<string, string> { ["id"] = "sql-a" }),
+            caller,
+            CancellationToken.None);
+
+        Assert.Equal(500, response.Status);
+        TunnelProblem problem = Assert.IsType<TunnelProblem>(response.Body);
+        Assert.Equal(ErrorCode.InternalError, problem.Code);
+    }
+
+    private static void AssertExplicitNull(JsonElement element, string propertyName)
+    {
+        Assert.True(element.TryGetProperty(propertyName, out JsonElement prop), $"Expected property '{propertyName}' to be present.");
+        Assert.Equal(JsonValueKind.Null, prop.ValueKind);
+    }
+
+    private sealed class SlowConfigStore(TunnelConfig cfg) : SqlTunnel.Core.Abstractions.IConfigStore
+    {
+        public string ConfigFilePath => "C:\\test\\settings.json";
+        public string DataRootPath => "C:\\test";
+        public TunnelConfig? Current => cfg;
+        public long CurrentRevision => cfg.Revision;
+        public Task<TunnelConfig> LoadInitialAsync(CancellationToken cancellationToken) => Task.FromResult(cfg);
+        public Task<ConfigCommitOutcome> CommitAsync(TunnelConfig candidate, long expectedRevision, string actorSid, bool confirmProduction, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class TimeoutDiagnosticProbe : SqlTunnel.Core.Abstractions.IDiagnosticProbe
+    {
+        public Task<DiagnosticResult> ProbeRouteAsync(string routeId, Guid correlationId, CancellationToken cancellationToken) =>
+            throw new OperationCanceledException("Simulated internal timeout.");
+    }
+
+    private sealed class StubCsrfIssuer : SqlTunnel.Management.Endpoints.ICsrfTokenIssuer
+    {
+        public string IssueToken(AuthIdentity caller) => "stub-csrf-token-value";
+        public bool ValidateToken(AuthIdentity caller, string? token) => true;
+    }
+
     internal static async Task<TunnelProblem> AssertProblemResponseAsync(
         HttpResponseMessage response,
         HttpStatusCode expectedStatus,
@@ -570,6 +761,7 @@ public sealed class ManagementApiIntegrationTests
         Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
         AssertSecurityHeaders(response);
 
+        Guid headerCorrelationId = Guid.Parse(response.Headers.GetValues("X-Correlation-ID").Single());
         string json = await response.Content.ReadAsStringAsync();
         TunnelProblem? problem = JsonSerializer.Deserialize<TunnelProblem>(json, TunnelJsonOptions.Default);
         Assert.NotNull(problem);
@@ -577,6 +769,7 @@ public sealed class ManagementApiIntegrationTests
         Assert.Equal((int)expectedStatus, problem.Status);
         Assert.Equal(expectedCode, problem.Code);
         Assert.NotEqual(Guid.Empty, problem.CorrelationId);
+        Assert.Equal(headerCorrelationId, problem.CorrelationId);
         Assert.False(string.IsNullOrWhiteSpace(problem.Title));
         return problem;
     }

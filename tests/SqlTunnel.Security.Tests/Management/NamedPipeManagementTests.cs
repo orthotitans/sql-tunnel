@@ -312,6 +312,129 @@ public sealed class NamedPipeManagementTests
         Assert.Equal(1, dispatcher.CallCount);
     }
 
+    [Fact]
+    public async Task Server_StalledPipeClientWriteTimeout_DoesNotKillWorkerLoop()
+    {
+        string instanceId = $"test-stall-{Guid.NewGuid():N}"[..28];
+        var firstDispatched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dispatcher = new StalledFirstCallDispatcher(firstDispatched);
+        IWindowsRoleResolver resolver = CreateCurrentWindowsPortableResolver();
+
+        string sid = OperatingSystem.IsWindows()
+            ? WindowsIdentity.GetCurrent().User!.Value
+            : "S-1-5-21-1000-2000-3000-1001";
+
+        NamedPipeServerOptions options = new()
+        {
+            Role = TunnelRole.Gateway,
+            InstanceId = instanceId,
+            AdminGroup = sid,
+            OperatorGroup = sid,
+            PortableMode = true,
+            PortableOwnerSid = sid,
+            MaxConcurrentInstances = 1,
+            ReadDeadline = TimeSpan.FromMilliseconds(200),
+            MutationOrProbeDeadline = TimeSpan.FromSeconds(5)
+        };
+
+        await using NamedPipeManagementServer server = new(options, resolver, dispatcher);
+        await server.StartAsync();
+
+        // 1. Connect a client that sends a request whose >64 KiB response blocks WriteAsync, and NEVER reads the response.
+        await using (NamedPipeClientStream stalledClient = new(".", server.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous))
+        {
+            await stalledClient.ConnectAsync(5000);
+            byte[] reqBytes = NamedPipeFraming.SerializeRequest(new NamedPipeRequestDto(
+                NamedPipeConstants.ProtocolVersion,
+                OperationIds.GetStatus));
+            await NamedPipeFraming.WriteFrameAsync(stalledClient, reqBytes, NamedPipeConstants.MaxRequestBytes, CancellationToken.None);
+
+            await firstDispatched.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // Allow the 200ms write deadline to expire while the client refuses to drain the pipe.
+            await Task.Delay(500);
+        }
+
+        // 2. The single worker instance must still be alive to serve subsequent requests.
+        NamedPipeManagementClient healthyClient = new(
+            TunnelRole.Gateway,
+            instanceId,
+            requireCurrentUserServer: OperatingSystem.IsWindows(),
+            readDeadline: TimeSpan.FromSeconds(5));
+
+        NamedPipeResponseDto response = await healthyClient.SendAsync(new NamedPipeRequestDto(
+            NamedPipeConstants.ProtocolVersion,
+            OperationIds.GetStatus));
+
+        Assert.Equal(200, response.Status);
+        Assert.Equal(2, dispatcher.CallCount);
+    }
+
+    [Fact]
+    public async Task Server_StopAsync_WithCancelledWaitToken_StillDisposesPipes()
+    {
+        string instanceId = $"test-stop-{Guid.NewGuid():N}"[..28];
+        RecordingDispatcher dispatcher = new();
+        IWindowsRoleResolver resolver = CreateCurrentWindowsPortableResolver();
+
+        NamedPipeManagementServer server = CreateServer(instanceId, resolver, dispatcher, portableMode: true);
+        await server.StartAsync();
+
+        using CancellationTokenSource preCancelled = new();
+        await preCancelled.CancelAsync();
+
+        try
+        {
+            await server.StopAsync(preCancelled.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected when WaitAsync observes an already-cancelled token.
+        }
+
+        // Pipe handles must be disposed even when WaitAsync timed out / was cancelled.
+        using NamedPipeClientStream probe = new(".", server.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await Assert.ThrowsAnyAsync<Exception>(() => probe.ConnectAsync(150));
+    }
+
+    [Fact]
+    public void OperationAuthorizationCatalog_CoversAll17OperationsAndConsistentPolicies()
+    {
+        string[] expectedOps =
+        [
+            OperationIds.GetStatus,
+            OperationIds.GetCsrf,
+            OperationIds.GetConfigSummary,
+            OperationIds.GetConfig,
+            OperationIds.PutConfig,
+            OperationIds.ValidateConfig,
+            OperationIds.ListRoutes,
+            OperationIds.TestRoute,
+            OperationIds.DrainRoute,
+            OperationIds.ListSessions,
+            OperationIds.TerminateSession,
+            OperationIds.ListCertificates,
+            OperationIds.ListLogs,
+            OperationIds.PreviewImport,
+            OperationIds.ExportProfiles,
+            OperationIds.ExportSupport,
+            OperationIds.ExportAudit
+        ];
+
+        Assert.Equal(expectedOps.Length, OperationAuthorizationCatalog.All.Count);
+        foreach (string op in expectedOps)
+        {
+            Assert.True(OperationAuthorizationCatalog.TryGetPolicy(op, out OperationPolicy? policy));
+            Assert.NotNull(policy);
+        }
+
+        Assert.True(OperationAuthorizationCatalog.GetPolicy(OperationIds.ValidateConfig).IsMutationOrProbe);
+        Assert.True(OperationAuthorizationCatalog.GetPolicy(OperationIds.PreviewImport).IsMutationOrProbe);
+        Assert.Equal(ManagementFeatureNames.ProfileImportExport, OperationAuthorizationCatalog.GetPolicy(OperationIds.PreviewImport).RequiredFeature);
+        Assert.Equal(ManagementFeatureNames.Drain, OperationAuthorizationCatalog.GetPolicy(OperationIds.DrainRoute).RequiredFeature);
+        Assert.Equal(ManagementFeatureNames.SupportBundle, OperationAuthorizationCatalog.GetPolicy(OperationIds.ExportSupport).RequiredFeature);
+        Assert.Equal(ManagementFeatureNames.AuditExport, OperationAuthorizationCatalog.GetPolicy(OperationIds.ExportAudit).RequiredFeature);
+    }
+
     private static NamedPipeManagementServer CreateServer(
         string instanceId,
         IWindowsRoleResolver resolver,
@@ -401,5 +524,37 @@ public sealed class NamedPipeManagementTests
         public RoleResolutionResult Resolve(System.Security.Claims.ClaimsPrincipal? principal) => result;
 
         public RoleResolutionResult ResolveCurrentWindowsIdentity() => result;
+    }
+
+    private sealed class StalledFirstCallDispatcher(TaskCompletionSource firstDispatched) : IManagementCommandDispatcher
+    {
+        private int _calls;
+
+        public int CallCount => Volatile.Read(ref _calls);
+
+        public Task<ManagementCommandResponse> DispatchAsync(
+            ManagementCommandRequest request,
+            AuthIdentity caller,
+            CancellationToken cancellationToken)
+        {
+            int count = Interlocked.Increment(ref _calls);
+            if (count == 1)
+            {
+                firstDispatched.TrySetResult();
+                // Exceed the 64 KiB outbound pipe buffer while staying under the 1 MiB response limit.
+                string largePayload = new('y', 256 * 1024);
+                return Task.FromResult(new ManagementCommandResponse(
+                    200,
+                    new { ok = true, padding = largePayload },
+                    null,
+                    Guid.NewGuid()));
+            }
+
+            return Task.FromResult(new ManagementCommandResponse(
+                200,
+                new { ok = true, operation = request.Operation },
+                null,
+                Guid.NewGuid()));
+        }
     }
 }

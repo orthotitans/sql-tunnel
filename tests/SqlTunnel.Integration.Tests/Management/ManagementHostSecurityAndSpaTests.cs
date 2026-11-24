@@ -258,4 +258,39 @@ public sealed class ManagementHostSecurityAndSpaTests
             await app.StopAsync();
         }
     }
+
+    [Fact]
+    public async Task ProductionHttpPipeline_EnforcesWriteRateLimit_SecFetchSite_AndPayloadTooLargeProblem()
+    {
+        await using var harness = await ManagementTestHarness.CreateAsync();
+        string adminCsrf = await harness.FetchCsrfTokenAsync(AdminSid, AdminRole);
+
+        // 1. Cross-site Sec-Fetch-Site rejected with 403 ORIGIN_DENIED
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/routes/sql-a/test", AdminSid, AdminRole, adminCsrf))
+        {
+            req.Headers.Add("Sec-Fetch-Site", "cross-site");
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await ManagementApiIntegrationTests.AssertProblemResponseAsync(resp, HttpStatusCode.Forbidden, ErrorCode.OriginDenied);
+        }
+
+        // 2. 10 writes succeed, 11th write in 60s window returns 429 RATE_LIMITED with Retry-After
+        for (int i = 0; i < 10; i++)
+        {
+            using HttpRequestMessage req = harness.CreateAuthorizedRequest(
+                HttpMethod.Post, "/api/v1/config/validate", AdminSid, AdminRole, adminCsrf,
+                new StringContent("{}", Encoding.UTF8, "application/json"));
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        }
+
+        using (HttpRequestMessage rateLimitedReq = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/config/validate", AdminSid, AdminRole, adminCsrf,
+            new StringContent("{}", Encoding.UTF8, "application/json")))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(rateLimitedReq);
+            await ManagementApiIntegrationTests.AssertProblemResponseAsync(resp, HttpStatusCode.TooManyRequests, ErrorCode.RateLimited);
+            Assert.True(resp.Headers.Contains("Retry-After"));
+        }
+    }
 }

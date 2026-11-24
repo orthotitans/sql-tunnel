@@ -11,7 +11,9 @@ using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
+using SqlTunnel.Management.Auth;
 using SqlTunnel.Management.Contracts;
+using SqlTunnel.Management.Hosting;
 
 public sealed partial class ManagementCommandDispatcher : IManagementCommandDispatcher, IDisposable
 {
@@ -75,7 +77,7 @@ public sealed partial class ManagementCommandDispatcher : IManagementCommandDisp
         AuthIdentity caller,
         CancellationToken cancellationToken)
     {
-        Guid correlationId = Guid.NewGuid();
+        Guid correlationId = ManagementCorrelationContext.CurrentOrNew();
 
         if (request is null)
         {
@@ -96,7 +98,7 @@ public sealed partial class ManagementCommandDispatcher : IManagementCommandDisp
         }
 
         if (string.IsNullOrWhiteSpace(request.Operation) ||
-            !ManagementOperationCatalog.TryGet(request.Operation, out ManagementOperationSpec? spec) ||
+            !OperationAuthorizationCatalog.TryGetPolicy(request.Operation, out OperationPolicy? spec) ||
             spec is null)
         {
             return ProblemResponse(
@@ -105,7 +107,7 @@ public sealed partial class ManagementCommandDispatcher : IManagementCommandDisp
                 $"Unknown management operation '{request.Operation}'.");
         }
 
-        if (!IsAuthorized(caller.Role, spec.RequiredRole))
+        if (!OperationAuthorizationCatalog.IsAuthorizedForRole(caller.Role, spec.RequiredRole))
         {
             return ProblemResponse(
                 ErrorCode.AccessDenied,
@@ -160,7 +162,7 @@ public sealed partial class ManagementCommandDispatcher : IManagementCommandDisp
         }
         catch (OperationCanceledException)
         {
-            return ProblemResponse(ErrorCode.TargetTimeout, correlationId, "Management operation timed out.");
+            return ProblemResponse(ErrorCode.InternalError, correlationId, "Management operation timed out.");
         }
         catch (Exception ex)
         {
@@ -294,7 +296,7 @@ public sealed partial class ManagementCommandDispatcher : IManagementCommandDisp
                 !request.ConfirmProduction)
             {
                 return ProblemResponse(
-                    ErrorCode.Conflict,
+                    ErrorCode.PreconditionRequired,
                     correlationId,
                     "Explicit production confirmation is required when modifying protected routes.");
             }
@@ -1251,9 +1253,6 @@ public sealed partial class ManagementCommandDispatcher : IManagementCommandDisp
                 : null;
         }
     }
-
-    private static bool IsAuthorized(ManagementRole callerRole, ManagementRole requiredRole) =>
-        callerRole == ManagementRole.Admin || callerRole == requiredRole;
 
     private static bool TouchesProtectedRoute(TunnelConfig current, TunnelConfig candidate)
     {
