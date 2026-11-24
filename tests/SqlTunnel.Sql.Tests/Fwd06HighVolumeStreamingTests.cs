@@ -3,7 +3,9 @@ namespace SqlTunnel.Sql.Tests;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
+using SqlTunnel.Core.Protocol;
 using SqlTunnel.Sql.Tests.Harness;
 using Xunit;
 using Xunit.Abstractions;
@@ -12,17 +14,23 @@ using Xunit.Abstractions;
 [Trait("Requirement", "SQL-04")]
 public sealed class Fwd06HighVolumeStreamingTests(ITestOutputHelper output)
 {
+    public const string Full1GiBEnvVar = "SQLTUNNEL_FULL_1GIB";
+    private const long DefaultLabStreamBytes = 128L * 1024 * 1024 + 1337;
+    private const long Full1GiBStreamBytes = 1024L * 1024 * 1024;
+
     [Fact]
-    public async Task Fwd06_HighVolumeStreaming_128MiB_PreservesSha256IntegrityWithBoundedWorkingSet()
+    public async Task Fwd06_Sql04_T01_HighVolumeStreaming_PreservesSha256IntegrityWithBoundedWorkingSet()
     {
-        // >= 128 MiB non-aligned size end-to-end through full mTLS + STG1 + 32 KiB BoundedDuplexRelay
-        const long streamBytes = 128L * 1024 * 1024 + 1337;
+        bool full1GiB = IsFull1GiBEnabled();
+        long streamBytes = full1GiB ? Full1GiBStreamBytes : DefaultLabStreamBytes;
         StreamingQualificationResult result = await RunHighVolumeStreamingQualificationAsync(streamBytes);
 
         Assert.Equal(streamBytes, result.BytesUploaded);
         Assert.Equal(streamBytes, result.BytesDownloaded);
         Assert.Equal(result.UploadExpectedSha256, result.UploadServerSha256);
         Assert.Equal(result.DownloadExpectedSha256, result.DownloadClientSha256);
+        Assert.True(result.NegotiatedTlsProtocol is SslProtocols.Tls12 or SslProtocols.Tls13);
+        Assert.Equal(Stg1Constants.DirectTlsAlpn, result.NegotiatedAlpn);
 
         // Verify working set stays bounded << 250 MiB (zero unbounded buffering!)
         const long maxAllowedWorkingSetBytes = 250L * 1024 * 1024;
@@ -31,8 +39,10 @@ public sealed class Fwd06HighVolumeStreamingTests(ITestOutputHelper output)
             $"Peak process working set {result.PeakWorkingSetBytes / (1024.0 * 1024.0):F1} MiB exceeded 250 MiB limit.");
 
         output.WriteLine(
-            $"FWD-06 128 MiB streaming verified: Up={result.BytesUploaded} B (SHA256={result.UploadServerSha256[..16]}...), " +
-            $"Down={result.BytesDownloaded} B (SHA256={result.DownloadClientSha256[..16]}...), " +
+            $"FWD-06/SQL-04-T01 high-volume mTLS+STG1 streaming verified ({Full1GiBEnvVar}={full1GiB}): " +
+            $"ExactBytesUp={result.BytesUploaded} B (SHA256={result.UploadServerSha256[..16]}...), " +
+            $"ExactBytesDown={result.BytesDownloaded} B (SHA256={result.DownloadClientSha256[..16]}...), " +
+            $"TLS={result.NegotiatedTlsProtocol}, ALPN={result.NegotiatedAlpn}, " +
             $"PeakWorkingSet={result.PeakWorkingSetBytes / (1024.0 * 1024.0):F1} MiB, " +
             $"ManagedHeapDelta={(result.ManagedMemoryAfterBytes - result.ManagedMemoryBeforeBytes) / (1024.0 * 1024.0):F2} MiB.");
     }
@@ -248,7 +258,16 @@ public sealed class Fwd06HighVolumeStreamingTests(ITestOutputHelper output)
             actualDownSha,
             peakWorkingSet,
             managedBefore,
-            managedAfter);
+            managedAfter,
+            harness.LastNegotiatedTlsProtocol,
+            harness.LastNegotiatedAlpn);
+    }
+
+    private static bool IsFull1GiBEnabled()
+    {
+        string? raw = Environment.GetEnvironmentVariable(Full1GiBEnvVar);
+        return string.Equals(raw?.Trim(), "1", StringComparison.Ordinal) ||
+               string.Equals(raw?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
     }
 
     public sealed record StreamingQualificationResult(
@@ -260,5 +279,7 @@ public sealed class Fwd06HighVolumeStreamingTests(ITestOutputHelper output)
         string DownloadClientSha256,
         long PeakWorkingSetBytes,
         long ManagedMemoryBeforeBytes,
-        long ManagedMemoryAfterBytes);
+        long ManagedMemoryAfterBytes,
+        SslProtocols? NegotiatedTlsProtocol,
+        string? NegotiatedAlpn);
 }
