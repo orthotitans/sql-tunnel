@@ -5,12 +5,15 @@ using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Primitives;
 using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Management.Contracts;
+using SqlTunnel.Management.Endpoints;
+using SqlTunnel.Management.Hosting;
 
 public sealed record ManagementSecurityOptions
 {
@@ -143,11 +146,13 @@ public sealed class ManagementSecurityMiddleware
 
     public const string CsrfHeaderName = "X-CSRF-Token";
     public const string CorrelationIdHeaderName = "X-Correlation-Id";
+    public const string ConfirmProductionHeaderName = "X-Confirm-Production";
 
     private readonly RequestDelegate _next;
     private readonly ManagementSecurityOptions _options;
-    private readonly IWindowsRoleResolver _roleResolver;
-    private readonly CsrfTokenService _csrfTokenService;
+    private readonly Func<HttpContext, AuthIdentity?> _resolveIdentity;
+    private readonly Func<string?, AuthIdentity, bool> _validateCsrf;
+    private readonly bool _emitNegotiateChallenge;
     private readonly SlidingWindowWriteRateLimiter _writeRateLimiter;
     private readonly string _expectedHost;
     private readonly string _expectedOrigin;
@@ -158,22 +163,88 @@ public sealed class ManagementSecurityMiddleware
         IWindowsRoleResolver roleResolver,
         CsrfTokenService csrfTokenService,
         IClock? clock = null)
+        : this(
+            next,
+            options ?? throw new ArgumentNullException(nameof(options)),
+            CreateRoleIdentityResolver(roleResolver),
+            CreateCsrfValidator(csrfTokenService),
+            emitNegotiateChallenge: true,
+            clock)
+    {
+    }
+
+    [ActivatorUtilitiesConstructor]
+    public ManagementSecurityMiddleware(
+        RequestDelegate next,
+        ManagementHostOptions hostOptions,
+        IManagementIdentityResolver identityResolver,
+        ICsrfTokenIssuer csrfTokenIssuer,
+        IClock? clock = null)
+        : this(
+            next,
+            ManagementSecurityOptions.FromConfig(
+                (hostOptions ?? throw new ArgumentNullException(nameof(hostOptions))).ManagementConfig,
+                useHttps: false,
+                allowNullRemoteIpForTests: hostOptions.UseTestServer),
+            CreateHostIdentityResolver(identityResolver, hostOptions.ManagementConfig),
+            CreateIssuerValidator(csrfTokenIssuer),
+            emitNegotiateChallenge: hostOptions.EnableNegotiateAuthentication,
+            clock)
+    {
+    }
+
+    private ManagementSecurityMiddleware(
+        RequestDelegate next,
+        ManagementSecurityOptions options,
+        Func<HttpContext, AuthIdentity?> resolveIdentity,
+        Func<string?, AuthIdentity, bool> validateCsrf,
+        bool emitNegotiateChallenge,
+        IClock? clock)
     {
         ArgumentNullException.ThrowIfNull(next);
         ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(roleResolver);
-        ArgumentNullException.ThrowIfNull(csrfTokenService);
 
         _next = next;
         _options = options;
-        _roleResolver = roleResolver;
-        _csrfTokenService = csrfTokenService;
+        _resolveIdentity = resolveIdentity;
+        _validateCsrf = validateCsrf;
+        _emitNegotiateChallenge = emitNegotiateChallenge;
         _expectedHost = options.GetExpectedHostHeader();
         _expectedOrigin = options.GetExpectedOriginHeader();
         _writeRateLimiter = new SlidingWindowWriteRateLimiter(
             clock ?? SystemClock.Instance,
             options.MaxMutatingRequestsPerMinute,
             options.RateLimitWindow);
+    }
+
+    private static Func<HttpContext, AuthIdentity?> CreateRoleIdentityResolver(IWindowsRoleResolver roleResolver)
+    {
+        ArgumentNullException.ThrowIfNull(roleResolver);
+        return context =>
+        {
+            RoleResolutionResult resolution = roleResolver.Resolve(context.User);
+            return resolution.IsAuthorized ? resolution.Identity : null;
+        };
+    }
+
+    private static Func<HttpContext, AuthIdentity?> CreateHostIdentityResolver(
+        IManagementIdentityResolver identityResolver,
+        ManagementConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(identityResolver);
+        return context => identityResolver.ResolveCaller(context, config);
+    }
+
+    private static Func<string?, AuthIdentity, bool> CreateCsrfValidator(CsrfTokenService csrfTokenService)
+    {
+        ArgumentNullException.ThrowIfNull(csrfTokenService);
+        return (token, identity) => csrfTokenService.ValidateToken(token, identity.ActorSid).IsValid;
+    }
+
+    private static Func<string?, AuthIdentity, bool> CreateIssuerValidator(ICsrfTokenIssuer csrfTokenIssuer)
+    {
+        ArgumentNullException.ThrowIfNull(csrfTokenIssuer);
+        return (token, identity) => csrfTokenIssuer.ValidateToken(identity, token);
     }
 
     public async Task InvokeAsync(HttpContext context)
@@ -212,7 +283,7 @@ public sealed class ManagementSecurityMiddleware
 
         if (context.User?.Identity?.IsAuthenticated != true)
         {
-            if (!context.Response.Headers.ContainsKey("WWW-Authenticate"))
+            if (_emitNegotiateChallenge && !context.Response.Headers.ContainsKey("WWW-Authenticate"))
             {
                 context.Response.Headers["WWW-Authenticate"] = "Negotiate";
             }
@@ -225,8 +296,8 @@ public sealed class ManagementSecurityMiddleware
             return;
         }
 
-        RoleResolutionResult resolution = _roleResolver.Resolve(context.User);
-        if (!resolution.IsAuthorized || resolution.Identity is null)
+        AuthIdentity? identity = _resolveIdentity(context);
+        if (identity is null)
         {
             await WriteProblemAsync(
                 context,
@@ -239,11 +310,11 @@ public sealed class ManagementSecurityMiddleware
             return;
         }
 
-        context.Items[ManagementHttpContextExtensions.IdentityItemKey] = resolution.Identity;
+        context.Items[ManagementHttpContextExtensions.IdentityItemKey] = identity;
 
         RequiredRoleAttribute? requiredRole = context.GetEndpoint()?.Metadata.GetMetadata<RequiredRoleAttribute>();
         if (requiredRole is not null &&
-            !OperationAuthorizationCatalog.IsAuthorizedForRole(resolution.Identity.Role, requiredRole.Role))
+            !OperationAuthorizationCatalog.IsAuthorizedForRole(identity.Role, requiredRole.Role))
         {
             await WriteProblemAsync(
                 context,
@@ -271,7 +342,7 @@ public sealed class ManagementSecurityMiddleware
                 return;
             }
 
-            if (!ValidateCsrfHeader(context.Request.Headers, resolution.Identity.ActorSid))
+            if (!ValidateCsrfHeader(context.Request.Headers, identity))
             {
                 await WriteProblemAsync(
                     context,
@@ -409,7 +480,7 @@ public sealed class ManagementSecurityMiddleware
         return true;
     }
 
-    private bool ValidateCsrfHeader(IHeaderDictionary headers, string actorSid)
+    private bool ValidateCsrfHeader(IHeaderDictionary headers, AuthIdentity identity)
     {
         if (!headers.TryGetValue(CsrfHeaderName, out StringValues csrfValues) ||
             csrfValues.Count != 1)
@@ -417,8 +488,7 @@ public sealed class ManagementSecurityMiddleware
             return false;
         }
 
-        CsrfValidationResult result = _csrfTokenService.ValidateToken(csrfValues[0], actorSid);
-        return result.IsValid;
+        return _validateCsrf(csrfValues[0], identity);
     }
 
     private bool IsPayloadTooLarge(long? contentLength) =>
@@ -429,7 +499,7 @@ public sealed class ManagementSecurityMiddleware
         !HttpMethods.IsHead(method) &&
         !HttpMethods.IsOptions(method);
 
-    private static void ApplySecurityHeaders(HttpResponse response, Guid correlationId)
+    internal static void ApplySecurityHeaders(HttpResponse response, Guid correlationId)
     {
         List<string>? corsHeadersToRemove = null;
         foreach (string headerName in response.Headers.Keys)
@@ -459,15 +529,26 @@ public sealed class ManagementSecurityMiddleware
 
     private Task WritePayloadTooLargeAsync(HttpContext context, Guid correlationId, CancellationToken cancellationToken)
     {
-        TunnelProblem problem = new(
-            "urn:sqltunnel:error:PAYLOAD_TOO_LARGE",
-            "Payload too large",
-            StatusCodes.Status413PayloadTooLarge,
-            $"PAYLOAD_TOO_LARGE: Request body exceeds maximum size of {_options.MaxRequestBodyBytes} bytes.",
+        TunnelProblem problem = ErrorCatalog.ToProblem(
             ErrorCode.InvalidRequest,
-            correlationId);
+            correlationId,
+            $"PAYLOAD_TOO_LARGE: Request body exceeds maximum size of {_options.MaxRequestBodyBytes} bytes.") with
+        {
+            Status = StatusCodes.Status413PayloadTooLarge
+        };
 
         return WriteProblemAsync(context, correlationId, problem, cancellationToken);
+    }
+
+    internal static Task WriteProblemAsync(HttpContext context, TunnelProblem problem)
+    {
+        Guid correlationId = context.GetManagementCorrelationId();
+        if (correlationId == Guid.Empty)
+        {
+            correlationId = problem.CorrelationId;
+        }
+
+        return WriteProblemAsync(context, correlationId, problem, context.RequestAborted);
     }
 
     private static async Task WriteProblemAsync(
@@ -480,7 +561,7 @@ public sealed class ManagementSecurityMiddleware
         context.Response.StatusCode = problem.Status;
         context.Response.ContentType = "application/problem+json; charset=utf-8";
 
-        string json = JsonSerializer.Serialize(problem, TunnelJsonOptions.Default);
+        string json = JsonSerializer.Serialize(problem, ManagementJsonOptions.Default);
         await context.Response.WriteAsync(json, cancellationToken);
     }
 

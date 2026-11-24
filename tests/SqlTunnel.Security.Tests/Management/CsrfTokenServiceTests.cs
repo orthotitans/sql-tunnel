@@ -59,13 +59,37 @@ public sealed class CsrfTokenServiceTests
         CsrfTokenService service = new(clock);
 
         string token = service.IssueToken(AliceSid);
-        char flipped = token[^1] == 'A' ? 'B' : 'A';
+        // Flip the final character while keeping Base64Url trailing bits valid ('A' and 'E' both have low 2 bits == 0).
+        char flipped = token[^1] == 'A' ? 'E' : 'A';
         string tampered = $"{token[..^1]}{flipped}";
 
         CsrfValidationResult result = service.ValidateToken(tampered, AliceSid);
 
         Assert.False(result.IsValid);
         Assert.Equal(CsrfFailureReason.InvalidSignatureOrIdentity, result.FailureReason);
+    }
+
+    [Fact]
+    public void ValidateToken_NonZeroBase64UrlTrailingBitsOrInvalidChars_IsRejectedWithoutThrowing()
+    {
+        FakeClock clock = new();
+        CsrfTokenService service = new(clock);
+
+        string token = service.IssueToken(AliceSid);
+        int dotIndex = token.IndexOf('.', StringComparison.Ordinal);
+        string payloadPart = token[..dotIndex];
+        string tagPart = token[(dotIndex + 1)..];
+
+        // 'B' has low 2 bits == 01, which causes Base64Url.TryDecodeFromChars to throw FormatException for a 32-byte tag.
+        string nonZeroTrailingBitsTag = $"{tagPart[..^1]}B";
+        CsrfValidationResult trailingResult = service.ValidateToken($"{payloadPart}.{nonZeroTrailingBitsTag}", AliceSid);
+        Assert.False(trailingResult.IsValid);
+        Assert.Equal(CsrfFailureReason.Malformed, trailingResult.FailureReason);
+
+        string invalidCharTag = $"{tagPart[..^1]}!";
+        CsrfValidationResult invalidCharResult = service.ValidateToken($"{payloadPart}.{invalidCharTag}", AliceSid);
+        Assert.False(invalidCharResult.IsValid);
+        Assert.Equal(CsrfFailureReason.Malformed, invalidCharResult.FailureReason);
     }
 
     [Theory]

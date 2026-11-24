@@ -8,6 +8,7 @@ using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Management.Auth;
 using SqlTunnel.Management.Contracts;
+using SqlTunnel.Management.Hosting;
 
 public sealed record NamedPipeServerOptions
 {
@@ -151,18 +152,23 @@ public sealed class NamedPipeManagementServer : IAsyncDisposable
             _workerTasks.Clear();
         }
 
-        if (cts is not null)
+        try
         {
-            await cts.CancelAsync();
-            cts.Dispose();
-        }
+            if (cts is not null)
+            {
+                await cts.CancelAsync();
+            }
 
-        if (tasksToAwait.Length > 0)
+            if (tasksToAwait.Length > 0)
+            {
+                await Task.WhenAll(tasksToAwait).WaitAsync(cancellationToken);
+            }
+        }
+        finally
         {
-            await Task.WhenAll(tasksToAwait).WaitAsync(cancellationToken);
+            cts?.Dispose();
+            DisposePipes();
         }
-
-        DisposePipes();
     }
 
     public async ValueTask DisposeAsync()
@@ -187,12 +193,22 @@ public sealed class NamedPipeManagementServer : IAsyncDisposable
 
     private void DisposePipes()
     {
-        foreach (NamedPipeServerStream pipe in _pipes)
+        NamedPipeServerStream[] pipesToDispose;
+        lock (_lifecycleLock)
+        {
+            if (_pipes.Count == 0)
+            {
+                return;
+            }
+
+            pipesToDispose = [.. _pipes];
+            _pipes.Clear();
+        }
+
+        foreach (NamedPipeServerStream pipe in pipesToDispose)
         {
             pipe.Dispose();
         }
-
-        _pipes.Clear();
     }
 
     private async Task AcceptLoopAsync(NamedPipeServerStream pipe, CancellationToken stoppingToken)
@@ -246,169 +262,180 @@ public sealed class NamedPipeManagementServer : IAsyncDisposable
     {
         Guid correlationId = Guid.NewGuid();
 
-        if (!WindowsNamedPipeFactory.IsLocalClient(pipe))
+        try
         {
-            await TryWriteProblemAsync(
-                pipe,
-                correlationId,
-                ErrorCatalog.ToProblem(ErrorCode.AccessDenied, correlationId, "Remote named pipe clients are rejected."),
-                stoppingToken);
-            return;
-        }
-
-        PipeFrameReadResult frameResult;
-        using (CancellationTokenSource readCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
-        {
-            readCts.CancelAfter(_options.ReadDeadline);
-            try
-            {
-                frameResult = await NamedPipeFraming.ReadFrameAsync(
-                    pipe,
-                    NamedPipeConstants.MinRequestBytes,
-                    NamedPipeConstants.MaxRequestBytes,
-                    readCts.Token);
-            }
-            catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+            if (!WindowsNamedPipeFactory.IsLocalClient(pipe))
             {
                 await TryWriteProblemAsync(
                     pipe,
                     correlationId,
-                    ErrorCatalog.ToProblem(ErrorCode.InvalidRequest, correlationId, "Named pipe read timed out."),
+                    ErrorCatalog.ToProblem(ErrorCode.AccessDenied, correlationId, "Remote named pipe clients are rejected."),
                     stoppingToken);
                 return;
             }
-        }
 
-        if (frameResult.IsEndOfStream)
-        {
-            return;
-        }
-
-        if (!frameResult.IsSuccess || frameResult.Payload is null)
-        {
-            await TryWriteProblemAsync(
-                pipe,
-                correlationId,
-                ErrorCatalog.ToProblem(
-                    ErrorCode.InvalidRequest,
-                    correlationId,
-                    frameResult.ErrorMessage ?? "Invalid named pipe request framing."),
-                stoppingToken);
-            return;
-        }
-
-        NamedPipeRequestDto? request;
-        try
-        {
-            request = NamedPipeFraming.DeserializeRequest(frameResult.Payload);
-        }
-        catch (JsonException)
-        {
-            await TryWriteProblemAsync(
-                pipe,
-                correlationId,
-                ErrorCatalog.ToProblem(ErrorCode.InvalidRequest, correlationId, "Malformed JSON request envelope."),
-                stoppingToken);
-            return;
-        }
-
-        if (request is null ||
-            request.Version != NamedPipeConstants.ProtocolVersion ||
-            !OperationAuthorizationCatalog.TryGetPolicy(request.Operation, out OperationPolicy? policy) ||
-            policy is null)
-        {
-            await TryWriteProblemAsync(
-                pipe,
-                correlationId,
-                ErrorCatalog.ToProblem(
-                    ErrorCode.InvalidRequest,
-                    correlationId,
-                    "Unsupported protocol version or unknown management operation."),
-                stoppingToken);
-            return;
-        }
-
-        // Impersonate caller synchronously only to resolve Windows SID identity and immediately revert.
-        RoleResolutionResult roleResolution = RoleResolutionResult.Denied;
-        if (OperatingSystem.IsWindows())
-        {
-            pipe.RunAsClient(() =>
+            PipeFrameReadResult frameResult;
+            using (CancellationTokenSource readCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
             {
-                roleResolution = _roleResolver.ResolveCurrentWindowsIdentity();
-            });
-        }
+                readCts.CancelAfter(_options.ReadDeadline);
+                try
+                {
+                    frameResult = await NamedPipeFraming.ReadFrameAsync(
+                        pipe,
+                        NamedPipeConstants.MinRequestBytes,
+                        NamedPipeConstants.MaxRequestBytes,
+                        readCts.Token);
+                }
+                catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+                {
+                    await TryWriteProblemAsync(
+                        pipe,
+                        correlationId,
+                        ErrorCatalog.ToProblem(ErrorCode.InvalidRequest, correlationId, "Named pipe read timed out."),
+                        stoppingToken);
+                    return;
+                }
+            }
 
-        if (!roleResolution.IsAuthorized || roleResolution.Identity is null)
-        {
-            await TryWriteProblemAsync(
-                pipe,
-                correlationId,
-                ErrorCatalog.ToProblem(
-                    ErrorCode.AccessDenied,
+            if (frameResult.IsEndOfStream)
+            {
+                return;
+            }
+
+            if (!frameResult.IsSuccess || frameResult.Payload is null)
+            {
+                await TryWriteProblemAsync(
+                    pipe,
                     correlationId,
-                    "Caller Windows identity is not authorized for management access."),
-                stoppingToken);
-            return;
-        }
+                    ErrorCatalog.ToProblem(
+                        ErrorCode.InvalidRequest,
+                        correlationId,
+                        frameResult.ErrorMessage ?? "Invalid named pipe request framing."),
+                    stoppingToken);
+                return;
+            }
 
-        if (!OperationAuthorizationCatalog.IsAuthorizedForRole(roleResolution.Identity.Role, policy.RequiredRole))
-        {
-            await TryWriteProblemAsync(
-                pipe,
-                correlationId,
-                ErrorCatalog.ToProblem(
-                    ErrorCode.AccessDenied,
-                    correlationId,
-                    "Administrator privileges are required for this operation."),
-                stoppingToken);
-            return;
-        }
-
-        TimeSpan deadline = policy.IsMutationOrProbe
-            ? _options.MutationOrProbeDeadline
-            : _options.ReadDeadline;
-
-        ManagementCommandRequest commandRequest = new(
-            request.Version,
-            request.Operation,
-            request.Parameters,
-            request.Body,
-            request.ExpectedRevision,
-            request.ConfirmProduction);
-
-        NamedPipeResponseDto pipeResponse;
-        using (CancellationTokenSource commandCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
-        {
-            commandCts.CancelAfter(deadline);
+            NamedPipeRequestDto? request;
             try
             {
-                ManagementCommandResponse commandResponse = await _dispatcher.DispatchAsync(
-                    commandRequest,
-                    roleResolution.Identity,
-                    commandCts.Token);
+                request = NamedPipeFraming.DeserializeRequest(frameResult.Payload);
+            }
+            catch (JsonException)
+            {
+                await TryWriteProblemAsync(
+                    pipe,
+                    correlationId,
+                    ErrorCatalog.ToProblem(ErrorCode.InvalidRequest, correlationId, "Malformed JSON request envelope."),
+                    stoppingToken);
+                return;
+            }
 
-                JsonElement? bodyElement = ConvertBodyToJsonElement(commandResponse.Body);
-                pipeResponse = new NamedPipeResponseDto(
-                    commandResponse.Status,
-                    bodyElement,
-                    commandResponse.Etag,
-                    commandResponse.CorrelationId);
-            }
-            catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+            if (request is null ||
+                request.Version != NamedPipeConstants.ProtocolVersion ||
+                !OperationAuthorizationCatalog.TryGetPolicy(request.Operation, out OperationPolicy? policy) ||
+                policy is null)
             {
-                pipeResponse = CreateProblemResponse(
+                await TryWriteProblemAsync(
+                    pipe,
                     correlationId,
-                    ErrorCatalog.ToProblem(ErrorCode.InternalError, correlationId, "Management command deadline exceeded."));
+                    ErrorCatalog.ToProblem(
+                        ErrorCode.InvalidRequest,
+                        correlationId,
+                        "Unsupported protocol version or unknown management operation."),
+                    stoppingToken);
+                return;
             }
-            catch (Exception)
+
+            // Impersonate caller synchronously only to resolve Windows SID identity and immediately revert.
+            RoleResolutionResult roleResolution = RoleResolutionResult.Denied;
+            if (OperatingSystem.IsWindows())
             {
-                pipeResponse = CreateProblemResponse(
-                    correlationId,
-                    ErrorCatalog.ToProblem(ErrorCode.InternalError, correlationId));
+                pipe.RunAsClient(() =>
+                {
+                    roleResolution = _roleResolver.ResolveCurrentWindowsIdentity();
+                });
             }
+
+            if (!roleResolution.IsAuthorized || roleResolution.Identity is null)
+            {
+                await TryWriteProblemAsync(
+                    pipe,
+                    correlationId,
+                    ErrorCatalog.ToProblem(
+                        ErrorCode.AccessDenied,
+                        correlationId,
+                        "Caller Windows identity is not authorized for management access."),
+                    stoppingToken);
+                return;
+            }
+
+            if (!OperationAuthorizationCatalog.IsAuthorizedForRole(roleResolution.Identity.Role, policy.RequiredRole))
+            {
+                await TryWriteProblemAsync(
+                    pipe,
+                    correlationId,
+                    ErrorCatalog.ToProblem(
+                        ErrorCode.AccessDenied,
+                        correlationId,
+                        "Administrator privileges are required for this operation."),
+                    stoppingToken);
+                return;
+            }
+
+            TimeSpan deadline = policy.IsMutationOrProbe
+                ? _options.MutationOrProbeDeadline
+                : _options.ReadDeadline;
+
+            ManagementCommandRequest commandRequest = new(
+                request.Version,
+                request.Operation,
+                request.Parameters,
+                request.Body,
+                request.ExpectedRevision,
+                request.ConfirmProduction);
+
+            NamedPipeResponseDto pipeResponse;
+            using (CancellationTokenSource commandCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
+            {
+                commandCts.CancelAfter(deadline);
+                try
+                {
+                    ManagementCommandResponse commandResponse;
+                    using (ManagementCorrelationContext.Push(correlationId))
+                    {
+                        commandResponse = await _dispatcher.DispatchAsync(
+                            commandRequest,
+                            roleResolution.Identity,
+                            commandCts.Token);
+                    }
+
+                    JsonElement? bodyElement = ConvertBodyToJsonElement(commandResponse.Body);
+                    pipeResponse = new NamedPipeResponseDto(
+                        commandResponse.Status,
+                        bodyElement,
+                        commandResponse.Etag,
+                        commandResponse.CorrelationId);
+                }
+                catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+                {
+                    pipeResponse = CreateProblemResponse(
+                        correlationId,
+                        ErrorCatalog.ToProblem(ErrorCode.InternalError, correlationId, "Management command deadline exceeded."));
+                }
+                catch (Exception)
+                {
+                    pipeResponse = CreateProblemResponse(
+                        correlationId,
+                        ErrorCatalog.ToProblem(ErrorCode.InternalError, correlationId));
+                }
+            }
+
+            await WriteBoundedResponseAndDrainAsync(pipe, pipeResponse, correlationId, stoppingToken);
         }
-
-        await WriteBoundedResponseAndDrainAsync(pipe, pipeResponse, correlationId, stoppingToken);
+        catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+        {
+            // Per-connection read/write timeout must never terminate the pipe worker loop.
+        }
     }
 
     private async Task WriteBoundedResponseAndDrainAsync(
@@ -429,14 +456,22 @@ public sealed class NamedPipeManagementServer : IAsyncDisposable
             responseBytes = NamedPipeFraming.SerializeResponse(overflowProblem);
         }
 
-        using CancellationTokenSource writeCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        writeCts.CancelAfter(_options.ReadDeadline);
-
-        await NamedPipeFraming.WriteFrameAsync(
-            pipe,
-            responseBytes,
-            NamedPipeConstants.MaxResponseBytes,
-            writeCts.Token);
+        using (CancellationTokenSource writeCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
+        {
+            writeCts.CancelAfter(_options.ReadDeadline);
+            try
+            {
+                await NamedPipeFraming.WriteFrameAsync(
+                    pipe,
+                    responseBytes,
+                    NamedPipeConstants.MaxResponseBytes,
+                    writeCts.Token);
+            }
+            catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+        }
 
         // Wait briefly for the client to finish reading and close its handle before Disconnect().
         byte[] eofBuffer = new byte[1];
@@ -468,7 +503,7 @@ public sealed class NamedPipeManagementServer : IAsyncDisposable
 
     private static NamedPipeResponseDto CreateProblemResponse(Guid correlationId, TunnelProblem problem)
     {
-        JsonElement body = JsonSerializer.SerializeToElement(problem, TunnelJsonOptions.Default);
+        JsonElement body = JsonSerializer.SerializeToElement(problem, ManagementJsonOptions.Default);
         return new NamedPipeResponseDto(problem.Status, body, null, correlationId);
     }
 
@@ -477,6 +512,6 @@ public sealed class NamedPipeManagementServer : IAsyncDisposable
         {
             null => null,
             JsonElement element => element,
-            _ => JsonSerializer.SerializeToElement(body, TunnelJsonOptions.Default)
+            _ => JsonSerializer.SerializeToElement(body, ManagementJsonOptions.Default)
         };
 }

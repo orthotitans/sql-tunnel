@@ -112,10 +112,21 @@ public sealed class CsrfTokenService
         byte[] payload = new byte[PayloadSizeBytes];
         byte[] actualTag = new byte[TagSizeBytes];
 
-        if (!Base64Url.TryDecodeFromChars(payloadPart, payload, out int payloadWritten) ||
-            payloadWritten != PayloadSizeBytes ||
-            !Base64Url.TryDecodeFromChars(tagPart, actualTag, out int tagWritten) ||
-            tagWritten != TagSizeBytes)
+        try
+        {
+            if (!Base64Url.TryDecodeFromChars(payloadPart, payload, out int payloadWritten) ||
+                payloadWritten != PayloadSizeBytes ||
+                !Base64Url.TryDecodeFromChars(tagPart, actualTag, out int tagWritten) ||
+                tagWritten != TagSizeBytes)
+            {
+                return CsrfValidationResult.Fail(CsrfFailureReason.Malformed);
+            }
+        }
+        catch (FormatException)
+        {
+            return CsrfValidationResult.Fail(CsrfFailureReason.Malformed);
+        }
+        catch (ArgumentException)
         {
             return CsrfValidationResult.Fail(CsrfFailureReason.Malformed);
         }

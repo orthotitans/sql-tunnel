@@ -59,12 +59,12 @@ public sealed record RouteSummaryDto(
     [property: JsonPropertyName("activeSessions")] int ActiveSessions,
     [property: JsonPropertyName("localEndpoint")] string? LocalEndpoint,
     [property: JsonPropertyName("lastErrorCode")] ErrorCode? LastErrorCode,
-    [property: JsonPropertyName("draining")] bool? Draining = null,
+    [property: JsonPropertyName("draining"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Draining = null,
     [property: JsonPropertyName("drainUntil")] DateTimeOffset? DrainUntil = null,
     [property: JsonPropertyName("reachabilitySource")] ReachabilitySource? ReachabilitySource = null,
     [property: JsonPropertyName("profileId")] string? ProfileId = null,
     [property: JsonPropertyName("routeId")] string? RouteId = null,
-    [property: JsonPropertyName("protected")] bool? Protected = null,
+    [property: JsonPropertyName("protected"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Protected = null,
     [property: JsonPropertyName("quota")] int? Quota = null,
     [property: JsonPropertyName("sqlExpectedServerName")] string? SqlExpectedServerName = null);
 
@@ -101,9 +101,9 @@ public sealed record CertificateSummaryDto(
     [property: JsonPropertyName("notAfter")] DateTimeOffset NotAfter,
     [property: JsonPropertyName("hasAccessibleKey")] bool HasAccessibleKey,
     [property: JsonPropertyName("eligible")] bool Eligible,
-    [property: JsonPropertyName("eku")] IReadOnlyList<string>? Eku = null,
-    [property: JsonPropertyName("san")] IReadOnlyList<string>? San = null,
-    [property: JsonPropertyName("configured")] bool? Configured = null);
+    [property: JsonPropertyName("eku"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? Eku = null,
+    [property: JsonPropertyName("san"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? San = null,
+    [property: JsonPropertyName("configured"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Configured = null);
 
 public sealed record DiagnosticStageDto(
     [property: JsonPropertyName("id")] DiagnosticStageId Id,

@@ -108,18 +108,18 @@ public static partial class NamedPipeFraming
     public static byte[] SerializeRequest(NamedPipeRequestDto request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        return JsonSerializer.SerializeToUtf8Bytes(request, TunnelJsonOptions.Default);
+        return JsonSerializer.SerializeToUtf8Bytes(request, ManagementJsonOptions.Default);
     }
 
     public static NamedPipeRequestDto? DeserializeRequest(ReadOnlySpan<byte> payload) =>
-        JsonSerializer.Deserialize<NamedPipeRequestDto>(payload, TunnelJsonOptions.Default);
+        JsonSerializer.Deserialize<NamedPipeRequestDto>(payload, ManagementJsonOptions.Default);
 
     public static byte[] SerializeResponse(NamedPipeResponseDto response)
     {
         ArgumentNullException.ThrowIfNull(response);
-        return JsonSerializer.SerializeToUtf8Bytes(response, TunnelJsonOptions.Default);
+        return JsonSerializer.SerializeToUtf8Bytes(response, ManagementJsonOptions.Default);
     }
 
     public static NamedPipeResponseDto? DeserializeResponse(ReadOnlySpan<byte> payload) =>
-        JsonSerializer.Deserialize<NamedPipeResponseDto>(payload, TunnelJsonOptions.Default);
+        JsonSerializer.Deserialize<NamedPipeResponseDto>(payload, ManagementJsonOptions.Default);
 }

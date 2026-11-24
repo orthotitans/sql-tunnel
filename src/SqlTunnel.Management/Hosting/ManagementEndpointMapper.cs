@@ -13,6 +13,7 @@ using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
+using SqlTunnel.Management.Auth;
 using SqlTunnel.Management.Contracts;
 
 public static class ManagementEndpointMapper
@@ -29,58 +30,68 @@ public static class ManagementEndpointMapper
 
         RouteGroupBuilder api = endpoints.MapGroup("/api/v1");
 
-        api.MapGet("/status", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.GetStatus, dispatcher, resolver, hasBody: false));
-
-        api.MapGet("/csrf", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.GetCsrf, dispatcher, resolver, hasBody: false));
-
-        api.MapGet("/config/summary", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.GetConfigSummary, dispatcher, resolver, hasBody: false));
-
-        api.MapGet("/config", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.GetConfig, dispatcher, resolver, hasBody: false));
-
-        api.MapPut("/config", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.PutConfig, dispatcher, resolver, hasBody: true));
-
-        api.MapPost("/config/validate", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.ValidateConfig, dispatcher, resolver, hasBody: true));
-
-        api.MapGet("/routes", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.ListRoutes, dispatcher, resolver, hasBody: false));
-
-        api.MapPost("/routes/{id}/test", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.TestRoute, dispatcher, resolver, hasBody: false));
-
-        api.MapPost("/routes/{id}/drain", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.DrainRoute, dispatcher, resolver, hasBody: false));
-
-        api.MapGet("/sessions", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.ListSessions, dispatcher, resolver, hasBody: false));
-
-        api.MapPost("/sessions/{id}/terminate", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.TerminateSession, dispatcher, resolver, hasBody: false));
-
-        api.MapGet("/certificates", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.ListCertificates, dispatcher, resolver, hasBody: false));
-
-        api.MapGet("/logs", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.ListLogs, dispatcher, resolver, hasBody: false));
-
-        api.MapPost("/profiles/import-preview", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.PreviewImport, dispatcher, resolver, hasBody: true));
-
-        api.MapGet("/profiles/export", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.ExportProfiles, dispatcher, resolver, hasBody: false));
-
-        api.MapPost("/support/export", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.ExportSupport, dispatcher, resolver, hasBody: false));
-
-        api.MapPost("/audit/export", (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
-            ExecuteAsync(ctx, options, OperationIds.ExportAudit, dispatcher, resolver, hasBody: false));
+        MapGet(api, "/status", OperationIds.GetStatus, options, hasBody: false);
+        MapGet(api, "/csrf", OperationIds.GetCsrf, options, hasBody: false);
+        MapGet(api, "/config/summary", OperationIds.GetConfigSummary, options, hasBody: false);
+        MapGet(api, "/config", OperationIds.GetConfig, options, hasBody: false);
+        MapPut(api, "/config", OperationIds.PutConfig, options, hasBody: true);
+        MapPost(api, "/config/validate", OperationIds.ValidateConfig, options, hasBody: true);
+        MapGet(api, "/routes", OperationIds.ListRoutes, options, hasBody: false);
+        MapPost(api, "/routes/{id}/test", OperationIds.TestRoute, options, hasBody: false);
+        MapPost(api, "/routes/{id}/drain", OperationIds.DrainRoute, options, hasBody: false);
+        MapGet(api, "/sessions", OperationIds.ListSessions, options, hasBody: false);
+        MapPost(api, "/sessions/{id}/terminate", OperationIds.TerminateSession, options, hasBody: false);
+        MapGet(api, "/certificates", OperationIds.ListCertificates, options, hasBody: false);
+        MapGet(api, "/logs", OperationIds.ListLogs, options, hasBody: false);
+        MapPost(api, "/profiles/import-preview", OperationIds.PreviewImport, options, hasBody: true);
+        MapGet(api, "/profiles/export", OperationIds.ExportProfiles, options, hasBody: false);
+        MapPost(api, "/support/export", OperationIds.ExportSupport, options, hasBody: false);
+        MapPost(api, "/audit/export", OperationIds.ExportAudit, options, hasBody: false);
 
         return endpoints;
+    }
+
+    private static void MapGet(
+        RouteGroupBuilder api,
+        string pattern,
+        string operationId,
+        ManagementHostOptions options,
+        bool hasBody) =>
+        ApplyPolicyMetadata(
+            api.MapGet(pattern, (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
+                ExecuteAsync(ctx, options, operationId, dispatcher, resolver, hasBody)),
+            operationId);
+
+    private static void MapPost(
+        RouteGroupBuilder api,
+        string pattern,
+        string operationId,
+        ManagementHostOptions options,
+        bool hasBody) =>
+        ApplyPolicyMetadata(
+            api.MapPost(pattern, (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
+                ExecuteAsync(ctx, options, operationId, dispatcher, resolver, hasBody)),
+            operationId);
+
+    private static void MapPut(
+        RouteGroupBuilder api,
+        string pattern,
+        string operationId,
+        ManagementHostOptions options,
+        bool hasBody) =>
+        ApplyPolicyMetadata(
+            api.MapPut(pattern, (HttpContext ctx, IManagementCommandDispatcher dispatcher, IManagementIdentityResolver resolver) =>
+                ExecuteAsync(ctx, options, operationId, dispatcher, resolver, hasBody)),
+            operationId);
+
+    private static void ApplyPolicyMetadata(RouteHandlerBuilder builder, string operationId)
+    {
+        OperationPolicy policy = OperationAuthorizationCatalog.GetPolicy(operationId);
+        builder.WithMetadata(new RequiredRoleAttribute(policy.RequiredRole));
+        if (policy.RequiredFeature is not null)
+        {
+            builder.WithMetadata(new RequiredFeatureAttribute(policy.RequiredFeature));
+        }
     }
 
     public static IApplicationBuilder UseSqlTunnelManagementFallback(
@@ -99,11 +110,11 @@ public static class ManagementEndpointMapper
             }
 
             Guid correlationId = ResolveCorrelationId(ctx);
-            DefaultManagementSecurityMiddleware.ApplySecurityHeaders(ctx.Response, correlationId);
+            ManagementSecurityMiddleware.ApplySecurityHeaders(ctx.Response, correlationId);
 
             if (ctx.Request.Path.StartsWithSegments("/api", StringComparison.OrdinalIgnoreCase))
             {
-                await DefaultManagementSecurityMiddleware.WriteProblemAsync(
+                await ManagementSecurityMiddleware.WriteProblemAsync(
                     ctx,
                     ErrorCatalog.ToProblem(ErrorCode.NotFound, correlationId, "API endpoint was not found."));
                 return;
@@ -112,7 +123,7 @@ public static class ManagementEndpointMapper
             if (!HttpMethods.IsGet(ctx.Request.Method) && !HttpMethods.IsHead(ctx.Request.Method))
             {
                 TunnelProblem problem = ErrorCatalog.ToProblem(ErrorCode.InvalidRequest, correlationId, "HTTP method not allowed.");
-                await DefaultManagementSecurityMiddleware.WriteProblemAsync(
+                await ManagementSecurityMiddleware.WriteProblemAsync(
                     ctx,
                     problem with { Status = StatusCodes.Status405MethodNotAllowed });
                 return;
@@ -134,16 +145,15 @@ public static class ManagementEndpointMapper
     {
         Guid correlationId = ResolveCorrelationId(ctx);
 
-        AuthIdentity? caller = ctx.Items.TryGetValue(ManagementHttpConstants.AuthIdentityItemKey, out object? item)
-            ? item as AuthIdentity
-            : identityResolver.ResolveCaller(ctx, options.ManagementConfig);
+        AuthIdentity? caller = ctx.GetManagementIdentity()
+            ?? identityResolver.ResolveCaller(ctx, options.ManagementConfig);
 
         if (caller is null)
         {
             ErrorCode authCode = ctx.User.Identity?.IsAuthenticated == true
                 ? ErrorCode.AccessDenied
                 : ErrorCode.AuthRequired;
-            await DefaultManagementSecurityMiddleware.WriteProblemAsync(
+            await ManagementSecurityMiddleware.WriteProblemAsync(
                 ctx,
                 ErrorCatalog.ToProblem(authCode, correlationId));
             return;
@@ -159,19 +169,19 @@ public static class ManagementEndpointMapper
                 expectedRevision = ifMatchValues.ToString();
             }
 
-            if (ctx.Request.Headers.TryGetValue(ManagementHttpConstants.ConfirmProductionHeaderName, out StringValues confirmValues))
+            if (ctx.Request.Headers.TryGetValue(ManagementSecurityMiddleware.ConfirmProductionHeaderName, out StringValues confirmValues))
             {
                 string rawConfirm = confirmValues.ToString();
                 if (!string.IsNullOrWhiteSpace(rawConfirm))
                 {
                     if (!bool.TryParse(rawConfirm, out confirmProduction))
                     {
-                        await DefaultManagementSecurityMiddleware.WriteProblemAsync(
+                        await ManagementSecurityMiddleware.WriteProblemAsync(
                             ctx,
                             ErrorCatalog.ToProblem(
                                 ErrorCode.InvalidRequest,
                                 correlationId,
-                                $"Header '{ManagementHttpConstants.ConfirmProductionHeaderName}' must be a boolean."));
+                                $"Header '{ManagementSecurityMiddleware.ConfirmProductionHeaderName}' must be a boolean."));
                         return;
                     }
                 }
@@ -184,7 +194,7 @@ public static class ManagementEndpointMapper
             (bool ok, JsonElement? body, TunnelProblem? bodyProblem) = await ReadJsonBodyAsync(ctx, correlationId);
             if (!ok)
             {
-                await DefaultManagementSecurityMiddleware.WriteProblemAsync(ctx, bodyProblem!);
+                await ManagementSecurityMiddleware.WriteProblemAsync(ctx, bodyProblem!);
                 return;
             }
 
@@ -201,12 +211,16 @@ public static class ManagementEndpointMapper
             expectedRevision,
             confirmProduction);
 
-        ManagementCommandResponse commandResponse = await dispatcher.DispatchAsync(
-            commandRequest,
-            caller,
-            ctx.RequestAborted);
+        ManagementCommandResponse commandResponse;
+        using (ManagementCorrelationContext.Push(correlationId))
+        {
+            commandResponse = await dispatcher.DispatchAsync(
+                commandRequest,
+                caller,
+                ctx.RequestAborted);
+        }
 
-        await WriteCommandResponseAsync(ctx, options, operationId, commandResponse);
+        await WriteCommandResponseAsync(ctx, options, operationId, correlationId, commandResponse);
     }
 
     private static async Task<(bool Ok, JsonElement? Body, TunnelProblem? Problem)> ReadJsonBodyAsync(
@@ -231,12 +245,12 @@ public static class ManagementEndpointMapper
                 }
 
                 totalRead += read;
-                if (totalRead > ManagementHttpConstants.MaxRequestBodyBytes)
+                if (totalRead > ManagementSecurityOptions.DefaultMaxRequestBodyBytes)
                 {
                     TunnelProblem tooLarge = ErrorCatalog.ToProblem(
                         ErrorCode.InvalidRequest,
                         correlationId,
-                        $"Request body exceeds maximum allowed size of {ManagementHttpConstants.MaxRequestBodyBytes} bytes.");
+                        $"PAYLOAD_TOO_LARGE: Request body exceeds maximum allowed size of {ManagementSecurityOptions.DefaultMaxRequestBodyBytes} bytes.");
                     return (false, null, tooLarge with { Status = StatusCodes.Status413PayloadTooLarge });
                 }
 
@@ -298,9 +312,10 @@ public static class ManagementEndpointMapper
         HttpContext ctx,
         ManagementHostOptions options,
         string operationId,
+        Guid correlationId,
         ManagementCommandResponse response)
     {
-        ctx.Response.Headers[ManagementHttpConstants.CorrelationHeaderName] = response.CorrelationId.ToString("D");
+        ctx.Response.Headers[ManagementSecurityMiddleware.CorrelationIdHeaderName] = correlationId.ToString("D");
 
         if (!string.IsNullOrEmpty(response.Etag))
         {
@@ -322,7 +337,10 @@ public static class ManagementEndpointMapper
 
         if (response.Body is TunnelProblem problem)
         {
-            await DefaultManagementSecurityMiddleware.WriteProblemAsync(ctx, problem);
+            TunnelProblem alignedProblem = problem.CorrelationId == correlationId
+                ? problem
+                : problem with { CorrelationId = correlationId };
+            await ManagementSecurityMiddleware.WriteProblemAsync(ctx, alignedProblem);
             return;
         }
 
@@ -330,7 +348,7 @@ public static class ManagementEndpointMapper
         ctx.Response.ContentType = response.ContentType ?? "application/json; charset=utf-8";
         if (response.Body is not null)
         {
-            await JsonSerializer.SerializeAsync(ctx.Response.Body, response.Body, TunnelJsonOptions.Default, ctx.RequestAborted);
+            await JsonSerializer.SerializeAsync(ctx.Response.Body, response.Body, ManagementJsonOptions.Default, ctx.RequestAborted);
         }
     }
 
@@ -348,7 +366,7 @@ public static class ManagementEndpointMapper
 
         if (relativePath.Contains("..", StringComparison.Ordinal) || relativePath.Contains('\\', StringComparison.Ordinal))
         {
-            await DefaultManagementSecurityMiddleware.WriteProblemAsync(
+            await ManagementSecurityMiddleware.WriteProblemAsync(
                 ctx,
                 ErrorCatalog.ToProblem(ErrorCode.InvalidRequest, correlationId, "Invalid static asset path."));
             return;
@@ -387,7 +405,7 @@ public static class ManagementEndpointMapper
             return;
         }
 
-        await DefaultManagementSecurityMiddleware.WriteProblemAsync(
+        await ManagementSecurityMiddleware.WriteProblemAsync(
             ctx,
             ErrorCatalog.ToProblem(ErrorCode.NotFound, correlationId, "UI asset was not found."));
     }
@@ -452,8 +470,9 @@ public static class ManagementEndpointMapper
         return "application/octet-stream";
     }
 
-    private static Guid ResolveCorrelationId(HttpContext ctx) =>
-        ctx.Items.TryGetValue(ManagementHttpConstants.CorrelationIdItemKey, out object? raw) && raw is Guid g
-            ? g
-            : Guid.NewGuid();
+    private static Guid ResolveCorrelationId(HttpContext ctx)
+    {
+        Guid correlationId = ctx.GetManagementCorrelationId();
+        return correlationId != Guid.Empty ? correlationId : Guid.NewGuid();
+    }
 }
