@@ -1,0 +1,505 @@
+namespace SqlTunnel.Windows.Tests.Lifecycle;
+
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Xunit;
+
+/// <summary>
+/// Qualifies PowerShell deployment, verification, upgrade, and rollback scripts (QA-05, WIN-02, WIN-07).
+/// </summary>
+public sealed class DeploymentScriptQualificationTests : IDisposable
+{
+    private static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true };
+
+    private readonly string _tempRoot;
+    private readonly string _repoRoot;
+
+    public DeploymentScriptQualificationTests()
+    {
+        _tempRoot = LifecycleTestFixture.CreateTempDirectory("DeploymentScripts");
+        _repoRoot = LifecycleTestFixture.FindRepoRoot();
+    }
+
+    public void Dispose()
+    {
+        LifecycleTestFixture.TryDeleteDirectory(_tempRoot);
+    }
+
+    [Fact]
+    public async Task AllPowerShellScripts_ParseWithZeroAstSyntaxErrors()
+    {
+        string scriptsDir = Path.Combine(_repoRoot, "scripts");
+        string[] ps1Files = Directory.GetFiles(scriptsDir, "*.ps1", SearchOption.AllDirectories);
+        Assert.True(ps1Files.Length >= 7, $"Expected at least 7 .ps1 files under scripts/, found {ps1Files.Length}.");
+
+        string command = @"
+$ErrorActionPreference = 'Stop'
+$files = Get-ChildItem -LiteralPath 'scripts' -Filter '*.ps1' -Recurse -File
+$errors = @()
+foreach ($f in $files) {
+    $tokens = $null
+    $parseErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors -and $parseErrors.Count -gt 0) {
+        $errors += ""$($f.FullName): $($parseErrors.Count) parse error(s)""
+    }
+}
+if ($errors.Count -gt 0) {
+    throw ($errors -join '; ')
+}
+Write-Output ""PARSED=$($files.Count)""
+";
+        ProcessExecutionResult result = await LifecycleTestFixture.RunPwshCommandAsync(command, _repoRoot);
+        Assert.True(result.ExitCode == 0, $"AST parse failed: {result.CombinedOutput}");
+        Assert.Contains($"PARSED={ps1Files.Length}", result.StandardOutput, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task InstallAndUninstallWhatIf_ProduceBoundedPlansWithoutWildcardOrPort3389Rules()
+    {
+        string installScript = Path.Combine(_repoRoot, "scripts", "install", "Install-SqlTunnel.ps1");
+        string uninstallScript = Path.Combine(_repoRoot, "scripts", "uninstall", "Uninstall-SqlTunnel.ps1");
+        string gatewayConfig = Path.Combine(_repoRoot, "config", "gateway.example.json");
+        string clientConfig = Path.Combine(_repoRoot, "config", "client.example.json");
+
+        // 1. Gateway install -WhatIf with opt-in explicit firewall rule
+        ProcessExecutionResult gwInstall = await LifecycleTestFixture.RunPwshFileAsync(
+            installScript,
+            ["-Role", "Gateway", "-ConfigPath", gatewayConfig, "-ConfigureFirewall", "-SkipCertCheck", "-WhatIf"],
+            _repoRoot);
+
+        Assert.True(gwInstall.ExitCode == 0, gwInstall.CombinedOutput);
+        Assert.Contains("SqlTunnelGateway", gwInstall.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("10.20.0.10:7443 from 10.30.0.0/24", gwInstall.StandardOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("3389", gwInstall.StandardOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("0.0.0.0", gwInstall.StandardOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("::/0", gwInstall.StandardOutput, StringComparison.Ordinal);
+
+        // 2. Client install -WhatIf
+        ProcessExecutionResult cliInstall = await LifecycleTestFixture.RunPwshFileAsync(
+            installScript,
+            ["-Role", "Client", "-ConfigPath", clientConfig, "-SkipCertCheck", "-WhatIf"],
+            _repoRoot);
+
+        Assert.True(cliInstall.ExitCode == 0, cliInstall.CombinedOutput);
+        Assert.Contains("SqlTunnelClient", cliInstall.StandardOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("3389", cliInstall.StandardOutput, StringComparison.Ordinal);
+
+        // 3. Reject wildcard firewall CIDR and port 3389 even in -WhatIf
+        ProcessExecutionResult wildcardReject = await LifecycleTestFixture.RunPwshFileAsync(
+            installScript,
+            ["-Role", "Gateway", "-ConfigPath", gatewayConfig, "-ConfigureFirewall", "-AllowedSourceCidrs", "0.0.0.0/0", "-SkipCertCheck", "-WhatIf"],
+            _repoRoot);
+
+        Assert.NotEqual(0, wildcardReject.ExitCode);
+        Assert.Contains("Wildcard/unrestricted CIDR", wildcardReject.CombinedOutput, StringComparison.OrdinalIgnoreCase);
+
+        ProcessExecutionResult port3389Reject = await LifecycleTestFixture.RunPwshFileAsync(
+            installScript,
+            ["-Role", "Gateway", "-ConfigPath", gatewayConfig, "-ConfigureFirewall", "-GatewayListenPort", "3389", "-SkipCertCheck", "-WhatIf"],
+            _repoRoot);
+
+        Assert.NotEqual(0, port3389Reject.ExitCode);
+        Assert.Contains("3389", port3389Reject.CombinedOutput, StringComparison.Ordinal);
+
+        // 4. Uninstall -WhatIf preserves DataRoot by default and scopes firewall rule prefix
+        ProcessExecutionResult gwUninstall = await LifecycleTestFixture.RunPwshFileAsync(
+            uninstallScript,
+            ["-Role", "Gateway", "-WhatIf"],
+            _repoRoot);
+
+        Assert.True(gwUninstall.ExitCode == 0, gwUninstall.CombinedOutput);
+        Assert.Contains("PRESERVED", gwUninstall.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("SqlTunnel-Gateway-default-*", gwUninstall.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("NEVER removed automatically", gwUninstall.StandardOutput, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UpgradeAndRollbackLabSimulation_EnforcesChecksumsSignatureGateAndSnapshotIntegrity()
+    {
+        string upgradeScript = Path.Combine(_repoRoot, "scripts", "upgrade", "Upgrade-SqlTunnel.ps1");
+        string rollbackScript = Path.Combine(_repoRoot, "scripts", "rollback", "Rollback-SqlTunnel.ps1");
+
+        string labRoot = Path.Combine(_tempRoot, "lab-upgrade-1.0.0-to-1.1.0");
+        string installRoot = Path.Combine(labRoot, "install");
+        string dataRoot = Path.Combine(labRoot, "data");
+        string release110Dir = Path.Combine(labRoot, "release-1.1.0");
+        string rollbackSnapshotDir = Path.Combine(dataRoot, "rollback", "20261124T120000Z-1.0.0-to-1.1.0");
+
+        // Seed active 1.0.0 installation & rollback snapshot
+        SeedActiveInstallation(installRoot, dataRoot, version: "1.0.0");
+        SeedRollbackSnapshot(installRoot, dataRoot, rollbackSnapshotDir, previousVersion: "1.0.0", targetVersion: "1.1.0");
+
+        // Seed staged 1.1.0 unsigned-lab release bundle
+        SeedStagedReleaseBundle(release110Dir, version: "1.1.0", _repoRoot, includeWebAndAllRoles: false);
+
+        string activeExePath = Path.Combine(installRoot, "Gateway", "SqlTunnel.Gateway.exe");
+        string activeManifestPath = Path.Combine(dataRoot, "install-manifest.json");
+        byte[] activeExeBefore = await File.ReadAllBytesAsync(activeExePath);
+        byte[] activeManifestBefore = await File.ReadAllBytesAsync(activeManifestPath);
+
+        // 1. Valid SHA-256 + -AllowUnsignedLab + -DryRun succeeds
+        ProcessExecutionResult validUpgradeDryRun = await LifecycleTestFixture.RunPwshFileAsync(
+            upgradeScript,
+            [
+                "-Role", "Gateway",
+                "-ReleaseDir", release110Dir,
+                "-InstallRoot", Path.Combine(installRoot, "Gateway"),
+                "-DataRoot", dataRoot,
+                "-AllowUnsignedLab",
+                "-DryRun"
+            ],
+            _repoRoot);
+
+        Assert.True(validUpgradeDryRun.ExitCode == 0, validUpgradeDryRun.CombinedOutput);
+        Assert.Contains("TargetVersion  : 1.1.0 (signing: unsigned-lab)", validUpgradeDryRun.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("Verification and plan checks succeeded", validUpgradeDryRun.StandardOutput, StringComparison.Ordinal);
+
+        // 2. Unsigned bundle WITHOUT -AllowUnsignedLab is REJECTED fail-closed and active files remain untouched
+        ProcessExecutionResult unsignedRejected = await LifecycleTestFixture.RunPwshFileAsync(
+            upgradeScript,
+            [
+                "-Role", "Gateway",
+                "-ReleaseDir", release110Dir,
+                "-InstallRoot", Path.Combine(installRoot, "Gateway"),
+                "-DataRoot", dataRoot,
+                "-DryRun"
+            ],
+            _repoRoot);
+
+        Assert.NotEqual(0, unsignedRejected.ExitCode);
+        Assert.Contains("signature check failed", unsignedRejected.CombinedOutput, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(activeExeBefore, await File.ReadAllBytesAsync(activeExePath));
+        Assert.Equal(activeManifestBefore, await File.ReadAllBytesAsync(activeManifestPath));
+
+        // 3. Corrupted SHA-256 hash in staged bundle is REJECTED before touching active files (even with -AllowUnsignedLab)
+        string stagedDllPath = Path.Combine(release110Dir, "Gateway", "SqlTunnel.Gateway.dll");
+        byte[] originalDllBytes = await File.ReadAllBytesAsync(stagedDllPath);
+        await File.WriteAllBytesAsync(stagedDllPath, Encoding.UTF8.GetBytes("TAMPERED-BINARY-PAYLOAD-1.1.0"));
+
+        ProcessExecutionResult corruptHashRejected = await LifecycleTestFixture.RunPwshFileAsync(
+            upgradeScript,
+            [
+                "-Role", "Gateway",
+                "-ReleaseDir", release110Dir,
+                "-InstallRoot", Path.Combine(installRoot, "Gateway"),
+                "-DataRoot", dataRoot,
+                "-AllowUnsignedLab",
+                "-DryRun"
+            ],
+            _repoRoot);
+
+        Assert.NotEqual(0, corruptHashRejected.ExitCode);
+        Assert.Contains("SHA-256 mismatch", corruptHashRejected.CombinedOutput, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(activeExeBefore, await File.ReadAllBytesAsync(activeExePath));
+        Assert.Equal(activeManifestBefore, await File.ReadAllBytesAsync(activeManifestPath));
+
+        // Restore staged DLL for clean state
+        await File.WriteAllBytesAsync(stagedDllPath, originalDllBytes);
+
+        // 4. Rollback validation (-DryRun) verifies 1.0.0 snapshot hashes and fails if backup snapshot is tampered
+        ProcessExecutionResult validRollbackDryRun = await LifecycleTestFixture.RunPwshFileAsync(
+            rollbackScript,
+            [
+                "-Role", "Gateway",
+                "-RollbackDir", rollbackSnapshotDir,
+                "-InstallRoot", Path.Combine(installRoot, "Gateway"),
+                "-DataRoot", dataRoot,
+                "-DryRun"
+            ],
+            _repoRoot);
+
+        Assert.True(validRollbackDryRun.ExitCode == 0, validRollbackDryRun.CombinedOutput);
+        Assert.Contains("RestoreVersion  : 1.0.0 (from 1.1.0)", validRollbackDryRun.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("Rollback snapshot integrity verified", validRollbackDryRun.StandardOutput, StringComparison.Ordinal);
+
+        string backupConfigPath = Path.Combine(rollbackSnapshotDir, "config", "settings.json");
+        byte[] backupConfigBefore = await File.ReadAllBytesAsync(backupConfigPath);
+        await File.WriteAllBytesAsync(backupConfigPath, Encoding.UTF8.GetBytes("{\"tampered\":true}"));
+
+        ProcessExecutionResult corruptRollbackRejected = await LifecycleTestFixture.RunPwshFileAsync(
+            rollbackScript,
+            [
+                "-Role", "Gateway",
+                "-RollbackDir", rollbackSnapshotDir,
+                "-InstallRoot", Path.Combine(installRoot, "Gateway"),
+                "-DataRoot", dataRoot,
+                "-DryRun"
+            ],
+            _repoRoot);
+
+        Assert.NotEqual(0, corruptRollbackRejected.ExitCode);
+        Assert.Contains("SHA-256 mismatch", corruptRollbackRejected.CombinedOutput, StringComparison.OrdinalIgnoreCase);
+
+        await File.WriteAllBytesAsync(backupConfigPath, backupConfigBefore);
+    }
+
+    [Fact]
+    public async Task VerifySqlTunnelRelease_ValidatesBundleLayoutSbomChecksumsAndRequireSignedGate()
+    {
+        string verifyScript = Path.Combine(_repoRoot, "scripts", "verify", "Verify-SqlTunnelRelease.ps1");
+        string releaseDir = Path.Combine(_tempRoot, "release-verify-2.0.0");
+        string reportPath = Path.Combine(_tempRoot, "verify-report.json");
+
+        SeedStagedReleaseBundle(releaseDir, version: "2.0.0", _repoRoot, includeWebAndAllRoles: true);
+
+        // 1. Lab verification passes (unsigned-lab reported transparently)
+        ProcessExecutionResult labVerify = await LifecycleTestFixture.RunPwshFileAsync(
+            verifyScript,
+            ["-ReleaseDir", releaseDir, "-SkipSmokeTests", "-ReportOutPath", reportPath],
+            _repoRoot);
+
+        Assert.True(labVerify.ExitCode == 0, labVerify.CombinedOutput);
+        Assert.True(File.Exists(reportPath));
+
+        using (JsonDocument reportDoc = JsonDocument.Parse(await File.ReadAllTextAsync(reportPath)))
+        {
+            Assert.True(reportDoc.RootElement.GetProperty("passed").GetBoolean());
+            Assert.Equal(0, reportDoc.RootElement.GetProperty("failureCount").GetInt32());
+        }
+
+        // 2. Production gate (-RequireSigned) blocks unsigned-lab bundle fail-closed (QA-03)
+        ProcessExecutionResult prodBlocked = await LifecycleTestFixture.RunPwshFileAsync(
+            verifyScript,
+            ["-ReleaseDir", releaseDir, "-RequireSigned", "-SkipSmokeTests"],
+            _repoRoot);
+
+        Assert.NotEqual(0, prodBlocked.ExitCode);
+        Assert.Contains("BLOCKED (QA-03)", prodBlocked.CombinedOutput, StringComparison.Ordinal);
+
+        // 3. Tampered file fails SHA256SUMS.txt verification
+        string targetFile = Path.Combine(releaseDir, "Gateway", "wwwroot", "index.html");
+        await File.WriteAllTextAsync(targetFile, "<html>tampered</html>");
+
+        ProcessExecutionResult tamperedVerify = await LifecycleTestFixture.RunPwshFileAsync(
+            verifyScript,
+            ["-ReleaseDir", releaseDir, "-SkipSmokeTests"],
+            _repoRoot);
+
+        Assert.NotEqual(0, tamperedVerify.ExitCode);
+        Assert.Contains("Sha256Checksums", tamperedVerify.CombinedOutput, StringComparison.Ordinal);
+    }
+
+    private static void CopyCompiledRoleBinaries(string targetDir, string roleName)
+    {
+        Directory.CreateDirectory(targetDir);
+        string exeName = $"SqlTunnel.{roleName}.exe";
+        string dllName = $"SqlTunnel.{roleName}.dll";
+        File.Copy(Path.Combine(AppContext.BaseDirectory, exeName), Path.Combine(targetDir, exeName), overwrite: true);
+        File.Copy(Path.Combine(AppContext.BaseDirectory, dllName), Path.Combine(targetDir, dllName), overwrite: true);
+    }
+
+    private static void SeedActiveInstallation(string installRoot, string dataRoot, string version)
+    {
+        string gwDir = Path.Combine(installRoot, "Gateway");
+        CopyCompiledRoleBinaries(gwDir, "Gateway");
+        Directory.CreateDirectory(dataRoot);
+        Directory.CreateDirectory(Path.Combine(dataRoot, "state"));
+        Directory.CreateDirectory(Path.Combine(dataRoot, "logs"));
+        Directory.CreateDirectory(Path.Combine(dataRoot, "audit"));
+        Directory.CreateDirectory(Path.Combine(dataRoot, "rollback"));
+
+        byte[] exeBytes = File.ReadAllBytes(Path.Combine(gwDir, "SqlTunnel.Gateway.exe"));
+        byte[] dllBytes = File.ReadAllBytes(Path.Combine(gwDir, "SqlTunnel.Gateway.dll"));
+        string markerFile = Path.Combine(gwDir, "version.txt");
+        File.WriteAllText(markerFile, version);
+        byte[] markerBytes = File.ReadAllBytes(markerFile);
+
+        File.WriteAllText(Path.Combine(dataRoot, "settings.json"), "{\"schemaVersion\":1,\"role\":\"gateway\"}");
+
+        var manifest = new
+        {
+            schemaVersion = 1,
+            role = "Gateway",
+            instanceId = "default",
+            version,
+            serviceName = "SqlTunnelGateway",
+            installRoot = gwDir,
+            dataRoot,
+            files = new Dictionary<string, string>
+            {
+                ["SqlTunnel.Gateway.exe"] = ComputeSha256Hex(exeBytes),
+                ["SqlTunnel.Gateway.dll"] = ComputeSha256Hex(dllBytes),
+                ["version.txt"] = ComputeSha256Hex(markerBytes)
+            }
+        };
+        File.WriteAllText(
+            Path.Combine(dataRoot, "install-manifest.json"),
+            JsonSerializer.Serialize(manifest, IndentedJsonOptions));
+    }
+
+    private static void SeedRollbackSnapshot(
+        string installRoot,
+        string dataRoot,
+        string rollbackSnapshotDir,
+        string previousVersion,
+        string targetVersion)
+    {
+        string gwDir = Path.Combine(installRoot, "Gateway");
+        string binBackupDir = Path.Combine(rollbackSnapshotDir, "binaries");
+        string cfgBackupDir = Path.Combine(rollbackSnapshotDir, "config");
+        Directory.CreateDirectory(binBackupDir);
+        Directory.CreateDirectory(cfgBackupDir);
+
+        var binaryHashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string file in Directory.GetFiles(gwDir, "*", SearchOption.AllDirectories))
+        {
+            string rel = Path.GetRelativePath(gwDir, file).Replace('\\', '/');
+            string dest = Path.Combine(binBackupDir, rel.Replace('/', '\\'));
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            File.Copy(file, dest, overwrite: true);
+            binaryHashes[rel] = ComputeSha256Hex(File.ReadAllBytes(dest));
+        }
+
+        string settingsSrc = Path.Combine(dataRoot, "settings.json");
+        string settingsBackup = Path.Combine(cfgBackupDir, "settings.json");
+        File.Copy(settingsSrc, settingsBackup, overwrite: true);
+        File.Copy(Path.Combine(dataRoot, "install-manifest.json"), Path.Combine(cfgBackupDir, "install-manifest.json"), overwrite: true);
+
+        var rollbackManifest = new
+        {
+            schemaVersion = 1,
+            role = "Gateway",
+            instanceId = "default",
+            serviceName = "SqlTunnelGateway",
+            serviceAccount = "NT SERVICE\\SqlTunnelGateway",
+            installRoot = gwDir,
+            dataRoot,
+            previousVersion,
+            targetVersion,
+            previousWasRunning = false,
+            createdAtUtc = "2026-11-24T12:00:00Z",
+            configSha256 = ComputeSha256Hex(File.ReadAllBytes(settingsBackup)),
+            binaryHashes
+        };
+
+        File.WriteAllText(
+            Path.Combine(rollbackSnapshotDir, "rollback-manifest.json"),
+            JsonSerializer.Serialize(rollbackManifest, IndentedJsonOptions));
+    }
+
+    private static void SeedStagedReleaseBundle(string releaseDir, string version, string repoRoot, bool includeWebAndAllRoles)
+    {
+        string gwDir = Path.Combine(releaseDir, "Gateway");
+        CopyCompiledRoleBinaries(gwDir, "Gateway");
+        File.WriteAllText(Path.Combine(gwDir, "version.txt"), version);
+
+        if (includeWebAndAllRoles)
+        {
+            string gwWeb = Path.Combine(gwDir, "wwwroot");
+            Directory.CreateDirectory(gwWeb);
+            File.WriteAllText(Path.Combine(gwWeb, "index.html"), "<!doctype html><html><body>Gateway</body></html>");
+
+            string cliDir = Path.Combine(releaseDir, "Client");
+            string cliWeb = Path.Combine(cliDir, "wwwroot");
+            CopyCompiledRoleBinaries(cliDir, "Client");
+            Directory.CreateDirectory(cliWeb);
+            File.WriteAllText(Path.Combine(cliWeb, "index.html"), "<!doctype html><html><body>Client</body></html>");
+
+            string trayDir = Path.Combine(releaseDir, "Tray");
+            CopyCompiledRoleBinaries(trayDir, "Tray");
+
+            string cfgDir = Path.Combine(releaseDir, "config");
+            Directory.CreateDirectory(cfgDir);
+            File.Copy(Path.Combine(repoRoot, "config", "gateway.example.json"), Path.Combine(cfgDir, "gateway.example.json"), overwrite: true);
+            File.Copy(Path.Combine(repoRoot, "config", "client.example.json"), Path.Combine(cfgDir, "client.example.json"), overwrite: true);
+
+            foreach (string sub in new[] { "install", "uninstall", "upgrade", "rollback", "verify" })
+            {
+                string srcSub = Path.Combine(repoRoot, "scripts", sub);
+                string dstSub = Path.Combine(releaseDir, "scripts", sub);
+                Directory.CreateDirectory(dstSub);
+                foreach (string ps1 in Directory.GetFiles(srcSub, "*.ps1"))
+                {
+                    File.Copy(ps1, Path.Combine(dstSub, Path.GetFileName(ps1)), overwrite: true);
+                }
+            }
+
+            var sbom = new
+            {
+                bomFormat = "CycloneDX",
+                specVersion = "1.5",
+                serialNumber = $"urn:uuid:{Guid.NewGuid()}",
+                version = 1,
+                metadata = new
+                {
+                    timestamp = "2026-11-24T12:00:00Z",
+                    component = new
+                    {
+                        type = "application",
+                        name = "SqlTunnel",
+                        version
+                    }
+                },
+                components = new[]
+                {
+                    new
+                    {
+                        type = "library",
+                        name = "JsonSchema.Net",
+                        version = "7.0.0",
+                        scope = "required",
+                        purl = "pkg:nuget/JsonSchema.Net@7.0.0"
+                    }
+                }
+            };
+            File.WriteAllText(
+                Path.Combine(releaseDir, "sbom.cdx.json"),
+                JsonSerializer.Serialize(sbom, IndentedJsonOptions));
+        }
+
+        var releaseManifest = new
+        {
+            schemaVersion = 1,
+            product = "SQL Tunnel Gateway",
+            version,
+            configuration = "Release",
+            runtime = "win-x64",
+            framework = "net10.0-windows",
+            builtAtUtc = "2026-11-24T12:00:00Z",
+            source = new { commit = "lab-test", branch = "feat/qa-windows", dirty = false },
+            signing = new
+            {
+                signed = false,
+                mode = "unsigned-lab",
+                productionAllowed = false,
+                reason = "Lab simulation bundle"
+            },
+            components = new[]
+            {
+                new
+                {
+                    name = "SqlTunnel.Gateway",
+                    relativePath = "Gateway/SqlTunnel.Gateway.exe",
+                    sha256 = ComputeSha256Hex(File.ReadAllBytes(Path.Combine(gwDir, "SqlTunnel.Gateway.exe")))
+                }
+            },
+            sbom = "sbom.cdx.json",
+            checksumsFile = "SHA256SUMS.txt"
+        };
+
+        File.WriteAllText(
+            Path.Combine(releaseDir, "release-manifest.json"),
+            JsonSerializer.Serialize(releaseManifest, IndentedJsonOptions));
+
+        string checksumsPath = Path.Combine(releaseDir, "SHA256SUMS.txt");
+        List<string> allFiles = Directory.GetFiles(releaseDir, "*", SearchOption.AllDirectories)
+            .Where(f => !string.Equals(f, checksumsPath, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(f => Path.GetRelativePath(releaseDir, f).Replace('\\', '/'), StringComparer.Ordinal)
+            .ToList();
+
+        var sumLines = new List<string>(allFiles.Count);
+        foreach (string file in allFiles)
+        {
+            string rel = Path.GetRelativePath(releaseDir, file).Replace('\\', '/');
+            string sha = ComputeSha256Hex(File.ReadAllBytes(file));
+            sumLines.Add($"{sha}  {rel}");
+        }
+
+        File.WriteAllLines(checksumsPath, sumLines, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+    }
+
+    private static string ComputeSha256Hex(byte[] data) =>
+        Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+}
