@@ -2,13 +2,59 @@ import { describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { App } from './App';
 import { SqlTunnelApiClient, ApiProblemError } from './api/client';
-import { API_OPERATIONS } from './api/generated';
+import { API_OPERATIONS, type Status } from './api/generated';
+
+const SAMPLE_STATUS: Status = {
+  role: 'client',
+  version: '2.0.0',
+  instanceId: 'default',
+  revision: 1,
+  serviceState: 'running',
+  readiness: 'ready',
+  managementHealthy: true,
+  auditHealthy: true,
+  loggingHealthy: true,
+  startedAt: '2026-11-24T10:00:00Z',
+  observedAt: '2026-11-24T10:01:00Z',
+  activeSessions: 0,
+  pendingSessions: 0,
+  bytesUp: 0,
+  bytesDown: 0,
+  features: {
+    multipleGateways: false,
+    webSocket: false,
+    networkChangeMonitoring: false,
+    ipv6: false,
+    drain: false,
+    routeQuota: false,
+    productionProtection: false,
+    certificateAlerts: false,
+    profileImportExport: false,
+    circuitBreaker: false,
+    periodicProbes: false,
+    connectionStrings: false,
+    marsQualified: false,
+    tray: false,
+    supportBundle: false,
+    offlineUpgrade: false,
+    auditExport: false,
+    secondaryGateway: false,
+  },
+  canMutate: true,
+};
 
 describe('SqlTunnel.Web foundation', () => {
-  it('exposes all 17 OpenAPI operations from generated client', () => {
+  it('exposes all 17 OpenAPI operations and mounts AppShell', () => {
     expect(Object.keys(API_OPERATIONS)).toHaveLength(17);
-    render(<App />);
-    expect(screen.getByTestId('contract-status').textContent).toContain('17 operations');
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ role: 'client', revision: 1, features: SAMPLE_STATUS.features, routes: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const client = new SqlTunnelApiClient({ fetchImpl: fetchMock });
+    render(<App client={client} statusOverride={SAMPLE_STATUS} />);
+    expect(screen.getByRole('navigation')).toBeTruthy();
   });
 
   it('fetches CSRF token and sends X-CSRF-Token with credentials on mutations', async () => {

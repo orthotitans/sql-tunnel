@@ -19,5 +19,5 @@
     "exactOptionalPropertyTypes": false,
     "types": ["vitest/globals", "node"]
   },
-  "include": ["src", "vite.config.ts", "vitest.config.ts", "playwright.config.ts"]
+  "include": ["src", "tests/unit", "vite.config.ts", "vitest.config.ts", "playwright.config.ts"]
 }
