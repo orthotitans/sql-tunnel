@@ -10,11 +10,83 @@ export interface ConnectionStringBundle {
   host: string;
   port: number;
   sqlExpectedServerName: string | null;
+  sqlServerSpn: string | null;
+  authenticationMode: 'sql' | 'windows';
 }
 
 export interface EndpointParts {
   bindAddress: '127.0.0.1' | '::1';
   localPort: number;
+}
+
+export interface BuildConnectionStringOptions {
+  sqlExpectedServerName?: string | null;
+  sqlServerSpn?: string | null;
+  database?: string;
+  includeMars?: boolean;
+  useWindowsAuth?: boolean;
+}
+
+function stripControlChars(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
+function normalizeOptionalValue(value?: string | null): string | null {
+  if (!value) {
+    return null;
+  }
+  const cleaned = stripControlChars(value).trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
+ * Escapes an ADO.NET connection string property value per Microsoft.Data.SqlClient quoting rules
+ * to prevent keyword/semicolon injection.
+ */
+export function escapeAdoNetValue(value: string): string {
+  const sanitized = stripControlChars(value);
+  const needsQuoting =
+    sanitized.length === 0 ||
+    /^\s|\s$/.test(sanitized) ||
+    /[;='"{}]/.test(sanitized);
+
+  if (!needsQuoting) {
+    return sanitized;
+  }
+
+  return `"${sanitized.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Escapes an ODBC or JDBC brace-delimited connection string property value
+ * to prevent keyword/semicolon injection.
+ */
+export function escapeBraceDelimitedValue(
+  value: string,
+  escapeSpecialOdbcChars: boolean,
+): string {
+  const sanitized = stripControlChars(value);
+  const specialPattern = escapeSpecialOdbcChars
+    ? /[\s;={}'"[\]()?*!@]/
+    : /[\s;={}'"]/;
+
+  const needsBraces =
+    sanitized.length === 0 ||
+    /^\s|\s$/.test(sanitized) ||
+    specialPattern.test(sanitized);
+
+  if (!needsBraces) {
+    return sanitized;
+  }
+
+  return `{${sanitized.replace(/}/g, '}}')}}`;
 }
 
 /**
@@ -72,64 +144,77 @@ export function formatSsmsEndpoint(bindAddress: '127.0.0.1' | '::1', localPort: 
 
 /**
  * Generates sanitized, credential-free SQL connection strings and SSMS launch command.
- * NEVER sets TrustServerCertificate=True or includes passwords/usernames.
+ * Defaults to SQL Authentication (no unqualified Integrated Security forced) and NEVER sets
+ * TrustServerCertificate=True or includes passwords/usernames.
  */
 export function buildConnectionStrings(
   parts: EndpointParts,
-  options: {
-    sqlExpectedServerName?: string | null;
-    sqlServerSpn?: string | null;
-    database?: string;
-    includeMars?: boolean;
-  } = {},
+  options: BuildConnectionStringOptions = {},
 ): ConnectionStringBundle {
   const hostLiteral = parts.bindAddress === '::1' ? '[::1]' : parts.bindAddress;
   const serverToken = `${hostLiteral},${parts.localPort}`;
   const ssmsAddress = `tcp:${serverToken}`;
   const ssmsCommand = `ssms.exe -S ${serverToken}`;
-  const expectedName = options.sqlExpectedServerName?.trim() || null;
-  const dbName = options.database?.trim() || 'YourDatabase';
+  const expectedName = normalizeOptionalValue(options.sqlExpectedServerName);
+  const spn = normalizeOptionalValue(options.sqlServerSpn);
+  const dbName = normalizeOptionalValue(options.database) ?? 'YourDatabase';
+  const useWindowsAuth = Boolean(options.useWindowsAuth);
 
   const adoParts = [
     `Server=${serverToken}`,
-    `Database=${dbName}`,
+    `Database=${escapeAdoNetValue(dbName)}`,
     'Encrypt=True',
     'TrustServerCertificate=False',
   ];
   if (expectedName) {
-    adoParts.push(`HostNameInCertificate=${expectedName}`);
+    adoParts.push(`HostNameInCertificate=${escapeAdoNetValue(expectedName)}`);
   }
   if (options.includeMars) {
     adoParts.push('MultipleActiveResultSets=True');
   }
-  adoParts.push('Integrated Security=True');
+  if (useWindowsAuth) {
+    adoParts.push('Integrated Security=True');
+    if (spn) {
+      adoParts.push(`ServerSPN=${escapeAdoNetValue(spn)}`);
+    }
+  }
 
   const odbcParts = [
     'Driver={ODBC Driver 18 for SQL Server}',
     `Server=${ssmsAddress}`,
-    `Database=${dbName}`,
+    `Database=${escapeBraceDelimitedValue(dbName, true)}`,
     'Encrypt=yes',
     'TrustServerCertificate=no',
   ];
   if (expectedName) {
-    odbcParts.push(`HostNameInCertificate=${expectedName}`);
+    odbcParts.push(`HostNameInCertificate=${escapeBraceDelimitedValue(expectedName, true)}`);
   }
   if (options.includeMars) {
     odbcParts.push('MARS_Connection=yes');
   }
-  odbcParts.push('Trusted_Connection=yes');
+  if (useWindowsAuth) {
+    odbcParts.push('Trusted_Connection=yes');
+    if (spn) {
+      odbcParts.push(`ServerSPN=${escapeBraceDelimitedValue(spn, true)}`);
+    }
+  }
 
   const jdbcHost = parts.bindAddress === '::1' ? '[::1]' : parts.bindAddress;
   const jdbcParts = [
     `jdbc:sqlserver://${jdbcHost}:${parts.localPort}`,
-    `databaseName=${dbName}`,
+    `databaseName=${escapeBraceDelimitedValue(dbName, false)}`,
     'encrypt=true',
     'trustServerCertificate=false',
   ];
   if (expectedName) {
-    jdbcParts.push(`hostNameInCertificate=${expectedName}`);
+    jdbcParts.push(`hostNameInCertificate=${escapeBraceDelimitedValue(expectedName, false)}`);
   }
-  jdbcParts.push('integratedSecurity=true');
+  if (useWindowsAuth) {
+    jdbcParts.push('integratedSecurity=true');
+    if (spn) {
+      jdbcParts.push(`serverSpn=${escapeBraceDelimitedValue(spn, false)}`);
+    }
+  }
 
   return {
     ssmsAddress,
@@ -140,5 +225,7 @@ export function buildConnectionStrings(
     host: hostLiteral,
     port: parts.localPort,
     sqlExpectedServerName: expectedName,
+    sqlServerSpn: spn,
+    authenticationMode: useWindowsAuth ? 'windows' : 'sql',
   };
 }

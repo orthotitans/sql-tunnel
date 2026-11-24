@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { RouteSummary } from '../../api/generated';
+import { useFocusTrap } from '../../shared/useFocusTrap';
 import type { ClientMappingConfig } from './types';
 import { buildConnectionStrings, resolveEndpointParts } from './connectionStrings';
 
@@ -18,33 +19,30 @@ export function ConnectionHelperModal({
 }: ConnectionHelperModalProps) {
   const [database, setDatabase] = useState('YourDatabase');
   const [includeMars, setIncludeMars] = useState(false);
+  const [useWindowsAuth, setUseWindowsAuth] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  const routeId = route?.id ?? null;
 
   useEffect(() => {
-    if (!route) {
+    if (routeId === null) {
       return;
     }
     setCopiedKey(null);
     setCopyError(null);
     setIncludeMars(false);
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const timer = window.setTimeout(() => closeBtnRef.current?.focus(), 0);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener('keydown', onKey);
-      previousFocusRef.current?.focus();
-    };
-  }, [route, onClose]);
+    setUseWindowsAuth(false);
+  }, [routeId]);
+
+  useFocusTrap({
+    open: route !== null,
+    containerRef: dialogRef,
+    initialFocusRef: closeBtnRef,
+    onEscape: onClose,
+  });
 
   if (!route) {
     return null;
@@ -72,6 +70,7 @@ export function ConnectionHelperModal({
         sqlServerSpn: mapping?.sqlServerSpn ?? null,
         database,
         includeMars: marsQualified && includeMars,
+        useWindowsAuth,
       })
     : null;
 
@@ -86,10 +85,12 @@ export function ConnectionHelperModal({
       }}
     >
       <div
+        ref={dialogRef}
         className="st-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="conn-helper-title"
+        tabIndex={-1}
       >
         <div className="st-modal-header">
           <h2 id="conn-helper-title" className="st-modal-title">
@@ -138,6 +139,17 @@ export function ConnectionHelperModal({
                 />
               </div>
 
+              <div className="st-field" style={{ justifyContent: 'flex-end' }}>
+                <label className="st-checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={useWindowsAuth}
+                    onChange={(e) => setUseWindowsAuth(e.target.checked)}
+                  />
+                  <span>Windows Integrated Auth (Kerberos/SPN — requires qualification)</span>
+                </label>
+              </div>
+
               {marsQualified && (
                 <div className="st-field" style={{ justifyContent: 'flex-end' }}>
                   <label className="st-checkbox-row">
@@ -151,6 +163,23 @@ export function ConnectionHelperModal({
                 </div>
               )}
             </div>
+
+            {useWindowsAuth ? (
+              <div className="st-banner st-banner-warning" role="note">
+                <span>
+                  <strong>Windows Integrated Auth (SQL-03):</strong> Requires Kerberos/SPN qualification.
+                  {bundle.sqlServerSpn
+                    ? ` Emitting ServerSPN=${bundle.sqlServerSpn}.`
+                    : ' No sqlServerSpn is configured on this mapping; set sqlServerSpn (e.g. MSSQLSvc/host:1433) so Kerberos does not fall back to NTLM.'}
+                </span>
+              </div>
+            ) : (
+              <p className="st-routes-subtitle">
+                Defaulting to <strong>SQL Authentication</strong>: supply user-managed driver credentials (
+                <code className="st-code">User ID</code> / <code className="st-code">SqlCredential</code>) in your
+                application.
+              </p>
+            )}
 
             {([
               { key: 'ssms-addr', label: 'SSMS Server Address', value: bundle.ssmsAddress },

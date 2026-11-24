@@ -840,7 +840,7 @@ export class SqlTunnelTestServer {
         return;
       }
       if (!this.state.status.features.drain) {
-        this.sendProblem(res, reqMeta, 403, 'FEATURE_DISABLED', 'Feature disabled', 'Drain feature flag is disabled.');
+        this.sendProblem(res, reqMeta, 409, 'FEATURE_DISABLED', 'Feature disabled', 'Drain feature flag is disabled.');
         return;
       }
       const routeId = decodeURIComponent(drainMatch[1]!);
@@ -954,7 +954,7 @@ export class SqlTunnelTestServer {
         return;
       }
       if (!this.state.status.features.profileImportExport) {
-        this.sendProblem(res, reqMeta, 403, 'FEATURE_DISABLED', 'Feature disabled', 'profileImportExport flag is off.');
+        this.sendProblem(res, reqMeta, 409, 'FEATURE_DISABLED', 'Feature disabled', 'profileImportExport flag is off.');
         return;
       }
       const validation = validateCandidateConfig(body, this.state.status.role);
@@ -974,7 +974,7 @@ export class SqlTunnelTestServer {
         return;
       }
       if (!this.state.status.features.profileImportExport) {
-        this.sendProblem(res, reqMeta, 403, 'FEATURE_DISABLED', 'Feature disabled', 'profileImportExport flag is off.');
+        this.sendProblem(res, reqMeta, 409, 'FEATURE_DISABLED', 'Feature disabled', 'profileImportExport flag is off.');
         return;
       }
       if (!this.state.config) {
@@ -988,7 +988,7 @@ export class SqlTunnelTestServer {
     // POST /support/export
     if (method === 'POST' && apiPath === '/support/export') {
       if (!this.state.status.features.supportBundle) {
-        this.sendProblem(res, reqMeta, 403, 'FEATURE_DISABLED', 'Feature disabled', 'supportBundle flag is off.');
+        this.sendProblem(res, reqMeta, 409, 'FEATURE_DISABLED', 'Feature disabled', 'supportBundle flag is off.');
         return;
       }
       const zip = buildMinimalZip(
@@ -1013,7 +1013,7 @@ export class SqlTunnelTestServer {
         return;
       }
       if (!this.state.status.features.auditExport) {
-        this.sendProblem(res, reqMeta, 403, 'FEATURE_DISABLED', 'Feature disabled', 'auditExport flag is off.');
+        this.sendProblem(res, reqMeta, 409, 'FEATURE_DISABLED', 'Feature disabled', 'auditExport flag is off.');
         return;
       }
       const zip = buildMinimalZip(

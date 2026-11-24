@@ -60,18 +60,24 @@ export function ConfigLimitsTab({
   const [rawJson, setRawJson] = useState<string>('');
   const [jsonParseError, setJsonParseError] = useState<string | null>(null);
   const [confirmProduction, setConfirmProduction] = useState<boolean>(false);
+  const [numericText, setNumericText] = useState<Record<string, string>>({});
 
   useEffect(() => {
     if (savedConfig && !conflictProblem) {
       setDraft(savedConfig);
       setRawJson(JSON.stringify(savedConfig, null, 2));
       setJsonParseError(null);
+      setNumericText({});
     }
   }, [savedConfig, conflictProblem]);
 
   const isDirty =
     Boolean(savedConfig && draft) &&
     JSON.stringify(savedConfig) !== JSON.stringify(draft);
+
+  const hasInvalidNumericInput = Object.values(numericText).some(
+    (val) => !/^-?\d+$/.test(val.trim()),
+  );
 
   const updateDraft = (updater: (prev: Config) => Config) => {
     setDraft((prev) => {
@@ -83,28 +89,44 @@ export function ConfigLimitsTab({
     });
   };
 
+  const handleNumericFieldChange = (
+    fieldId: string,
+    rawVal: string,
+    applyParsed: (parsed: number) => void,
+  ) => {
+    setNumericText((prev) => ({ ...prev, [fieldId]: rawVal }));
+    const trimmed = rawVal.trim();
+    if (trimmed === '' || !/^-?\d+$/.test(trimmed)) {
+      return;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isNaN(parsed)) {
+      applyParsed(parsed);
+    }
+  };
+
   const handleLimitChange = (key: keyof Limits, rawVal: string) => {
-    const parsed = Number.parseInt(rawVal, 10);
-    if (Number.isNaN(parsed)) return;
-    updateDraft((prev) => ({
-      ...prev,
-      limits: {
-        ...prev.limits,
-        [key]: parsed,
-      },
-    }));
+    handleNumericFieldChange(`limits.${key}`, rawVal, (parsed) => {
+      updateDraft((prev) => ({
+        ...prev,
+        limits: {
+          ...prev.limits,
+          [key]: parsed,
+        },
+      }));
+    });
   };
 
   const handleLoggingChange = (key: keyof Logging, rawVal: string) => {
-    const parsed = Number.parseInt(rawVal, 10);
-    if (Number.isNaN(parsed)) return;
-    updateDraft((prev) => ({
-      ...prev,
-      logging: {
-        ...prev.logging,
-        [key]: parsed,
-      },
-    }));
+    handleNumericFieldChange(`logging.${key}`, rawVal, (parsed) => {
+      updateDraft((prev) => ({
+        ...prev,
+        logging: {
+          ...prev.logging,
+          [key]: parsed,
+        },
+      }));
+    });
   };
 
   const handleManagementChange = <K extends keyof Management>(key: K, value: Management[K]) => {
@@ -137,6 +159,7 @@ export function ConfigLimitsTab({
         return;
       }
       setJsonParseError(null);
+      setNumericText({});
       setDraft(parsed);
     } catch (err) {
       setJsonParseError(err instanceof Error ? err.message : 'Invalid JSON syntax.');
@@ -148,6 +171,7 @@ export function ConfigLimitsTab({
     setDraft(savedConfig);
     setRawJson(JSON.stringify(savedConfig, null, 2));
     setJsonParseError(null);
+    setNumericText({});
     onDismissConflict();
   };
 
@@ -271,7 +295,7 @@ export function ConfigLimitsTab({
             type="button"
             className="settings-btn"
             onClick={() => void onValidate(draft)}
-            disabled={validating || saving || Boolean(jsonParseError)}
+            disabled={validating || saving || Boolean(jsonParseError) || hasInvalidNumericInput}
           >
             {validating ? 'Validating...' : 'Validate (Dry Run)'}
           </button>
@@ -287,7 +311,14 @@ export function ConfigLimitsTab({
             type="button"
             className="settings-btn settings-btn-primary"
             onClick={() => void onSave(draft, confirmProduction)}
-            disabled={!canMutate || saving || validating || Boolean(jsonParseError)}
+            disabled={
+              !canMutate ||
+              !isDirty ||
+              saving ||
+              validating ||
+              Boolean(jsonParseError) ||
+              hasInvalidNumericInput
+            }
           >
             {saving ? 'Saving...' : 'Save Configuration'}
           </button>
@@ -457,11 +488,12 @@ export function ConfigLimitsTab({
                   min={1}
                   max={65535}
                   className="settings-input"
-                  value={draft.management.port}
-                  onChange={(e) => {
-                    const port = Number.parseInt(e.target.value, 10);
-                    if (!Number.isNaN(port)) handleManagementChange('port', port);
-                  }}
+                  value={numericText['management.port'] ?? String(draft.management.port)}
+                  onChange={(e) =>
+                    handleNumericFieldChange('management.port', e.target.value, (port) =>
+                      handleManagementChange('port', port),
+                    )
+                  }
                 />
               </div>
 
@@ -507,7 +539,7 @@ export function ConfigLimitsTab({
                     min={field.min}
                     max={field.max}
                     className="settings-input"
-                    value={draft.limits[field.key]}
+                    value={numericText[`limits.${field.key}`] ?? String(draft.limits[field.key])}
                     onChange={(e) => handleLimitChange(field.key, e.target.value)}
                   />
                   <span className="settings-hint">
@@ -532,7 +564,7 @@ export function ConfigLimitsTab({
                     min={field.min}
                     max={field.max}
                     className="settings-input"
-                    value={draft.logging[field.key]}
+                    value={numericText[`logging.${field.key}`] ?? String(draft.logging[field.key])}
                     onChange={(e) => handleLoggingChange(field.key, e.target.value)}
                   />
                   <span className="settings-hint">

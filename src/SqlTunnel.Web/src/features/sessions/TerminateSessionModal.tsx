@@ -1,5 +1,6 @@
-import { useEffect, useRef } from 'react';
+import { useRef } from 'react';
 import type { Session } from '../../api/generated';
+import { useFocusTrap } from '../../shared/useFocusTrap';
 
 export interface TerminateSessionModalProps {
   session: Session | null;
@@ -16,46 +17,17 @@ export function TerminateSessionModal({
   onConfirm,
   onCancel,
 }: TerminateSessionModalProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const confirmBtnRef = useRef<HTMLButtonElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
 
-  useEffect(() => {
-    if (!session) {
-      return;
-    }
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const timer = window.setTimeout(() => {
-      cancelBtnRef.current?.focus();
-    }, 0);
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !submitting) {
-        event.preventDefault();
-        onCancel();
-      } else if (event.key === 'Tab') {
-        const focusables = [cancelBtnRef.current, confirmBtnRef.current].filter(
-          (el): el is HTMLButtonElement => Boolean(el && !el.disabled),
-        );
-        if (focusables.length === 2) {
-          if (event.shiftKey && document.activeElement === focusables[0]) {
-            event.preventDefault();
-            focusables[1]?.focus();
-          } else if (!event.shiftKey && document.activeElement === focusables[1]) {
-            event.preventDefault();
-            focusables[0]?.focus();
-          }
-        }
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener('keydown', handleKeyDown);
-      previousFocusRef.current?.focus();
-    };
-  }, [session, submitting, onCancel]);
+  useFocusTrap({
+    open: session !== null,
+    containerRef: dialogRef,
+    initialFocusRef: cancelBtnRef,
+    onEscape: onCancel,
+    canEscape: !submitting,
+  });
 
   if (!session) {
     return null;
@@ -72,11 +44,13 @@ export function TerminateSessionModal({
       }}
     >
       <div
+        ref={dialogRef}
         className="st-ss-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="terminate-session-title"
         aria-describedby="terminate-session-desc"
+        tabIndex={-1}
       >
         <div className="st-ss-modal-header">
           <h2 id="terminate-session-title" className="st-ss-modal-title">

@@ -106,4 +106,140 @@ describe('SqlTunnel.Web foundation', () => {
     const client = new SqlTunnelApiClient({ fetchImpl: fetchMock });
     await expect(client.getStatus()).rejects.toBeInstanceOf(ApiProblemError);
   });
+
+  it('refreshes CSRF token and retries once on 403 ACCESS_DENIED / CSRF failure for JSON mutations', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ token: 'stale-csrf-token' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            type: 'urn:sqltunnel:error:ACCESS_DENIED',
+            title: 'Access denied',
+            status: 403,
+            detail: 'CSRF_INVALID: Anti-CSRF token is expired.',
+            code: 'ACCESS_DENIED',
+            correlationId: '11112222-3333-4444-5555-666677778888',
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/problem+json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ token: 'fresh-csrf-token' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            correlationId: '00112233-4455-6677-8899-aabbccddeeff',
+            routeId: 'sql-a',
+            observedAt: '2026-11-24T12:00:00Z',
+            stages: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const client = new SqlTunnelApiClient({ fetchImpl: fetchMock });
+    const diag = await client.testRoute('sql-a');
+
+    expect(diag.routeId).toBe('sql-a');
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect((fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>)['X-CSRF-Token']).toBe(
+      'stale-csrf-token',
+    );
+    expect((fetchMock.mock.calls[3]?.[1]?.headers as Record<string, string>)['X-CSRF-Token']).toBe(
+      'fresh-csrf-token',
+    );
+  });
+
+  it('refreshes CSRF token and retries once for binary ZIP exports and stops after one retry', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ token: 'stale-export-csrf' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            type: 'urn:sqltunnel:error:ACCESS_DENIED',
+            title: 'CSRF invalid',
+            status: 403,
+            detail: 'CSRF_INVALID',
+            code: 'ACCESS_DENIED',
+            correlationId: 'aaaa2222-3333-4444-5555-666677778888',
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/problem+json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ token: 'fresh-export-csrf' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('zip-ok', {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/zip',
+            'Content-Disposition': 'attachment; filename="support-retry.zip"',
+          },
+        }),
+      )
+      // Second call (exportAudit) fails twice with 403 and must not loop forever
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            type: 'urn:sqltunnel:error:ACCESS_DENIED',
+            title: 'Access denied',
+            status: 403,
+            detail: 'CSRF_INVALID',
+            code: 'ACCESS_DENIED',
+            correlationId: 'bbbb2222-3333-4444-5555-666677778888',
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/problem+json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ token: 'fresh-export-csrf-2' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            type: 'urn:sqltunnel:error:ACCESS_DENIED',
+            title: 'Access denied',
+            status: 403,
+            detail: 'Admin required',
+            code: 'ACCESS_DENIED',
+            correlationId: 'cccc2222-3333-4444-5555-666677778888',
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/problem+json' } },
+        ),
+      );
+
+    const client = new SqlTunnelApiClient({ fetchImpl: fetchMock });
+    const support = await client.exportSupport();
+    expect(support.filename).toBe('support-retry.zip');
+    expect(support.sizeBytes).toBe(6);
+    expect((fetchMock.mock.calls[3]?.[1]?.headers as Record<string, string>)['X-CSRF-Token']).toBe(
+      'fresh-export-csrf',
+    );
+
+    await expect(client.exportAudit()).rejects.toBeInstanceOf(ApiProblemError);
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+  });
 });

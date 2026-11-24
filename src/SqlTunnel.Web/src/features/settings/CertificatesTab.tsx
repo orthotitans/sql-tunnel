@@ -139,7 +139,11 @@ export function CertificatesTab({ apiClient }: CertificatesTabProps) {
 
       {error && hasLoadedRef.current && (
         <div className="settings-banner settings-banner-warn" role="status">
-          [STALE] Unable to refresh certificates. Showing snapshot from {lastLoadedAt ?? 'earlier'}.
+          [STALE] Unable to refresh certificates (
+          {typeof error === 'string'
+            ? error
+            : `${error.code}: ${error.detail} (Correlation ID: ${error.correlationId})`}
+          ). Showing snapshot from {lastLoadedAt ?? 'earlier'}.
         </div>
       )}
 

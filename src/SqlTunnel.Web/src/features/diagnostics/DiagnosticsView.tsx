@@ -181,8 +181,11 @@ export function DiagnosticsView({
       {routesError && hasLoadedRoutesRef.current && (
         <div className="diag-banner diag-banner-stale" role="status">
           <span>
-            [STALE] Unable to refresh {routeTerm.toLowerCase()} list. Showing snapshot from{' '}
-            {lastRoutesLoadedAt ?? 'earlier'}.
+            [STALE] Unable to refresh {routeTerm.toLowerCase()} list (
+            {typeof routesError === 'string'
+              ? routesError
+              : `${routesError.code}: ${routesError.detail} (Correlation ID: ${routesError.correlationId})`}
+            ). Showing snapshot from {lastRoutesLoadedAt ?? 'earlier'}.
           </span>
           <button type="button" className="diag-btn" onClick={() => void loadRoutes()}>
             Retry

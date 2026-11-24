@@ -9,7 +9,12 @@ export interface ProfileImportExportTabProps {
   canMutate: boolean;
   savedConfig: Config | null;
   etag: string | null;
-  onApplyImportedConfig: (candidate: Config) => Promise<boolean>;
+  saving?: boolean;
+  saveError?: Problem | string | null;
+  conflictProblem?: Problem | null;
+  onReload?: () => Promise<void>;
+  onDismissConflict?: () => void;
+  onApplyImportedConfig: (candidate: Config, confirmProduction: boolean) => Promise<boolean>;
 }
 
 export function ProfileImportExportTab({
@@ -18,6 +23,11 @@ export function ProfileImportExportTab({
   canMutate,
   savedConfig,
   etag,
+  saving = false,
+  saveError = null,
+  conflictProblem = null,
+  onReload,
+  onDismissConflict,
   onApplyImportedConfig,
 }: ProfileImportExportTabProps) {
   const [exporting, setExporting] = useState<boolean>(false);
@@ -30,6 +40,7 @@ export function ProfileImportExportTab({
   const [previewResult, setPreviewResult] = useState<ImportPreview | null>(null);
   const [previewError, setPreviewError] = useState<Problem | string | null>(null);
   const [confirmedImport, setConfirmedImport] = useState<boolean>(false);
+  const [confirmProduction, setConfirmProduction] = useState<boolean>(false);
   const [applying, setApplying] = useState<boolean>(false);
   const [applyNotice, setApplyNotice] = useState<string | null>(null);
 
@@ -120,10 +131,11 @@ export function ProfileImportExportTab({
       const candidateToCommit: Config = savedConfig
         ? { ...previewResult.candidate, revision: savedConfig.revision }
         : previewResult.candidate;
-      const ok = await onApplyImportedConfig(candidateToCommit);
+      const ok = await onApplyImportedConfig(candidateToCommit, confirmProduction);
       if (ok) {
         setApplyNotice('Imported configuration committed successfully.');
         setConfirmedImport(false);
+        setConfirmProduction(false);
       }
     } finally {
       setApplying(false);
@@ -152,6 +164,17 @@ export function ProfileImportExportTab({
     previewResult?.valid && previewResult.candidate
       ? computeConfigDiff(savedConfig, previewResult.candidate)
       : [];
+
+  const candidateNeedsProductionConfirm = Boolean(
+    previewResult?.valid &&
+      previewResult.candidate &&
+      (savedConfig?.features.productionProtection ||
+        previewResult.candidate.features.productionProtection ||
+        (previewResult.candidate.role === 'gateway' &&
+          previewResult.candidate.routes.some((r) => r.protected || r.environment === 'prod')) ||
+        (previewResult.candidate.role === 'client' &&
+          previewResult.candidate.mappings.some((m) => m.environment === 'prod'))),
+  );
 
   return (
     <div className="settings-panel">
@@ -331,12 +354,84 @@ export function ProfileImportExportTab({
               <button
                 type="button"
                 className="settings-btn settings-btn-primary"
-                disabled={!confirmedImport || applying}
+                disabled={!confirmedImport || applying || saving}
                 onClick={() => void handleApply()}
               >
-                {applying ? 'Applying...' : 'Apply Imported Configuration'}
+                {applying || saving ? 'Applying...' : 'Apply Imported Configuration'}
               </button>
             </div>
+          </div>
+        )}
+
+        {candidateNeedsProductionConfirm && (
+          <label className="settings-feature-item" data-testid="import-confirm-production-row">
+            <input
+              type="checkbox"
+              checked={confirmProduction}
+              onChange={(e) => setConfirmProduction(e.target.checked)}
+            />
+            <span>
+              <strong>Confirm production-protected changes</strong> (sends{' '}
+              <code>X-Confirm-Production: true</code> header when committing protected or production
+              routes).
+            </span>
+          </label>
+        )}
+
+        {conflictProblem && (
+          <div className="settings-banner settings-banner-error" role="alert" data-testid="import-conflict-banner">
+            <div>
+              <strong>[CONFLICT / REVISION MISMATCH]</strong> {conflictProblem.code} (
+              {conflictProblem.status}): {conflictProblem.detail} (Correlation ID:{' '}
+              {conflictProblem.correlationId})
+            </div>
+            <p className="settings-hint">
+              Your imported candidate is preserved above. Reload the latest configuration to update the
+              revision and ETag before applying again.
+            </p>
+            <div className="settings-toolbar-group">
+              {onReload && (
+                <button
+                  type="button"
+                  className="settings-btn settings-btn-primary"
+                  onClick={async () => {
+                    onDismissConflict?.();
+                    await onReload();
+                  }}
+                >
+                  Reload Latest Config
+                </button>
+              )}
+              {onDismissConflict && (
+                <button type="button" className="settings-btn" onClick={onDismissConflict}>
+                  Dismiss
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {saveError && !conflictProblem && (
+          <div className="settings-banner settings-banner-error" role="alert" data-testid="import-save-error-banner">
+            {typeof saveError === 'string' ? (
+              <span>{saveError}</span>
+            ) : (
+              <div>
+                <strong>
+                  {saveError.code} ({saveError.status}):
+                </strong>{' '}
+                {saveError.detail} (Correlation ID: {saveError.correlationId})
+                {saveError.fieldErrors && saveError.fieldErrors.length > 0 && (
+                  <ul>
+                    {saveError.fieldErrors.map((fe, idx) => (
+                      <li key={`${fe.field}-${idx}`}>
+                        <code>{fe.field}</code>: {fe.message}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
           </div>
         )}
 

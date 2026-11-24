@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useFocusTrap } from '../../shared/useFocusTrap';
 
 export interface ProtectedConfirmModalProps {
   open: boolean;
@@ -26,40 +27,28 @@ export function ProtectedConfirmModal({
   onCancel,
 }: ProtectedConfirmModalProps) {
   const [typedId, setTypedId] = useState('');
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const cancelRef = useRef<HTMLButtonElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const requiresTypedId = isProtected || isProduction;
   const canConfirm = !submitting && (!requiresTypedId || typedId.trim() === targetId);
 
   useEffect(() => {
     if (!open) {
+      setTypedId('');
       return;
     }
     setTypedId('');
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const focusTimer = window.setTimeout(() => {
-      if (requiresTypedId && inputRef.current) {
-        inputRef.current.focus();
-      } else {
-        cancelRef.current?.focus();
-      }
-    }, 0);
+  }, [open, targetId]);
 
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !submitting) {
-        event.preventDefault();
-        onCancel();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.clearTimeout(focusTimer);
-      window.removeEventListener('keydown', handleKeyDown);
-      previousFocusRef.current?.focus();
-    };
-  }, [open, requiresTypedId, submitting, onCancel]);
+  useFocusTrap({
+    open,
+    containerRef: dialogRef,
+    initialFocusRef: requiresTypedId ? inputRef : cancelRef,
+    onEscape: onCancel,
+    canEscape: !submitting,
+  });
 
   if (!open) {
     return null;
@@ -76,11 +65,13 @@ export function ProtectedConfirmModal({
       }}
     >
       <div
+        ref={dialogRef}
         className="st-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="protected-confirm-title"
         aria-describedby="protected-confirm-desc"
+        tabIndex={-1}
       >
         <div className="st-modal-header">
           <h2 id="protected-confirm-title" className="st-modal-title">

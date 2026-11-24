@@ -11,6 +11,7 @@ export interface UseAdaptivePollingOptions<T> {
   hiddenIntervalMs?: number;
   errorIntervalMs?: number;
   immediate?: boolean;
+  resetKey?: string | number;
 }
 
 export interface UseAdaptivePollingResult<T> {
@@ -54,6 +55,7 @@ export function useAdaptivePolling<T>({
   hiddenIntervalMs = POLL_INTERVAL_HIDDEN_MS,
   errorIntervalMs = POLL_INTERVAL_ERROR_MS,
   immediate = true,
+  resetKey,
 }: UseAdaptivePollingOptions<T>): UseAdaptivePollingResult<T> {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<unknown>(null);
@@ -175,7 +177,7 @@ export function useAdaptivePolling<T>({
       inFlightRef.current?.abort();
       inFlightRef.current = null;
     };
-  }, [enabled, immediate, runFetch, scheduleNext, clearTimer]);
+  }, [enabled, immediate, resetKey, runFetch, scheduleNext, clearTimer]);
 
   useEffect(() => {
     if (!enabled || typeof document === 'undefined') {

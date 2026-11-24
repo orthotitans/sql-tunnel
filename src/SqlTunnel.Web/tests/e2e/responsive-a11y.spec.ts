@@ -119,7 +119,7 @@ test.describe('Responsive viewports, all 7 views, and WCAG 2.2 AA accessibility'
         expect(text.length).toBeGreaterThan(0);
       }
 
-      // 3. Keyboard ArrowDown / Enter across Primary navigation tabs
+      // 3. Keyboard ArrowDown / Enter across Primary navigation tabs + single h1 per page
       const overviewTab = page.locator('button[data-nav-tab="overview"]');
       await overviewTab.focus();
       await page.keyboard.press('ArrowDown');
@@ -128,8 +128,9 @@ test.describe('Responsive viewports, all 7 views, and WCAG 2.2 AA accessibility'
       await page.keyboard.press('Enter');
       await expect(routesTab).toHaveAttribute('aria-current', 'page');
       await expect(page.getByRole('heading', { name: 'Local Mappings' })).toBeVisible();
+      await expect(page.locator('h1')).toHaveCount(1);
 
-      // 4. Open Connection Helper modal via keyboard Enter and dismiss via Escape restoring focus
+      // 4. Open Connection Helper modal via keyboard Enter, verify Tab / Shift+Tab focus trap, and dismiss via Escape restoring focus
       const connBtn = page
         .getByTestId('route-card-sql-dev')
         .getByRole('button', { name: /Connection Strings/i });
@@ -139,9 +140,118 @@ test.describe('Responsive viewports, all 7 views, and WCAG 2.2 AA accessibility'
       await expect(dialog).toBeVisible();
       await expect(dialog).toHaveAttribute('aria-modal', 'true');
 
+      const focusableCount = await dialog
+        .locator('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])')
+        .count();
+      expect(focusableCount).toBeGreaterThanOrEqual(4);
+
+      for (let step = 0; step < focusableCount + 2; step += 1) {
+        await page.keyboard.press('Tab');
+        const insideDialog = await page.evaluate(() => {
+          const dlg = document.querySelector('[role="dialog"]');
+          return Boolean(dlg && document.activeElement && dlg.contains(document.activeElement));
+        });
+        expect(insideDialog).toBe(true);
+      }
+
+      // Shift+Tab from Close (first focusable) wraps to Done (last focusable) inside dialog
+      const closeBtn = dialog.getByRole('button', { name: 'Close', exact: true });
+      await closeBtn.focus();
+      await page.keyboard.press('Shift+Tab');
+      await expect(dialog.getByRole('button', { name: 'Done', exact: true })).toBeFocused();
+
       await page.keyboard.press('Escape');
       await expect(dialog).toBeHidden();
       await expect(connBtn).toBeFocused();
+
+      monitor.assertClean();
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test('dark-mode theme propagates cleanly across all 7 views and modals with high contrast', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const server = await startServer(createClientState());
+    const monitor = attachRuntimeMonitor(page);
+
+    const viewSurfaceSelectors: Record<(typeof ALL_TABS)[number], string> = {
+      overview: '.panel',
+      routes: '.st-route-card',
+      sessions: '.st-utilization-card',
+      diagnostics: '.diag-controls',
+      logs: '.logs-filters',
+      settings: '.settings-card',
+      setup: '.panel',
+    };
+
+    try {
+      await page.goto(server.baseUrl);
+      await expect(page.getByTestId('connection-pill')).toContainText('Ready');
+
+      // Ensure dark theme is active
+      const currentTheme = await page.evaluate(() =>
+        document.documentElement.getAttribute('data-theme'),
+      );
+      if (currentTheme !== 'dark') {
+        await page.getByTestId('theme-toggle').click();
+      }
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+
+      for (const tab of ALL_TABS) {
+        await page.locator(`button[data-nav-tab="${tab}"]`).click();
+        const surfaceSelector = viewSurfaceSelectors[tab];
+        const surface = page.locator(surfaceSelector).first();
+        await expect(surface).toBeVisible();
+
+        const colors = await surface.evaluate((el) => {
+          const style = window.getComputedStyle(el);
+          const parseRgb = (rgbStr: string) => {
+            const match = rgbStr.match(/\d+/g);
+            if (!match || match.length < 3) return [255, 255, 255];
+            return [Number(match[0]), Number(match[1]), Number(match[2])];
+          };
+          const luminance = (rgb: number[]) =>
+            (0.2126 * rgb[0]! + 0.7152 * rgb[1]! + 0.0722 * rgb[2]!) / 255;
+
+          const bg = parseRgb(style.backgroundColor);
+          const fg = parseRgb(style.color);
+          return {
+            bgRaw: style.backgroundColor,
+            fgRaw: style.color,
+            bgLum: luminance(bg),
+            fgLum: luminance(fg),
+          };
+        });
+
+        expect(colors.bgLum, `Expected dark background on ${tab} (${colors.bgRaw})`).toBeLessThan(0.2);
+        expect(colors.fgLum, `Expected light text on ${tab} (${colors.fgRaw})`).toBeGreaterThan(0.5);
+      }
+
+      // Check single h1 on Sessions view too
+      await page.locator('button[data-nav-tab="sessions"]').click();
+      await expect(page.locator('h1')).toHaveCount(1);
+
+      // Check modal dark surface styling on Routes view
+      await page.locator('button[data-nav-tab="routes"]').click();
+      await page
+        .getByTestId('route-card-sql-dev')
+        .getByRole('button', { name: /Connection Strings/i })
+        .click();
+      const modal = page.locator('.st-modal');
+      await expect(modal).toBeVisible();
+      const modalColors = await modal.evaluate((el) => {
+        const style = window.getComputedStyle(el);
+        const matchBg = style.backgroundColor.match(/\d+/g) ?? ['255', '255', '255'];
+        const matchFg = style.color.match(/\d+/g) ?? ['0', '0', '0'];
+        const lum = (m: string[]) =>
+          (0.2126 * Number(m[0]) + 0.7152 * Number(m[1]) + 0.0722 * Number(m[2])) / 255;
+        return { bgLum: lum(matchBg), fgLum: lum(matchFg) };
+      });
+      expect(modalColors.bgLum).toBeLessThan(0.2);
+      expect(modalColors.fgLum).toBeGreaterThan(0.5);
 
       monitor.assertClean();
     } finally {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiProblemError, SqlTunnelApiClient } from '../../api/client';
 import type { Config, Diagnostic, RouteSummary, Status } from '../../api/generated';
+import { useAdaptivePolling } from '../../shared/useAdaptivePolling';
 import { ConnectionHelperModal } from './ConnectionHelperModal';
 import { DrainRouteModal } from './DrainRouteModal';
 import { ProtectedConfirmModal } from './ProtectedConfirmModal';
@@ -88,11 +89,9 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
   const [etag, setEtag] = useState<string | null>(null);
   const [adminAccessDenied, setAdminAccessDenied] = useState(false);
 
-  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [staleSince, setStaleSince] = useState<string | null>(null);
-  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState<string>('');
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -134,97 +133,94 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
   // Quick copy feedback per row
   const [copiedEndpointId, setCopiedEndpointId] = useState<string | null>(null);
 
-  const inFlightRef = useRef(false);
-  const hasSnapshotRef = useRef(false);
-
   const canMutate = Boolean((status?.canMutate ?? true) && !adminAccessDenied && config !== null);
   const features = config?.features ?? status?.features;
   const drainEnabled = Boolean(features?.drain);
   const marsQualified = Boolean(features?.marsQualified);
   const productionProtection = Boolean(features?.productionProtection);
+  const connectionStringsEnabled = status?.features.connectionStrings === true;
 
-  const loadData = useCallback(
-    async (signal?: AbortSignal, options: { silent?: boolean } = {}) => {
-      if (inFlightRef.current) {
-        return;
-      }
-      inFlightRef.current = true;
-      if (!hasSnapshotRef.current && !options.silent) {
-        setLoading(true);
-      } else {
-        setRefreshing(true);
-      }
-
-      try {
-        const collected: RouteSummary[] = [];
-        let cursor: string | undefined;
-        for (let page = 0; page < 20; page += 1) {
-          const res = await api.listRoutes({ limit: 200, cursor, signal });
-          collected.push(...res.items);
-          if (!res.nextCursor) {
-            break;
-          }
-          cursor = res.nextCursor;
+  const fetchRoutesSnapshot = useCallback(
+    async (signal: AbortSignal) => {
+      const collected: RouteSummary[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page += 1) {
+        const res = await api.listRoutes({ limit: 200, cursor, signal });
+        collected.push(...res.items);
+        if (!res.nextCursor) {
+          break;
         }
+        cursor = res.nextCursor;
+      }
+
+      let nextConfig: Config | null = null;
+      let nextEtag: string | null = null;
+      let nextDenied = false;
+
+      if (status?.canMutate !== false) {
+        try {
+          const cfgRes = await api.getConfig(signal);
+          nextConfig = cfgRes.config;
+          nextEtag = cfgRes.etag ?? `"${cfgRes.config.revision}"`;
+        } catch (cfgErr) {
+          if (cfgErr instanceof ApiProblemError && cfgErr.httpStatus === 403) {
+            nextDenied = true;
+          } else if (
+            cfgErr instanceof ApiProblemError &&
+            (cfgErr.httpStatus === 404 || cfgErr.problem.code === 'NOT_FOUND')
+          ) {
+            nextConfig = null;
+            nextEtag = null;
+          } else if ((cfgErr as Error).name !== 'AbortError') {
+            throw cfgErr;
+          }
+        }
+      }
+
+      if (!signal.aborted) {
         setRoutes(collected);
-
-        if (status?.canMutate !== false) {
-          try {
-            const cfgRes = await api.getConfig(signal);
-            setConfig(cfgRes.config);
-            setEtag(cfgRes.etag ?? `"${cfgRes.config.revision}"`);
-            setAdminAccessDenied(false);
-          } catch (cfgErr) {
-            if (cfgErr instanceof ApiProblemError && cfgErr.httpStatus === 403) {
-              setAdminAccessDenied(true);
-              setConfig(null);
-            } else if ((cfgErr as Error).name !== 'AbortError') {
-              throw cfgErr;
-            }
-          }
-        } else {
-          setConfig(null);
-        }
-
-        hasSnapshotRef.current = true;
-        setError(null);
-        setStaleSince(null);
-        setLastUpdatedAt(new Date().toISOString());
-      } catch (err) {
-        if ((err as Error).name === 'AbortError') {
-          return;
-        }
-        const msg = formatProblemMessage(err);
-        setError(msg);
-        if (hasSnapshotRef.current) {
-          setStaleSince((prev) => prev ?? new Date().toISOString());
-        }
-      } finally {
-        inFlightRef.current = false;
-        setLoading(false);
-        setRefreshing(false);
+        setConfig(nextConfig);
+        setEtag(nextEtag);
+        setAdminAccessDenied(nextDenied);
+        setActionError(null);
       }
+
+      return { routes: collected, config: nextConfig };
     },
     [api, status?.canMutate],
   );
 
+  const poll = useAdaptivePolling({
+    fetcher: fetchRoutesSnapshot,
+    enabled: true,
+  });
+
+  const hasSnapshot = poll.data !== null;
+  const loading = poll.loading && !hasSnapshot;
+  const error = actionError ?? (poll.error ? formatProblemMessage(poll.error) : null);
+  const lastUpdatedAt = poll.lastUpdatedAt ? poll.lastUpdatedAt.toISOString() : null;
+
   useEffect(() => {
-    const controller = new AbortController();
-    void loadData(controller.signal);
+    if (poll.isStale && hasSnapshot) {
+      setStaleSince((prev) => prev ?? new Date().toISOString());
+    } else if (!poll.isStale) {
+      setStaleSince(null);
+    }
+  }, [poll.isStale, hasSnapshot]);
 
-    const intervalMs = 15000;
-    const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) {
-        return;
+  const loadData = useCallback(
+    async (_signal?: AbortSignal, options: { silent?: boolean } = {}) => {
+      if (!options.silent) {
+        setRefreshing(true);
       }
-      void loadData(controller.signal, { silent: true });
-    }, intervalMs);
-
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-    };
-  }, [loadData]);
+      try {
+        await poll.refresh();
+      } finally {
+        setRefreshing(false);
+      }
+    },
+    [poll.refresh],
+  );
 
   const gatewayRouteMap = useMemo(() => {
     const map = new Map<string, GatewayRouteConfig>();
@@ -327,7 +323,12 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
       return { ok: true };
     } catch (err) {
       if (err instanceof ApiProblemError) {
-        if (err.httpStatus === 412 || err.problem.code === 'REVISION_MISMATCH') {
+        if (
+          err.httpStatus === 409 ||
+          err.httpStatus === 412 ||
+          err.problem.code === 'CONFLICT' ||
+          err.problem.code === 'REVISION_MISMATCH'
+        ) {
           return {
             ok: false,
             conflict412: true,
@@ -506,7 +507,7 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
         setAnnouncement(`Copied ${text} to clipboard.`);
       }
     } catch {
-      setError(`Could not copy ${text} to clipboard.`);
+      setActionError(`Could not copy ${text} to clipboard.`);
     }
   };
 
@@ -532,9 +533,9 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
 
       <header className="st-routes-header">
         <div>
-          <h1 id="routes-view-heading" className="st-routes-title">
+          <h2 id="routes-view-heading" className="st-routes-title">
             {noun}
-          </h1>
+          </h2>
           <p className="st-routes-subtitle">
             {role === 'gateway'
               ? 'Manage approved SQL destination routes, protection guards, and maintenance draining.'
@@ -683,10 +684,10 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
         groupedRoutes.map((group) => (
           <div key={group.key} className="st-group-section">
             {group.title && (
-              <h2 className="st-group-heading">
+              <h3 className="st-group-heading">
                 <span>{group.title}</span>
                 <span className="st-code">{group.items.length}</span>
-              </h2>
+              </h3>
             )}
             <div className="st-route-list">
               {group.items.map((route) => {
@@ -879,13 +880,15 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
                           >
                             {copiedEndpointId === route.id ? 'Copied Endpoint' : `Copy ${ssmsEndpoint}`}
                           </button>
-                          <button
-                            type="button"
-                            className="st-btn st-btn-sm"
-                            onClick={() => setConnTarget(route)}
-                          >
-                            Connection Strings &amp; SSMS
-                          </button>
+                          {connectionStringsEnabled && (
+                            <button
+                              type="button"
+                              className="st-btn st-btn-sm"
+                              onClick={() => setConnTarget(route)}
+                            >
+                              Connection Strings &amp; SSMS
+                            </button>
+                          )}
                         </>
                       )}
 

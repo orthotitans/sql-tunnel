@@ -294,7 +294,16 @@ export function SettingsView({
             canMutate={canMutate && savedConfig !== null}
             savedConfig={savedConfig}
             etag={etag}
-            onApplyImportedConfig={(candidate) => handleSave(candidate, false)}
+            saving={saving}
+            saveError={saveError}
+            conflictProblem={conflictProblem}
+            onReload={async () => {
+              await loadConfig();
+            }}
+            onDismissConflict={() => setConflictProblem(null)}
+            onApplyImportedConfig={(candidate, confirmProduction) =>
+              handleSave(candidate, confirmProduction)
+            }
           />
         </div>
       )}

@@ -1,22 +1,24 @@
 .st-sessions-view {
-  --ss-bg: var(--st-bg, #ffffff);
-  --ss-surface: var(--st-surface, #f8fafc);
-  --ss-surface-alt: var(--st-surface-alt, #f1f5f9);
-  --ss-border: var(--st-border, #cbd5e1);
-  --ss-text: var(--st-text, #0f172a);
-  --ss-muted: var(--st-muted, #475569);
-  --ss-accent: var(--st-accent, #1d4ed8);
-  --ss-accent-text: var(--st-accent-text, #ffffff);
-  --ss-success-bg: var(--st-success-bg, #dcfce7);
-  --ss-success-fg: var(--st-success-fg, #14532d);
-  --ss-warning-bg: var(--st-warning-bg, #fef3c7);
-  --ss-warning-fg: var(--st-warning-fg, #78350f);
-  --ss-danger-bg: var(--st-danger-bg, #fee2e2);
-  --ss-danger-fg: var(--st-danger-fg, #7f1d1d);
-  --ss-neutral-bg: var(--st-neutral-bg, #e2e8f0);
-  --ss-neutral-fg: var(--st-neutral-fg, #1e293b);
-  --ss-radius: var(--st-radius, 8px);
-  --ss-focus: var(--st-focus, #2563eb);
+  --ss-bg: var(--bg-surface);
+  --ss-surface: var(--bg-surface-elevated);
+  --ss-surface-alt: var(--bg-surface-muted);
+  --ss-input-bg: var(--bg-input);
+  --ss-border: var(--border-default);
+  --ss-text: var(--text-primary);
+  --ss-muted: var(--text-muted);
+  --ss-accent: var(--accent-primary);
+  --ss-accent-text: var(--text-inverse);
+  --ss-success-bg: var(--status-ok-bg);
+  --ss-success-fg: var(--status-ok-text);
+  --ss-warning-bg: var(--status-warn-bg);
+  --ss-warning-fg: var(--status-warn-text);
+  --ss-danger-bg: var(--status-danger-bg);
+  --ss-danger-fg: var(--status-danger-text);
+  --ss-danger-border: var(--status-danger-border);
+  --ss-neutral-bg: var(--status-neutral-bg);
+  --ss-neutral-fg: var(--status-neutral-text);
+  --ss-radius: var(--radius-lg);
+  --ss-focus: var(--focus-ring-color);
 
   color: var(--ss-text);
   display: flex;
@@ -86,7 +88,7 @@
 
 .st-ss-btn-danger {
   background: var(--ss-danger-bg);
-  border-color: var(--ss-danger-fg);
+  border-color: var(--ss-danger-border);
   color: var(--ss-danger-fg);
 }
 
@@ -167,7 +169,7 @@
   font-size: 0.875rem;
   border: 1px solid var(--ss-border);
   border-radius: 6px;
-  background: var(--ss-bg);
+  background: var(--ss-input-bg);
   color: var(--ss-text);
   min-width: 0;
   font-family: inherit;
@@ -301,7 +303,7 @@
 .st-ss-modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(15, 23, 42, 0.55);
+  background: var(--backdrop-scrim);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -310,7 +312,7 @@
 }
 
 .st-ss-modal {
-  background: var(--ss-bg);
+  background: var(--ss-surface);
   color: var(--ss-text);
   border: 1px solid var(--ss-border);
   border-radius: var(--ss-radius);
@@ -320,7 +322,7 @@
   display: flex;
   flex-direction: column;
   gap: 1rem;
-  box-shadow: 0 20px 45px rgba(0, 0, 0, 0.25);
+  box-shadow: var(--shadow-modal);
 }
 
 .st-ss-modal-header {

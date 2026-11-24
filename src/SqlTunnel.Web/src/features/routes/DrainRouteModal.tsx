@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { RouteSummary } from '../../api/generated';
+import { useFocusTrap } from '../../shared/useFocusTrap';
 
 export interface DrainRouteModalProps {
   route: RouteSummary | null;
@@ -18,32 +19,26 @@ export function DrainRouteModal({
 }: DrainRouteModalProps) {
   const [secondsText, setSecondsText] = useState('60');
   const [validationError, setValidationError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  const routeId = route?.id ?? null;
 
   useEffect(() => {
-    if (!route) {
+    if (routeId === null) {
       return;
     }
     setSecondsText('60');
     setValidationError(null);
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const timer = window.setTimeout(() => {
-      inputRef.current?.focus();
-    }, 0);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) {
-        e.preventDefault();
-        onCancel();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener('keydown', onKey);
-      previousFocusRef.current?.focus();
-    };
-  }, [route, submitting, onCancel]);
+  }, [routeId]);
+
+  useFocusTrap({
+    open: route !== null,
+    containerRef: dialogRef,
+    initialFocusRef: inputRef,
+    onEscape: onCancel,
+    canEscape: !submitting,
+  });
 
   if (!route) {
     return null;
@@ -73,11 +68,13 @@ export function DrainRouteModal({
       }}
     >
       <div
+        ref={dialogRef}
         className="st-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="drain-modal-title"
         aria-describedby="drain-modal-desc"
+        tabIndex={-1}
       >
         <div className="st-modal-header">
           <h2 id="drain-modal-title" className="st-modal-title">

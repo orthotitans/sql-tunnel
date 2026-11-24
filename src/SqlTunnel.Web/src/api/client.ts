@@ -30,6 +30,59 @@ export interface ApiClientOptions {
   fetchImpl?: typeof fetch;
 }
 
+export interface BinaryExportResult {
+  blob: Blob;
+  filename: string;
+  sizeBytes: number;
+}
+
+function parseProblem(response: Response, text: string, fallbackTitle: string): Problem {
+  try {
+    return JSON.parse(text) as Problem;
+  } catch {
+    return {
+      type: 'urn:sqltunnel:error:INTERNAL_ERROR',
+      title: response.statusText || fallbackTitle,
+      status: response.status,
+      detail: text || `HTTP ${response.status}`,
+      code: 'INTERNAL_ERROR',
+      correlationId: '00000000-0000-0000-0000-000000000000',
+    };
+  }
+}
+
+function isCsrfRetryableProblem(status: number, problem: Problem): boolean {
+  if (status !== 403) {
+    return false;
+  }
+  const code = problem.code?.toUpperCase() ?? '';
+  const detail = problem.detail?.toUpperCase() ?? '';
+  const title = problem.title?.toUpperCase() ?? '';
+  return (
+    code === 'ACCESS_DENIED' ||
+    code.includes('CSRF') ||
+    detail.includes('CSRF') ||
+    title.includes('CSRF')
+  );
+}
+
+function extractFilenameFromDisposition(
+  headerValue: string | null,
+  fallbackFilename: string,
+): string {
+  if (!headerValue) {
+    return fallbackFilename;
+  }
+  const match = headerValue.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
+  if (match?.[1]) {
+    const clean = match[1].replace(/[\\/:*?"<>|]/g, '_').trim();
+    if (clean.length > 0) {
+      return clean;
+    }
+  }
+  return fallbackFilename;
+}
+
 export class SqlTunnelApiClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
@@ -177,8 +230,44 @@ export class SqlTunnelApiClient {
     return data;
   }
 
+  public async exportSupport(
+    signal?: AbortSignal,
+    fallbackFilename = 'sqltunnel-support-bundle.zip',
+  ): Promise<BinaryExportResult> {
+    return this.exportZip('/support/export', fallbackFilename, signal);
+  }
+
+  public async exportAudit(
+    signal?: AbortSignal,
+    fallbackFilename = 'sqltunnel-audit-bundle.zip',
+  ): Promise<BinaryExportResult> {
+    return this.exportZip('/audit/export', fallbackFilename, signal);
+  }
+
+  private async exportZip(
+    path: '/support/export' | '/audit/export',
+    fallbackFilename: string,
+    signal?: AbortSignal,
+  ): Promise<BinaryExportResult> {
+    const response = await this.fetchWithCsrfRetry('POST', path, {
+      headers: {
+        Accept: 'application/zip, application/problem+json',
+      },
+      requiresCsrf: true,
+      signal,
+      fallbackErrorTitle: 'Export failed',
+    });
+
+    const blob = await response.blob();
+    const filename = extractFilenameFromDisposition(
+      response.headers.get('Content-Disposition'),
+      fallbackFilename,
+    );
+    return { blob, filename, sizeBytes: blob.size };
+  }
+
   private async requestJson<T>(
-    method: 'GET' | 'POST' | 'PUT',
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
     path: string,
     options: {
       body?: unknown;
@@ -192,44 +281,73 @@ export class SqlTunnelApiClient {
       ...options.headers,
     };
 
-    if (options.requiresCsrf) {
-      headers['X-CSRF-Token'] = await this.ensureCsrf(options.signal);
-    }
-
     let body: string | undefined;
     if (options.body !== undefined) {
       headers['Content-Type'] = 'application/json';
       body = JSON.stringify(options.body);
     }
 
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method,
+    const response = await this.fetchWithCsrfRetry(method, path, {
       headers,
       body,
-      credentials: 'include',
+      requiresCsrf: options.requiresCsrf,
       signal: options.signal,
+      fallbackErrorTitle: 'Request failed',
     });
-
-    if (!response.ok) {
-      const text = await response.text();
-      let problem: Problem;
-      try {
-        problem = JSON.parse(text) as Problem;
-      } catch {
-        problem = {
-          type: 'urn:sqltunnel:error:INTERNAL_ERROR',
-          title: response.statusText || 'Request failed',
-          status: response.status,
-          detail: text || `HTTP ${response.status}`,
-          code: 'INTERNAL_ERROR',
-          correlationId: '00000000-0000-0000-0000-000000000000',
-        };
-      }
-      throw new ApiProblemError(problem, response.status);
-    }
 
     const data = (await response.json()) as T;
     return { data, etag: response.headers.get('ETag') };
+  }
+
+  private async fetchWithCsrfRetry(
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+    path: string,
+    options: {
+      headers: Record<string, string>;
+      body?: string;
+      requiresCsrf?: boolean;
+      signal?: AbortSignal;
+      fallbackErrorTitle: string;
+    },
+  ): Promise<Response> {
+    const isMutation = method === 'POST' || method === 'PUT' || method === 'DELETE';
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const requestHeaders: Record<string, string> = { ...options.headers };
+      if (options.requiresCsrf) {
+        requestHeaders['X-CSRF-Token'] = await this.ensureCsrf(options.signal);
+      }
+
+      const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method,
+        headers: requestHeaders,
+        body: options.body,
+        credentials: 'include',
+        signal: options.signal,
+      });
+
+      if (response.ok) {
+        return response;
+      }
+
+      const text = await response.text();
+      const problem = parseProblem(response, text, options.fallbackErrorTitle);
+
+      if (
+        attempt === 0 &&
+        isMutation &&
+        options.requiresCsrf &&
+        isCsrfRetryableProblem(response.status, problem)
+      ) {
+        this.clearCsrf();
+        await this.ensureCsrf(options.signal);
+        continue;
+      }
+
+      throw new ApiProblemError(problem, response.status);
+    }
+
+    throw new Error('Unexpected CSRF retry termination');
   }
 }
 
