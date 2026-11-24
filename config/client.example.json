@@ -1,0 +1,101 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "instanceId": "default",
+  "management": {
+    "enabled": true,
+    "bindAddress": "127.0.0.1",
+    "port": 8788,
+    "adminGroup": "SqlTunnelAdmins",
+    "operatorGroup": "SqlTunnelOperators"
+  },
+  "limits": {
+    "maxSessions": 100,
+    "maxPending": 20,
+    "maxPerIdentity": 20,
+    "acceptBacklog": 128,
+    "handshakeSeconds": 5,
+    "requestSeconds": 3,
+    "targetConnectSeconds": 10,
+    "clientSetupSeconds": 20,
+    "gatewaySetupSeconds": 18,
+    "halfCloseDrainSeconds": 5,
+    "stopDrainSeconds": 10,
+    "keepAliveIdleSeconds": 60,
+    "keepAliveIntervalSeconds": 15,
+    "keepAliveProbes": 4
+  },
+  "logging": {
+    "diagnosticRetentionDays": 14,
+    "diagnosticFileMiB": 10,
+    "diagnosticFileCount": 10,
+    "auditRetentionDays": 90,
+    "auditMaxMiB": 1024
+  },
+  "features": {
+    "multipleGateways": false,
+    "webSocket": false,
+    "networkChangeMonitoring": false,
+    "ipv6": false,
+    "drain": false,
+    "routeQuota": false,
+    "productionProtection": false,
+    "certificateAlerts": false,
+    "profileImportExport": false,
+    "circuitBreaker": false,
+    "periodicProbes": false,
+    "connectionStrings": false,
+    "marsQualified": false,
+    "tray": false,
+    "supportBundle": false,
+    "offlineUpgrade": false,
+    "auditExport": false,
+    "secondaryGateway": false
+  },
+  "role": "client",
+  "localTrustAccepted": true,
+  "profiles": [
+    {
+      "id": "cloud-vm",
+      "label": "Cloud VM",
+      "host": "gateway.internal.example",
+      "port": 7443,
+      "transport": "TcpTls",
+      "expectedServerName": "gateway.internal.example",
+      "certificate": {
+        "store": "LocalMachine",
+        "fingerprintSha256": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+      },
+      "trust": {
+        "trustedRootFingerprints": [
+          "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ],
+        "revocationMode": "Online"
+      }
+    }
+  ],
+  "mappings": [
+    {
+      "id": "sql-a",
+      "label": "SQL Server A",
+      "environment": "dev",
+      "profileId": "cloud-vm",
+      "routeId": "sql-a",
+      "bindAddress": "127.0.0.1",
+      "localPort": 14331,
+      "enabled": true,
+      "sqlExpectedServerName": "sql-a.internal.example"
+    },
+    {
+      "id": "sql-b",
+      "label": "SQL Server B",
+      "environment": "dev",
+      "profileId": "cloud-vm",
+      "routeId": "sql-b",
+      "bindAddress": "127.0.0.1",
+      "localPort": 14332,
+      "enabled": true,
+      "sqlExpectedServerName": "sql-b.internal.example"
+    }
+  ]
+}

@@ -1,0 +1,105 @@
+requirement,tier,capability,test_id,scenario,trigger,expected,evidence_status
+NET-01,P0,network,NET-01-T01,Feasibility gate,only TCP 3389 is reachable,direct TLS release is blocked until an approved path is established,NOT RUN
+NET-01,P0,network,NET-01-T02,Approved path,TCP 7443 is approved and reachable from the VPN,the deployment can proceed to transport tests,NOT RUN
+NET-02,P0,network,NET-02-T01,Unsafe binding,an administrator proposes a wildcard or non-loopback client bind,validation rejects it,NOT RUN
+NET-02,P0,network,NET-02-T02,Occupied port,RDP or another process owns the selected port,the existing service is untouched and a bind error is reported,NOT RUN
+NET-03,P0,network,NET-03-T01,Unavailable TLS,the configured endpoint is inaccessible,the connection fails with transport diagnostics rather than trying other ports,NOT RUN
+NET-04,P1,network,NET-04-T01,Two gateways,one gateway becomes unavailable,routes assigned to the other gateway remain usable,NOT RUN
+NET-05,P1,network,NET-05-T01,WSS relay,an authorized client connects to an approved endpoint,binary SQL traffic is delivered without alteration,NOT RUN
+NET-05,P1,network,NET-05-T02,Unsupported endpoint,the proxy cannot preserve required client authentication,the transport is not enabled,NOT RUN
+NET-06,P2,network,NET-06-T01,RDP only,port 3389 is the only approved route and no approved virtual channel exists,deployment is blocked rather than sharing the RDP port,NOT RUN
+NET-06,P2,network,NET-06-T02,Session ends,an approved RDP implementation loses its session,all associated tunnels close and no alternate transport starts,NOT RUN
+NET-07,P1,network,NET-07-T01,VPN changes,the configured interface disappears then returns,new connections succeed after recovery and stale sessions are not resumed,NOT RUN
+NET-08,P1,network,NET-08-T01,IPv6 target,an approved IPv6 address resolves inside its approved range,the connection uses that address,NOT RUN
+NET-08,P1,network,NET-08-T02,Unexpected family,DNS returns an address outside approved ranges,the route fails closed,NOT RUN
+WIN-01,P0,hosting,WIN-01-T01,Console,an operator runs --console,the engine starts and Ctrl+C initiates orderly shutdown,NOT RUN
+WIN-01,P0,hosting,WIN-01-T02,Service,SCM starts the installed service,the service reports actual startup status,NOT RUN
+WIN-02,P0,hosting,WIN-02-T01,Reinstall,the same version is installed again,no duplicate service or firewall rule is created,NOT RUN
+WIN-02,P0,hosting,WIN-02-T02,Missing privilege,an unelevated user installs a service,installation fails without partial changes,NOT RUN
+WIN-03,P0,hosting,WIN-03-T01,Invalid schema,the settings file is malformed,the service reports failure and never listens,NOT RUN
+WIN-03,P0,hosting,WIN-03-T02,One local port occupied,one of two enabled client listeners cannot bind,the other serves traffic and readiness is degraded,NOT RUN
+WIN-04,P0,hosting,WIN-04-T01,Reboot,the host restarts,the service starts without an interactive login,NOT RUN
+WIN-04,P0,hosting,WIN-04-T02,Crash,the service exits unexpectedly,SCM recovery follows the configured bounded schedule,NOT RUN
+WIN-05,P0,hosting,WIN-05-T01,Stop during query,SCM requests stop,no new sessions are accepted and remaining sessions close within the stop budget,NOT RUN
+WIN-06,P0,hosting,WIN-06-T01,Portable mode,a standard user has an approved per-user certificate and config,loopback mappings start without changing SCM or firewall,NOT RUN
+WIN-07,P1,hosting,WIN-07-T01,Failed upgrade,the new version fails readiness,the previous compatible binaries and configuration are restored,NOT RUN
+WIN-07,P1,hosting,WIN-07-T02,Uninstall,an administrator removes the service,only owned registrations are removed and data is retained unless explicitly purged,NOT RUN
+WIN-08,P0,hosting,WIN-08-T01,Status,the service is stopped,the command reports stopped and returns the documented nonzero code,NOT RUN
+WIN-08,P0,hosting,WIN-08-T02,Validation,configuration is invalid,no configuration is changed and actionable errors are returned,NOT RUN
+CFG-01,P0,configuration,CFG-01-T01,Invalid data,unknown fields or out-of-range ports are supplied,the entire proposed configuration is rejected,NOT RUN
+CFG-02,P0,configuration,CFG-02-T01,Collision,two local mappings request the same loopback endpoint,validation fails before changes are committed,NOT RUN
+CFG-03,P0,configuration,CFG-03-T01,Stale revision,two administrators edit the same revision,the second commit receives a conflict,NOT RUN
+CFG-03,P0,configuration,CFG-03-T02,Power loss,a crash occurs before the durable commit point,restart restores the last committed revision,NOT RUN
+CFG-04,P0,configuration,CFG-04-T01,Occupied replacement,the new listener cannot bind,the previous revision and listeners remain active,NOT RUN
+CFG-04,P0,configuration,CFG-04-T02,Rollback failure,the old listener cannot be restored,readiness reports degraded and an operator alert is recorded,NOT RUN
+CFG-05,P0,configuration,CFG-05-T01,Disable race,a session is connecting while its route is disabled,it cannot enter forwarding under the revoked policy,NOT RUN
+CFG-06,P0,configuration,CFG-06-T01,Target edit,a route is changed to a different approved target,existing connections retain the original target and new connections use the revision,NOT RUN
+CFG-07,P1,configuration,CFG-07-T01,Untrusted import,an imported profile contains an unknown gateway or certificate reference,the preview shows errors and makes no changes,NOT RUN
+CFG-08,P1,configuration,CFG-08-T01,Drain,an operator starts a maintenance drain,new admissions fail and existing sessions finish until the configured deadline,NOT RUN
+CFG-09,P0,configuration,CFG-09-T01,External edit,the file is modified while the service is running,the live revision remains unchanged and an integrity warning is recorded,NOT RUN
+SEC-01,P0,identity-security,SEC-01-T01,Invalid identity,"an expired, untrusted or hostname-mismatched certificate is presented",no route connection is made,NOT RUN
+SEC-01,P0,identity-security,SEC-01-T02,Unavailable revocation,required revocation status cannot be established,authentication fails closed,NOT RUN
+SEC-02,P0,identity-security,SEC-02-T01,Unknown route,an authenticated identity asks for a missing or unauthorized route,the same generic denial is returned and no DNS lookup is attempted,NOT RUN
+SEC-03,P0,identity-security,SEC-03-T01,Export,an operator exports diagnostics or profiles,"no private key, password or token is included",NOT RUN
+SEC-04,P0,identity-security,SEC-04-T01,Enrollment,an unknown gateway is contacted,the client cannot self-approve its presented certificate,NOT RUN
+SEC-05,P0,identity-security,SEC-05-T01,Rotation,old and new client certificates are registered,both can authenticate during overlap,NOT RUN
+SEC-05,P0,identity-security,SEC-05-T02,Retire,the old fingerprint is removed,its active and pending sessions are revoked while new-certificate sessions continue,NOT RUN
+SEC-06,P0,identity-security,SEC-06-T01,DNS rebinding,resolution includes an unapproved address,no outbound connection is attempted,NOT RUN
+SEC-06,P0,identity-security,SEC-06-T02,Arbitrary target,a peer supplies a host or port outside the protocol,the request is rejected,NOT RUN
+SEC-07,P0,identity-security,SEC-07-T01,Handshake flood,pending limit is reached,new attempts are rejected or closed without unbounded allocation,NOT RUN
+SEC-08,P0,identity-security,SEC-08-T01,Shared machine,another local process accesses an enabled loopback port,the design does not claim OS-user isolation and deployment is not approved without risk acceptance,NOT RUN
+SEC-09,P0,identity-security,SEC-09-T01,Unauthorized management,a nonmember or cross-origin request attempts mutation,no state changes occur,NOT RUN
+SEC-10,P0,identity-security,SEC-10-T01,Audit unavailable,an administrative mutation cannot be durably audited,ordinary mutations are rejected before commit when audit intent cannot be written; protective revocations fail closed and existing unaffected forwarding continues,NOT RUN
+SEC-11,P1,identity-security,SEC-11-T01,Expiry,an active certificate has 14 days remaining,one deduplicated warning is emitted for that threshold,NOT RUN
+SEC-12,P1,identity-security,SEC-12-T01,Production edit,an admin changes a protected route,an explicit confirmation is required and the event is audited,NOT RUN
+SEC-13,P0,identity-security,SEC-13-T01,Sensitive transfer,a SQL login and query traverse the tunnel,exported logs contain only approved metadata,NOT RUN
+FWD-01,P0,forwarding,FWD-01-T01,Concurrent routes,two SQL sessions use different local mappings,each reaches only its intended destination,NOT RUN
+FWD-02,P0,forwarding,FWD-02-T01,Fragmentation,the request arrives one byte at a time,it is parsed within the deadline,NOT RUN
+FWD-02,P0,forwarding,FWD-02-T02,Invalid request,the version or length is unsupported,the gateway closes without target access,NOT RUN
+FWD-03,P0,forwarding,FWD-03-T01,Slow receiver,a destination consumes bytes slowly,memory stays within configured limits and ordered data is preserved,NOT RUN
+FWD-04,P0,forwarding,FWD-04-T01,Half-close,one side finishes sending while the opposite side still responds,the reverse stream may drain until its deadline,NOT RUN
+FWD-04,P0,forwarding,FWD-04-T02,Fatal error,one pump fails,both endpoints and all capacity leases are released,NOT RUN
+FWD-05,P0,forwarding,FWD-05-T01,Stalled peer,a client completes only part of a request,the connection is closed within the bounded deadline,NOT RUN
+FWD-06,P0,forwarding,FWD-06-T01,Interrupted transaction,the VPN disconnects during a write,the SQL client receives a transport failure and no payload is retried,NOT RUN
+FWD-07,P0,forwarding,FWD-07-T01,VPN restore,the VPN returns after a loss,subsequent local connections can reach their configured route,NOT RUN
+FWD-08,P0,forwarding,FWD-08-T01,Version mismatch,a newer incompatible client contacts the server,the connection fails without route access,NOT RUN
+FWD-09,P0,forwarding,FWD-09-T01,Idle pooled session,a valid connection remains idle for 60 minutes,the gateway does not close it solely due to idleness,NOT RUN
+FWD-10,P2,forwarding,FWD-10-T01,Primary failure,the configured primary is down before any SQL bytes are sent,an enabled secondary is used only if independently authorized,NOT RUN
+SQL-01,P0,sql-compatibility,SQL-01-T01,Named instance,its fixed TCP port is configured,SSMS connects using the mapped local address,NOT RUN
+SQL-02,P0,sql-compatibility,SQL-02-T01,Certificate mismatch,SQL server identity differs from localhost,the client uses the supported expected server name and validates its trust chain,NOT RUN
+SQL-03,P0,sql-compatibility,SQL-03-T01,Windows required,Kerberos validation fails on the target environment,the deployment is blocked until an approved supported configuration passes,NOT RUN
+SQL-03,P0,sql-compatibility,SQL-03-T02,SQL auth,valid SQL credentials are supplied in SSMS,login succeeds without the gateway inspecting credentials,NOT RUN
+SQL-04,P0,sql-compatibility,SQL-04-T01,Bulk copy,a 1 GiB fixture is transferred,row counts and hashes match the direct baseline,NOT RUN
+SQL-05,P1,sql-compatibility,SQL-05-T01,Copy connection,the user selects an ADO.NET connection string,the generated text contains no username or password and does not disable certificate validation,NOT RUN
+SQL-06,P1,sql-compatibility,SQL-06-T01,Multiple results,two readers share a MARS-enabled connection,results match the direct connection baseline,NOT RUN
+SQL-07,P2,sql-compatibility,SQL-07-T01,Read-only routing,a SQL server redirects to an unmapped host,the product does not claim transparent compatibility and reports the limitation,NOT RUN
+REL-01,P0,reliability,REL-01-T01,Idle route,an enabled route has zero sessions,it remains enabled and its reachability is unknown or based on a recent probe,NOT RUN
+REL-02,P0,reliability,REL-02-T01,Repeated bind failure,the address stays unavailable,retry intervals increase to the configured cap without tight loops,NOT RUN
+REL-03,P1,reliability,REL-03-T01,Failing route,five transient failures occur in the observation window,the route opens its breaker and unrelated routes continue,NOT RUN
+REL-04,P0,reliability,REL-04-T01,UI failure,management hosting fails to bind,the data plane remains active and management status is degraded,NOT RUN
+REL-05,P0,reliability,REL-05-T01,Cancellation race,disconnect and timeout happen concurrently,the session is removed once and capacity is fully restored,NOT RUN
+REL-06,P0,reliability,REL-06-T01,Manual probe storm,multiple requests target the same route,probes are coalesced or throttled and no arbitrary address is contacted,NOT RUN
+REL-07,P0,reliability,REL-07-T01,Reference run,100 concurrent sessions run on the documented fixture,the recorded results satisfy the acceptance plan or block release,NOT RUN
+MGT-01,P0,management,MGT-01-T01,Browser auth fails,Negotiate is unavailable,the UI is disabled or denies access and authorized CLI access remains available,NOT RUN
+MGT-02,P0,management,MGT-02-T01,Stale edit,the caller supplies a previous ETag,HTTP 412 is returned and the UI preserves unsaved edits,NOT RUN
+MGT-03,P0,management,MGT-03-T01,Operator read,an authorized operator requests sessions,bounded metadata is returned without secrets,NOT RUN
+MGT-04,P0,management,MGT-04-T01,Terminate,an active session is selected,it closes without affecting other sessions and the action is audited,NOT RUN
+MGT-05,P0,management,MGT-05-T01,Destination failure,the gateway is reachable but SQL TCP times out,the UI marks TCP failed and SQL login not tested,NOT RUN
+MGT-06,P0,management,MGT-06-T01,Cancel wizard,the user cancels before commit,no live configuration or trust change is made,NOT RUN
+MGT-07,P0,management,MGT-07-T01,Copy,an enabled mapping uses local port 14331,"the clipboard contains tcp:127.0.0.1,14331",NOT RUN
+MGT-08,P0,management,MGT-08-T01,Offline,the API becomes unreachable,last data is labeled stale with timestamp and no false healthy indicator is shown,NOT RUN
+MGT-09,P1,management,MGT-09-T01,Launch,SSMS is installed and the user requests launch,the approved local endpoint is passed without secrets,NOT RUN
+MGT-10,P1,management,MGT-10-T01,Tray exits,the tray process closes,the background service and active tunnels remain unaffected,NOT RUN
+MGT-11,P1,management,MGT-11-T01,Export,an operator exports a support bundle,only approved operational metadata and configuration summaries are included,NOT RUN
+MGT-12,P0,management,MGT-12-T01,Malicious site,a foreign origin posts to localhost,the request is rejected before any mutation,NOT RUN
+OBS-01,P0,observability,OBS-01-T01,Connection failure,a destination refuses TCP,both client and gateway events can be correlated without recording SQL content,NOT RUN
+OBS-02,P0,observability,OBS-02-T01,Disk full,diagnostic logging cannot write,forwarding continues and the health state exposes the logging failure,NOT RUN
+OBS-03,P0,observability,OBS-03-T01,Traffic,one session transfers known byte counts,metrics reflect directional relay bytes without unbounded label cardinality,NOT RUN
+OBS-04,P0,observability,OBS-04-T01,Startup failure,configuration is invalid,the failure category is available even when the management API never starts,NOT RUN
+OBS-05,P1,observability,OBS-05-T01,Audit export,an authorized administrator requests a bounded time range,records are returned with integrity metadata and the export is audited,NOT RUN
+QA-01,P0,release-quality,QA-01-T01,Release review,a required test is missing or fails,release is blocked rather than marked complete,NOT RUN
+QA-02,P0,release-quality,QA-02-T01,Non-Windows CI,portable tests pass but Windows tests have not run,Windows release qualification remains incomplete,NOT RUN
+QA-03,P0,release-quality,QA-03-T01,Unsigned build,a release candidate has no approved signature,production deployment is blocked,NOT RUN
+QA-04,P0,release-quality,QA-04-T01,Open high defect,the independent review finds a route authorization bypass,release is blocked,NOT RUN
+QA-05,P0,release-quality,QA-05-T01,Upgrade failure,the new service fails its readiness check,rollback is tested with preserved settings and prior service behavior,NOT RUN
+QA-06,P0,release-quality,QA-06-T01,Fault suite,tests disconnect a network adapter and kill a service,only isolated test infrastructure is affected,NOT RUN

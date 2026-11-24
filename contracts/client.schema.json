@@ -1,0 +1,522 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sqltunnel:client:1",
+  "title": "SQL Tunnel client settings",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "instanceId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "management": {
+      "$ref": "#/$defs/Management"
+    },
+    "limits": {
+      "$ref": "#/$defs/Limits"
+    },
+    "logging": {
+      "$ref": "#/$defs/Logging"
+    },
+    "features": {
+      "$ref": "#/$defs/Features"
+    },
+    "role": {
+      "const": "client"
+    },
+    "localTrustAccepted": {
+      "type": "boolean"
+    },
+    "profiles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "host": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "transport": {
+            "type": "string",
+            "enum": [
+              "TcpTls",
+              "WebSocket"
+            ]
+          },
+          "expectedServerName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          },
+          "certificate": {
+            "$ref": "#/$defs/Certificate"
+          },
+          "trust": {
+            "$ref": "#/$defs/Trust"
+          },
+          "webSocketPath": {
+            "const": "/tunnel/v1"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "host",
+          "port",
+          "transport",
+          "expectedServerName",
+          "certificate",
+          "trust"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 20
+    },
+    "mappings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "environment": {
+            "type": "string",
+            "enum": [
+              "dev",
+              "test",
+              "staging",
+              "prod",
+              "other"
+            ]
+          },
+          "profileId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "routeId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "bindAddress": {
+            "type": "string",
+            "enum": [
+              "127.0.0.1",
+              "::1"
+            ]
+          },
+          "localPort": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "sqlExpectedServerName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          },
+          "sqlServerSpn": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "secondaryProfileId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "environment",
+          "profileId",
+          "routeId",
+          "bindAddress",
+          "localPort",
+          "enabled"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 200
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "revision",
+    "instanceId",
+    "management",
+    "limits",
+    "logging",
+    "features",
+    "role",
+    "localTrustAccepted",
+    "profiles",
+    "mappings"
+  ],
+  "$defs": {
+    "Certificate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "store": {
+          "type": "string",
+          "enum": [
+            "LocalMachine",
+            "CurrentUser"
+          ]
+        },
+        "fingerprintSha256": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[A-Fa-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "store",
+        "fingerprintSha256"
+      ]
+    },
+    "Trust": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trustedRootFingerprints": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 64,
+            "maxLength": 64,
+            "pattern": "^[A-Fa-f0-9]{64}$"
+          },
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true
+        },
+        "revocationMode": {
+          "type": "string",
+          "enum": [
+            "Online"
+          ]
+        }
+      },
+      "required": [
+        "trustedRootFingerprints",
+        "revocationMode"
+      ]
+    },
+    "Management": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "bindAddress": {
+          "type": "string",
+          "enum": [
+            "127.0.0.1",
+            "::1"
+          ]
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "adminGroup": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "operatorGroup": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "enabled",
+        "bindAddress",
+        "port",
+        "adminGroup",
+        "operatorGroup"
+      ]
+    },
+    "Limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxSessions": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 100
+        },
+        "maxPending": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 20
+        },
+        "maxPerIdentity": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 20
+        },
+        "acceptBacklog": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024,
+          "default": 128
+        },
+        "handshakeSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30,
+          "default": 5
+        },
+        "requestSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 15,
+          "default": 3
+        },
+        "targetConnectSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60,
+          "default": 10
+        },
+        "clientSetupSeconds": {
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 120,
+          "default": 20
+        },
+        "gatewaySetupSeconds": {
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 120,
+          "default": 18
+        },
+        "halfCloseDrainSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30,
+          "default": 5
+        },
+        "stopDrainSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60,
+          "default": 10
+        },
+        "keepAliveIdleSeconds": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 3600,
+          "default": 60
+        },
+        "keepAliveIntervalSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300,
+          "default": 15
+        },
+        "keepAliveProbes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 4
+        }
+      },
+      "required": [
+        "maxSessions",
+        "maxPending",
+        "maxPerIdentity",
+        "acceptBacklog",
+        "handshakeSeconds",
+        "requestSeconds",
+        "targetConnectSeconds",
+        "clientSetupSeconds",
+        "gatewaySetupSeconds",
+        "halfCloseDrainSeconds",
+        "stopDrainSeconds",
+        "keepAliveIdleSeconds",
+        "keepAliveIntervalSeconds",
+        "keepAliveProbes"
+      ]
+    },
+    "Logging": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "diagnosticRetentionDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 90,
+          "default": 14
+        },
+        "diagnosticFileMiB": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 10
+        },
+        "diagnosticFileCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 10
+        },
+        "auditRetentionDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3650,
+          "default": 90
+        },
+        "auditMaxMiB": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 100000,
+          "default": 1024
+        }
+      },
+      "required": [
+        "diagnosticRetentionDays",
+        "diagnosticFileMiB",
+        "diagnosticFileCount",
+        "auditRetentionDays",
+        "auditMaxMiB"
+      ]
+    },
+    "Features": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "multipleGateways": {
+          "type": "boolean"
+        },
+        "webSocket": {
+          "type": "boolean"
+        },
+        "networkChangeMonitoring": {
+          "type": "boolean"
+        },
+        "ipv6": {
+          "type": "boolean"
+        },
+        "drain": {
+          "type": "boolean"
+        },
+        "routeQuota": {
+          "type": "boolean"
+        },
+        "productionProtection": {
+          "type": "boolean"
+        },
+        "certificateAlerts": {
+          "type": "boolean"
+        },
+        "profileImportExport": {
+          "type": "boolean"
+        },
+        "circuitBreaker": {
+          "type": "boolean"
+        },
+        "periodicProbes": {
+          "type": "boolean"
+        },
+        "connectionStrings": {
+          "type": "boolean"
+        },
+        "marsQualified": {
+          "type": "boolean"
+        },
+        "tray": {
+          "type": "boolean"
+        },
+        "supportBundle": {
+          "type": "boolean"
+        },
+        "offlineUpgrade": {
+          "type": "boolean"
+        },
+        "auditExport": {
+          "type": "boolean"
+        },
+        "secondaryGateway": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "multipleGateways",
+        "webSocket",
+        "networkChangeMonitoring",
+        "ipv6",
+        "drain",
+        "routeQuota",
+        "productionProtection",
+        "certificateAlerts",
+        "profileImportExport",
+        "circuitBreaker",
+        "periodicProbes",
+        "connectionStrings",
+        "marsQualified",
+        "tray",
+        "supportBundle",
+        "offlineUpgrade",
+        "auditExport",
+        "secondaryGateway"
+      ]
+    }
+  }
+}

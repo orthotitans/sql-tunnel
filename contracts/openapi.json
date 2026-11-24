@@ -1,0 +1,2340 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "SQL Tunnel local management",
+    "version": "1.0.0",
+    "description": "Local Windows-authenticated management. Exact Origin/Host and CSRF on mutations. Operators read/probe; admins additionally mutate. Default problem response uses RFC 9457. Gateway and client share endpoints with role-specific DTOs."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8787/api/v1"
+    },
+    {
+      "url": "http://127.0.0.1:8788/api/v1"
+    }
+  ],
+  "security": [
+    {
+      "WindowsNegotiate": []
+    }
+  ],
+  "paths": {
+    "/status": {
+      "get": {
+        "operationId": "getStatus",
+        "summary": "Get host and forwarding readiness",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": []
+      }
+    },
+    "/csrf": {
+      "get": {
+        "operationId": "getCsrf",
+        "summary": "Get identity-bound anti-CSRF token",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Csrf"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": []
+      }
+    },
+    "/config/summary": {
+      "get": {
+        "operationId": "getConfigSummary",
+        "summary": "Read redacted configuration summary",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigSummary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": []
+      }
+    },
+    "/config": {
+      "get": {
+        "operationId": "getConfig",
+        "summary": "Read editable nonsecret configuration",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Config"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Quoted current configuration revision"
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": []
+      },
+      "put": {
+        "operationId": "putConfig",
+        "summary": "Validate and commit whole configuration snapshot",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Config"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Quoted current configuration revision"
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 40,
+              "pattern": "^\"[0-9]+\"$"
+            }
+          },
+          {
+            "name": "X-Confirm-Production",
+            "in": "header",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 512
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Config"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/config/validate": {
+      "post": {
+        "operationId": "validateConfig",
+        "summary": "Validate candidate without commit",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportPreview"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 512
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Config"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/routes": {
+      "get": {
+        "operationId": "listRoutes",
+        "summary": "List gateway routes or client mappings",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutePage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          }
+        ]
+      }
+    },
+    "/routes/{id}/test": {
+      "post": {
+        "operationId": "testRoute",
+        "summary": "Probe configured route or mapping",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Diagnostic"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 512
+            }
+          }
+        ]
+      }
+    },
+    "/routes/{id}/drain": {
+      "post": {
+        "operationId": "drainRoute",
+        "summary": "Begin bounded maintenance drain",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActionResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            }
+          },
+          {
+            "name": "seconds",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 512
+            }
+          }
+        ],
+        "x-required-feature": "drain"
+      }
+    },
+    "/sessions": {
+      "get": {
+        "operationId": "listSessions",
+        "summary": "List active and connecting sessions",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          }
+        ]
+      }
+    },
+    "/sessions/{id}/terminate": {
+      "post": {
+        "operationId": "terminateSession",
+        "summary": "Terminate named session",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActionResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 512
+            }
+          }
+        ]
+      }
+    },
+    "/certificates": {
+      "get": {
+        "operationId": "listCertificates",
+        "summary": "List certificate metadata only",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificatePage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          }
+        ]
+      }
+    },
+    "/logs": {
+      "get": {
+        "operationId": "listLogs",
+        "summary": "List sanitized diagnostic events",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          {
+            "name": "level",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "debug",
+                "info",
+                "warning",
+                "error",
+                "critical"
+              ]
+            }
+          },
+          {
+            "name": "routeId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        ]
+      }
+    },
+    "/profiles/import-preview": {
+      "post": {
+        "operationId": "previewImport",
+        "summary": "Validate sanitized full candidate without writing",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportPreview"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 512
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Config"
+              }
+            }
+          }
+        },
+        "x-required-feature": "profileImportExport"
+      }
+    },
+    "/profiles/export": {
+      "get": {
+        "operationId": "exportProfiles",
+        "summary": "Export sanitized editable configuration",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Config"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [],
+        "x-required-feature": "profileImportExport"
+      }
+    },
+    "/support/export": {
+      "post": {
+        "operationId": "exportSupport",
+        "summary": "Export bounded sanitized archive",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "ZIP archive, max 10 MiB",
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 512
+            }
+          }
+        ],
+        "x-required-feature": "supportBundle"
+      }
+    },
+    "/audit/export": {
+      "post": {
+        "operationId": "exportAudit",
+        "summary": "Export bounded sanitized archive",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "ZIP archive, max 10 MiB",
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 512
+            }
+          }
+        ],
+        "x-required-feature": "auditExport"
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "WindowsNegotiate": {
+        "type": "http",
+        "scheme": "negotiate"
+      }
+    },
+    "schemas": {
+      "Certificate": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "store": {
+            "type": "string",
+            "enum": [
+              "LocalMachine",
+              "CurrentUser"
+            ]
+          },
+          "fingerprintSha256": {
+            "type": "string",
+            "minLength": 64,
+            "maxLength": 64,
+            "pattern": "^[A-Fa-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "store",
+          "fingerprintSha256"
+        ]
+      },
+      "Trust": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "trustedRootFingerprints": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64,
+              "pattern": "^[A-Fa-f0-9]{64}$"
+            },
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true
+          },
+          "revocationMode": {
+            "type": "string",
+            "enum": [
+              "Online"
+            ]
+          }
+        },
+        "required": [
+          "trustedRootFingerprints",
+          "revocationMode"
+        ]
+      },
+      "Management": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "bindAddress": {
+            "type": "string",
+            "enum": [
+              "127.0.0.1",
+              "::1"
+            ]
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "adminGroup": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "operatorGroup": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "enabled",
+          "bindAddress",
+          "port",
+          "adminGroup",
+          "operatorGroup"
+        ]
+      },
+      "Limits": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "maxSessions": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "default": 100
+          },
+          "maxPending": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20
+          },
+          "maxPerIdentity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "default": 20
+          },
+          "acceptBacklog": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1024,
+            "default": 128
+          },
+          "handshakeSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30,
+            "default": 5
+          },
+          "requestSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 15,
+            "default": 3
+          },
+          "targetConnectSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60,
+            "default": 10
+          },
+          "clientSetupSeconds": {
+            "type": "integer",
+            "minimum": 3,
+            "maximum": 120,
+            "default": 20
+          },
+          "gatewaySetupSeconds": {
+            "type": "integer",
+            "minimum": 3,
+            "maximum": 120,
+            "default": 18
+          },
+          "halfCloseDrainSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30,
+            "default": 5
+          },
+          "stopDrainSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60,
+            "default": 10
+          },
+          "keepAliveIdleSeconds": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 3600,
+            "default": 60
+          },
+          "keepAliveIntervalSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 300,
+            "default": 15
+          },
+          "keepAliveProbes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20,
+            "default": 4
+          }
+        },
+        "required": [
+          "maxSessions",
+          "maxPending",
+          "maxPerIdentity",
+          "acceptBacklog",
+          "handshakeSeconds",
+          "requestSeconds",
+          "targetConnectSeconds",
+          "clientSetupSeconds",
+          "gatewaySetupSeconds",
+          "halfCloseDrainSeconds",
+          "stopDrainSeconds",
+          "keepAliveIdleSeconds",
+          "keepAliveIntervalSeconds",
+          "keepAliveProbes"
+        ]
+      },
+      "Logging": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "diagnosticRetentionDays": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 90,
+            "default": 14
+          },
+          "diagnosticFileMiB": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 10
+          },
+          "diagnosticFileCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 10
+          },
+          "auditRetentionDays": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3650,
+            "default": 90
+          },
+          "auditMaxMiB": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 100000,
+            "default": 1024
+          }
+        },
+        "required": [
+          "diagnosticRetentionDays",
+          "diagnosticFileMiB",
+          "diagnosticFileCount",
+          "auditRetentionDays",
+          "auditMaxMiB"
+        ]
+      },
+      "Features": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "multipleGateways": {
+            "type": "boolean"
+          },
+          "webSocket": {
+            "type": "boolean"
+          },
+          "networkChangeMonitoring": {
+            "type": "boolean"
+          },
+          "ipv6": {
+            "type": "boolean"
+          },
+          "drain": {
+            "type": "boolean"
+          },
+          "routeQuota": {
+            "type": "boolean"
+          },
+          "productionProtection": {
+            "type": "boolean"
+          },
+          "certificateAlerts": {
+            "type": "boolean"
+          },
+          "profileImportExport": {
+            "type": "boolean"
+          },
+          "circuitBreaker": {
+            "type": "boolean"
+          },
+          "periodicProbes": {
+            "type": "boolean"
+          },
+          "connectionStrings": {
+            "type": "boolean"
+          },
+          "marsQualified": {
+            "type": "boolean"
+          },
+          "tray": {
+            "type": "boolean"
+          },
+          "supportBundle": {
+            "type": "boolean"
+          },
+          "offlineUpgrade": {
+            "type": "boolean"
+          },
+          "auditExport": {
+            "type": "boolean"
+          },
+          "secondaryGateway": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "multipleGateways",
+          "webSocket",
+          "networkChangeMonitoring",
+          "ipv6",
+          "drain",
+          "routeQuota",
+          "productionProtection",
+          "certificateAlerts",
+          "profileImportExport",
+          "circuitBreaker",
+          "periodicProbes",
+          "connectionStrings",
+          "marsQualified",
+          "tray",
+          "supportBundle",
+          "offlineUpgrade",
+          "auditExport",
+          "secondaryGateway"
+        ]
+      },
+      "GatewayConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "schemaVersion": {
+            "const": 1
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "instanceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "management": {
+            "$ref": "#/components/schemas/Management"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/Limits"
+          },
+          "logging": {
+            "$ref": "#/components/schemas/Logging"
+          },
+          "features": {
+            "$ref": "#/components/schemas/Features"
+          },
+          "role": {
+            "const": "gateway"
+          },
+          "listener": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "bindAddress": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "transport": {
+                "type": "string",
+                "enum": [
+                  "TcpTls",
+                  "WebSocket"
+                ]
+              },
+              "allowedSourceCidrs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 3,
+                  "maxLength": 64
+                },
+                "minItems": 1,
+                "maxItems": 32,
+                "uniqueItems": true
+              },
+              "certificate": {
+                "$ref": "#/components/schemas/Certificate"
+              },
+              "trust": {
+                "$ref": "#/components/schemas/Trust"
+              },
+              "webSocketPath": {
+                "const": "/tunnel/v1"
+              }
+            },
+            "required": [
+              "bindAddress",
+              "port",
+              "transport",
+              "allowedSourceCidrs",
+              "certificate",
+              "trust"
+            ]
+          },
+          "routes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120
+                },
+                "environment": {
+                  "type": "string",
+                  "enum": [
+                    "dev",
+                    "test",
+                    "staging",
+                    "prod",
+                    "other"
+                  ]
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 253
+                },
+                "port": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
+                },
+                "allowedCidrs": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 64
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "protected": {
+                  "type": "boolean"
+                },
+                "quota": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "environment",
+                "host",
+                "port",
+                "allowedCidrs",
+                "enabled",
+                "protected"
+              ]
+            },
+            "minItems": 0,
+            "maxItems": 200
+          },
+          "identities": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "fingerprints": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 64,
+                    "maxLength": 64,
+                    "pattern": "^[A-Fa-f0-9]{64}$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 8,
+                  "uniqueItems": true
+                },
+                "allowedRouteIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                  },
+                  "minItems": 0,
+                  "maxItems": 200,
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "enabled",
+                "fingerprints",
+                "allowedRouteIds"
+              ]
+            },
+            "minItems": 0,
+            "maxItems": 200
+          },
+          "probeIntervalSeconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 3600,
+            "default": 60
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "revision",
+          "instanceId",
+          "management",
+          "limits",
+          "logging",
+          "features",
+          "role",
+          "listener",
+          "routes",
+          "identities",
+          "probeIntervalSeconds"
+        ]
+      },
+      "ClientConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "schemaVersion": {
+            "const": 1
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "instanceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "management": {
+            "$ref": "#/components/schemas/Management"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/Limits"
+          },
+          "logging": {
+            "$ref": "#/components/schemas/Logging"
+          },
+          "features": {
+            "$ref": "#/components/schemas/Features"
+          },
+          "role": {
+            "const": "client"
+          },
+          "localTrustAccepted": {
+            "type": "boolean"
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 253
+                },
+                "port": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
+                },
+                "transport": {
+                  "type": "string",
+                  "enum": [
+                    "TcpTls",
+                    "WebSocket"
+                  ]
+                },
+                "expectedServerName": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 253
+                },
+                "certificate": {
+                  "$ref": "#/components/schemas/Certificate"
+                },
+                "trust": {
+                  "$ref": "#/components/schemas/Trust"
+                },
+                "webSocketPath": {
+                  "const": "/tunnel/v1"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "host",
+                "port",
+                "transport",
+                "expectedServerName",
+                "certificate",
+                "trust"
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 20
+          },
+          "mappings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120
+                },
+                "environment": {
+                  "type": "string",
+                  "enum": [
+                    "dev",
+                    "test",
+                    "staging",
+                    "prod",
+                    "other"
+                  ]
+                },
+                "profileId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                },
+                "routeId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                },
+                "bindAddress": {
+                  "type": "string",
+                  "enum": [
+                    "127.0.0.1",
+                    "::1"
+                  ]
+                },
+                "localPort": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "sqlExpectedServerName": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 253
+                },
+                "sqlServerSpn": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "secondaryProfileId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "environment",
+                "profileId",
+                "routeId",
+                "bindAddress",
+                "localPort",
+                "enabled"
+              ]
+            },
+            "minItems": 0,
+            "maxItems": 200
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "revision",
+          "instanceId",
+          "management",
+          "limits",
+          "logging",
+          "features",
+          "role",
+          "localTrustAccepted",
+          "profiles",
+          "mappings"
+        ]
+      },
+      "Config": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/GatewayConfig"
+          },
+          {
+            "$ref": "#/components/schemas/ClientConfig"
+          }
+        ]
+      },
+      "Problem": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 599
+          },
+          "detail": {
+            "type": "string",
+            "minLength": 0,
+            "maxLength": 1024
+          },
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "correlationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "fieldErrors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "field": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
+                }
+              },
+              "required": [
+                "field",
+                "message"
+              ]
+            },
+            "minItems": 0,
+            "maxItems": 200
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "code",
+          "correlationId"
+        ]
+      },
+      "Status": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "gateway",
+              "client"
+            ]
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "instanceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "serviceState": {
+            "type": "string",
+            "enum": [
+              "starting",
+              "running",
+              "degraded",
+              "stopping",
+              "stopped"
+            ]
+          },
+          "readiness": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "degraded",
+              "not-ready"
+            ]
+          },
+          "managementHealthy": {
+            "type": "boolean"
+          },
+          "auditHealthy": {
+            "type": "boolean"
+          },
+          "loggingHealthy": {
+            "type": "boolean"
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "activeSessions": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "pendingSessions": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "bytesUp": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "bytesDown": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "features": {
+            "$ref": "#/components/schemas/Features"
+          },
+          "canMutate": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "role",
+          "version",
+          "instanceId",
+          "revision",
+          "serviceState",
+          "readiness",
+          "managementHealthy",
+          "auditHealthy",
+          "loggingHealthy",
+          "startedAt",
+          "observedAt",
+          "activeSessions",
+          "pendingSessions",
+          "bytesUp",
+          "bytesDown",
+          "features",
+          "canMutate"
+        ]
+      },
+      "RouteSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "environment": {
+            "type": "string",
+            "enum": [
+              "dev",
+              "test",
+              "staging",
+              "prod",
+              "other"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "listenerState": {
+            "type": "string",
+            "enum": [
+              "bound",
+              "disabled",
+              "bind-failed",
+              "starting"
+            ]
+          },
+          "reachability": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "reachable",
+              "unavailable",
+              "denied",
+              "stale",
+              "circuit-open"
+            ]
+          },
+          "lastCheckedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "activeSessions": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "localEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastErrorCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "environment",
+          "enabled",
+          "listenerState",
+          "reachability",
+          "lastCheckedAt",
+          "activeSessions",
+          "localEndpoint",
+          "lastErrorCode"
+        ]
+      },
+      "Session": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "correlationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "routeId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "identityId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "connecting",
+              "forwarding",
+              "closing"
+            ]
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "bytesUp": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "bytesDown": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "id",
+          "correlationId",
+          "routeId",
+          "identityId",
+          "state",
+          "startedAt",
+          "bytesUp",
+          "bytesDown"
+        ]
+      },
+      "LogEvent": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "timestamp": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "eventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "level": {
+            "type": "string",
+            "enum": [
+              "debug",
+              "info",
+              "warning",
+              "error",
+              "critical"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "minLength": 0,
+            "maxLength": 1024
+          },
+          "routeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "correlationId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "errorCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "timestamp",
+          "eventId",
+          "level",
+          "message",
+          "routeId",
+          "correlationId",
+          "errorCode"
+        ]
+      },
+      "CertificateSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "fingerprintSha256": {
+            "type": "string",
+            "minLength": 64,
+            "maxLength": 64,
+            "pattern": "^[A-Fa-f0-9]{64}$"
+          },
+          "store": {
+            "type": "string",
+            "enum": [
+              "LocalMachine",
+              "CurrentUser"
+            ]
+          },
+          "subject": {
+            "type": "string",
+            "minLength": 0,
+            "maxLength": 512
+          },
+          "notBefore": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "notAfter": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "hasAccessibleKey": {
+            "type": "boolean"
+          },
+          "eligible": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "fingerprintSha256",
+          "store",
+          "subject",
+          "notBefore",
+          "notAfter",
+          "hasAccessibleKey",
+          "eligible"
+        ]
+      },
+      "Diagnostic": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "correlationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "routeId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "stages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "enum": [
+                    "local-listener",
+                    "gateway-tcp",
+                    "tls",
+                    "authorization",
+                    "destination-dns",
+                    "destination-tcp",
+                    "sql-auth"
+                  ]
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "passed",
+                    "failed",
+                    "skipped",
+                    "unknown"
+                  ]
+                },
+                "durationMs": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "code": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "detail": {
+                  "type": "string",
+                  "minLength": 0,
+                  "maxLength": 512
+                }
+              },
+              "required": [
+                "id",
+                "state",
+                "durationMs",
+                "code",
+                "detail"
+              ]
+            },
+            "minItems": 7,
+            "maxItems": 7
+          }
+        },
+        "required": [
+          "correlationId",
+          "routeId",
+          "observedAt",
+          "stages"
+        ]
+      },
+      "Csrf": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "token": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "token"
+        ]
+      },
+      "ConfigSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "gateway",
+              "client"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "features": {
+            "$ref": "#/components/schemas/Features"
+          },
+          "routes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RouteSummary"
+            },
+            "minItems": 0,
+            "maxItems": 200
+          }
+        },
+        "required": [
+          "role",
+          "revision",
+          "features",
+          "routes"
+        ]
+      },
+      "ActionResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "correlationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "completed"
+            ]
+          }
+        },
+        "required": [
+          "correlationId",
+          "outcome"
+        ]
+      },
+      "ImportPreview": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "valid": {
+            "type": "boolean"
+          },
+          "fieldErrors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "field": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
+                }
+              },
+              "required": [
+                "field",
+                "message"
+              ]
+            },
+            "minItems": 0,
+            "maxItems": 200
+          },
+          "candidate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Config"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "valid",
+          "fieldErrors",
+          "candidate"
+        ]
+      },
+      "RoutePage": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RouteSummary"
+            },
+            "minItems": 0,
+            "maxItems": 200
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ]
+      },
+      "SessionPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Session"
+            },
+            "minItems": 0,
+            "maxItems": 200
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ]
+      },
+      "LogPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LogEvent"
+            },
+            "minItems": 0,
+            "maxItems": 200
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ]
+      },
+      "CertificatePage": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CertificateSummary"
+            },
+            "minItems": 0,
+            "maxItems": 200
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ]
+      }
+    }
+  }
+}

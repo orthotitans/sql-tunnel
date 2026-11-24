@@ -1,0 +1,8 @@
+schema: spec-driven
+context: |
+  Greenfield authorized SQL TCP forwarding utility. .NET 10 LTS, Windows services and console, React/TypeScript. P0 approved direct TLS; P1 explicitly enabled enhancements; P2 conditional extensions. No policy bypass or SQL replay. Requirements are complete target behavior, not an update to an existing implementation.
+rules:
+  specs:
+    - Maintain stable IDs and observable scenarios.
+  tasks:
+    - Require recorded test evidence and respect release tiers.
