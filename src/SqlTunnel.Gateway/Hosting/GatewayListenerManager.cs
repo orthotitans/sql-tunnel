@@ -28,6 +28,7 @@ public sealed class GatewayListenerManager : IAsyncDisposable
     private readonly TunnelMetricsRegistry _metrics;
     private readonly IGatewayEventLogSink _eventLog;
     private readonly IAuditSink? _auditSink;
+    private readonly ISessionRegistry? _sessionRegistry;
     private readonly SemaphoreSlim _reconcileGate = new(1, 1);
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Lock _recoveryWakeSync = new();
@@ -50,7 +51,8 @@ public sealed class GatewayListenerManager : IAsyncDisposable
         ILogEventStore logStore,
         TunnelMetricsRegistry metrics,
         IGatewayEventLogSink eventLog,
-        IAuditSink? auditSink = null)
+        IAuditSink? auditSink = null,
+        ISessionRegistry? sessionRegistry = null)
     {
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _policyStore = policyStore ?? throw new ArgumentNullException(nameof(policyStore));
@@ -61,6 +63,7 @@ public sealed class GatewayListenerManager : IAsyncDisposable
         _metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
         _eventLog = eventLog ?? throw new ArgumentNullException(nameof(eventLog));
         _auditSink = auditSink;
+        _sessionRegistry = sessionRegistry;
     }
 
     public bool IsBound => _activeListener?.State == ListenerState.Bound;
@@ -648,7 +651,13 @@ public sealed class GatewayListenerManager : IAsyncDisposable
             },
             PeerCertificateValidator = (cert, chain, _, ctx) => ValidatePeerCertificate(cert, chain, ctx),
             IdentityResolver = ResolvePeerIdentityId,
-            OnPreTlsRejected = _ => _metrics.RecordHandshakeRejected("cidr_denied")
+            OnPreTlsRejected = _ => _metrics.RecordHandshakeRejected("cidr_denied"),
+            TryAdmitPendingConnection = _sessionRegistry is null
+                ? null
+                : ip => _sessionRegistry.TryReservePending(ip, out IDisposable? pendingLease)
+                    ? pendingLease
+                    : null,
+            OnPendingRejected = _ => _metrics.RecordHandshakeRejected("pending_or_rate_limited")
         };
     }
 

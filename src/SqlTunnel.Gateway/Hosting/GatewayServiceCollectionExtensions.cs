@@ -135,7 +135,8 @@ public static class GatewayServiceCollectionExtensions
                 CredentialRevalidationInterval = options.CredentialRevalidationIntervalOverride
                     ?? TunnelCertificateValidator.MaxRevalidationInterval,
                 ActiveCredentialValidator = (duplex, routeId, ct) =>
-                    root.GetRequiredService<GatewayListenerManager>().RevalidateActivePeerAsync(duplex, routeId, ct)
+                    root.GetRequiredService<GatewayListenerManager>().RevalidateActivePeerAsync(duplex, routeId, ct),
+                AuditSink = sp.GetRequiredService<IAuditSink>()
             };
 
             return new GatewayForwardingEngine(
@@ -147,7 +148,8 @@ public static class GatewayServiceCollectionExtensions
                 sp.GetRequiredService<BoundedDuplexRelay>(),
                 sp.GetRequiredService<IClock>(),
                 sp.GetRequiredService<ILogEventStore>(),
-                forwardingOptions);
+                forwardingOptions,
+                sp.GetRequiredService<IAuditSink>());
         });
 
         services.TryAddSingleton(sp => new DiagnosticProbeService(
