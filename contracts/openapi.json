@@ -1611,6 +1611,45 @@
           {
             "$ref": "#/components/schemas/ClientConfig"
           }
+        ],
+        "discriminator": {
+          "propertyName": "role",
+          "mapping": {
+            "gateway": "#/components/schemas/GatewayConfig",
+            "client": "#/components/schemas/ClientConfig"
+          }
+        }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "enum": [
+          "INVALID_CONFIG",
+          "INVALID_REQUEST",
+          "AUTH_REQUIRED",
+          "ACCESS_DENIED",
+          "ORIGIN_DENIED",
+          "NOT_FOUND",
+          "CONFLICT",
+          "REVISION_MISMATCH",
+          "PRECONDITION_REQUIRED",
+          "RATE_LIMITED",
+          "FEATURE_DISABLED",
+          "BIND_FAILED",
+          "GATEWAY_UNREACHABLE",
+          "TLS_VALIDATION_FAILED",
+          "ROUTE_DENIED",
+          "DNS_FAILED",
+          "TARGET_POLICY_FAILED",
+          "TARGET_REFUSED",
+          "TARGET_TIMEOUT",
+          "TARGET_UNAVAILABLE",
+          "CAPACITY_EXCEEDED",
+          "CIRCUIT_OPEN",
+          "PROTOCOL_UNSUPPORTED",
+          "PROTOCOL_INVALID",
+          "AUDIT_UNAVAILABLE",
+          "ROLLBACK_FAILED",
+          "INTERNAL_ERROR"
         ]
       },
       "Problem": {
@@ -1638,9 +1677,7 @@
             "maxLength": 1024
           },
           "code": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256
+            "$ref": "#/components/schemas/ErrorCode"
           },
           "correlationId": {
             "type": "string",
@@ -1803,7 +1840,7 @@
           "label": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 256
+            "maxLength": 120
           },
           "environment": {
             "type": "string",
@@ -1857,10 +1894,76 @@
             ]
           },
           "lastErrorCode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ErrorCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "draining": {
+            "type": "boolean"
+          },
+          "drainUntil": {
             "type": [
               "string",
               "null"
+            ],
+            "format": "date-time"
+          },
+          "reachabilitySource": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "probe",
+                  "observed",
+                  "none"
+                ]
+              },
+              {
+                "type": "null"
+              }
             ]
+          },
+          "profileId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "routeId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "protected": {
+            "type": "boolean"
+          },
+          "quota": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "sqlExpectedServerName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 253
           }
         },
         "required": [
@@ -1976,9 +2079,13 @@
             "format": "uuid"
           },
           "errorCode": {
-            "type": [
-              "string",
-              "null"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ErrorCode"
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         },
@@ -2026,6 +2133,25 @@
             "type": "boolean"
           },
           "eligible": {
+            "type": "boolean"
+          },
+          "eku": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "san": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          "configured": {
             "type": "boolean"
           }
         },
@@ -2090,9 +2216,13 @@
                   "maximum": 9007199254740991
                 },
                 "code": {
-                  "type": [
-                    "string",
-                    "null"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorCode"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "detail": {

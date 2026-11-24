@@ -32,4 +32,6 @@ Use RFC 9457 application/problem+json for API failures: type URI `urn:sqltunnel:
 | ROLLBACK_FAILED | 503 | Follow recovery runbook; health degraded |
 | INTERNAL_ERROR | 500 | Use correlation ID with operator support |
 
-Diagnostics return HTTP 200 for a completed probe with individual failed/skipped stages; HTTP errors describe inability to execute probe itself. CLI exit codes: 0 success, 2 usage/validation, 3 access denied, 4 service stopped/degraded (status), 5 connectivity failure, 6 conflict, 7 install/upgrade failure, 8 other internal failure. No automatic retry on authorization or config errors.
+Diagnostics return HTTP 200 for a completed probe with individual failed/skipped stages; HTTP errors describe inability to execute probe itself. CLI exit codes: 0 success, 1 general/unexpected error, 2 usage/validation, 3 access denied, 4 service stopped/degraded (status), 5 connectivity failure, 6 conflict, 7 install/upgrade failure, 8 other internal failure. No automatic retry on authorization or config errors.
+
+CLI `admin logs export` maps to `listLogs` cursor-paged queries over the protected local named pipe, writing bounded sanitized diagnostic records to the caller-selected directory under caller identity; `exportSupport` (`POST /support/export`) and `exportAudit` (`POST /audit/export`) serve P1 support and audit ZIP bundles.

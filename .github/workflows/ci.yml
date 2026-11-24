@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  windows-build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: src/SqlTunnel.Web/package-lock.json
+
+      - name: Build and test web UI
+        working-directory: src/SqlTunnel.Web
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Restore .NET dependencies
+        run: dotnet restore SqlTunnel.sln --locked-mode
+
+      - name: Build solution
+        run: dotnet build SqlTunnel.sln --no-restore -c Release
+
+      - name: Run unit tests
+        run: dotnet test tests/SqlTunnel.Unit.Tests/SqlTunnel.Unit.Tests.csproj --no-build -c Release
+
+      - name: Run integration tests
+        run: dotnet test tests/SqlTunnel.Integration.Tests/SqlTunnel.Integration.Tests.csproj --no-build -c Release
+
+      - name: Run security tests
+        run: dotnet test tests/SqlTunnel.Security.Tests/SqlTunnel.Security.Tests.csproj --no-build -c Release
+
+      - name: Run Windows hosting tests
+        run: dotnet test tests/SqlTunnel.Windows.Tests/SqlTunnel.Windows.Tests.csproj --no-build -c Release
+
+      - name: Validate contracts and OpenSpec
+        shell: pwsh
+        run: ./scripts/validate-contracts.ps1

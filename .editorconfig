@@ -1,0 +1,40 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+[*.{cs,csproj,props,targets,sln,slnx}]
+indent_size = 4
+
+[*.cs]
+# Style & analyzer tuning for clean zero-warning builds
+dotnet_sort_system_directives_first = true
+csharp_new_line_before_open_brace = all
+csharp_style_namespace_declarations = file_scoped:warning
+csharp_prefer_braces = true:warning
+
+# Allow explicit type or var when apparent
+csharp_style_var_for_built_in_types = false:suggestion
+csharp_style_var_when_type_is_apparent = true:suggestion
+csharp_style_var_elsewhere = false:suggestion
+
+# Suppress overly noisy naming/design suggestions that don't fit DTOs/interop while keeping real bugs as errors
+dotnet_diagnostic.CA1062.severity = none
+dotnet_diagnostic.CA1711.severity = none
+dotnet_diagnostic.CA1848.severity = suggestion
+dotnet_diagnostic.CA2007.severity = none
+
+[tests/**/*.cs]
+dotnet_diagnostic.CA1707.severity = none
+
+[*.{ts,tsx,js,mjs,json,yml,yaml,css,html}]
+indent_size = 2
+
+[*.ps1]
+indent_size = 4
+end_of_line = crlf

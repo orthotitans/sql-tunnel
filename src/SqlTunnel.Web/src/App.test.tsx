@@ -1,0 +1,63 @@
+import { describe, expect, it, vi } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import { App } from './App';
+import { SqlTunnelApiClient, ApiProblemError } from './api/client';
+import { API_OPERATIONS } from './api/generated';
+
+describe('SqlTunnel.Web foundation', () => {
+  it('exposes all 17 OpenAPI operations from generated client', () => {
+    expect(Object.keys(API_OPERATIONS)).toHaveLength(17);
+    render(<App />);
+    expect(screen.getByTestId('contract-status').textContent).toContain('17 operations');
+  });
+
+  it('fetches CSRF token and sends X-CSRF-Token with credentials on mutations', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ token: 'csrf-token-0123456789' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            correlationId: '00112233-4455-6677-8899-aabbccddeeff',
+            routeId: 'sql-a',
+            observedAt: '2026-11-24T12:00:00Z',
+            stages: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const client = new SqlTunnelApiClient({ fetchImpl: fetchMock });
+    const diag = await client.testRoute('sql-a');
+
+    expect(diag.routeId).toBe('sql-a');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const secondCallInit = fetchMock.mock.calls[1]?.[1];
+    expect(secondCallInit?.credentials).toBe('include');
+    expect((secondCallInit?.headers as Record<string, string>)['X-CSRF-Token']).toBe('csrf-token-0123456789');
+  });
+
+  it('parses RFC 9457 Problem responses into ApiProblemError', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          type: 'urn:sqltunnel:error:REVISION_MISMATCH',
+          title: 'Revision mismatch',
+          status: 412,
+          detail: 'Stale revision',
+          code: 'REVISION_MISMATCH',
+          correlationId: '00112233-4455-6677-8899-aabbccddeeff',
+        }),
+        { status: 412, headers: { 'Content-Type': 'application/problem+json' } },
+      ),
+    );
+
+    const client = new SqlTunnelApiClient({ fetchImpl: fetchMock });
+    await expect(client.getStatus()).rejects.toBeInstanceOf(ApiProblemError);
+  });
+});

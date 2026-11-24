@@ -24,3 +24,9 @@ Gateway and client each use Windows group SID resolution at startup; admins read
 
 ## Key handling and rotation
 Use LocalMachine\My for services, CurrentUser\My for portable client, certificate refs SHA-256 over DER (not SHA-1 store thumbprint); root trust pre-provisioned by administrators, no dynamic root installation by app. Verify private key accessibility in the actual service identity. Server/client EKU as appropriate, expected hostname via platform validation, configured trusted root set, online revocation with explicit failure handling. Register old/new fingerprints for one identity, deploy new leaf, verify, retire old; monitor expiry. Revocation and identity removal cancel sessions for affected fingerprints; periodically revalidate active credentials at most every 60 seconds (expiry/revocation/config), cancel when invalid; no replay.
+
+## Lab Security & Identity Disposition (2026-11-24)
+For isolated lab development and test execution (OpenSpec task `1.2`, `SEC-01`–`SEC-13`), see the **Lab Development & Qualification Record (2026-11-24)** in [network-feasibility.md](network-feasibility.md):
+- **Local trust assumption (`SEC-08`)**: Isolated single-operator Windows lab workstation only (`localTrustAccepted=true` in lab fixtures); production shared-host deployment remains blocked without formal risk acceptance.
+- **Certificate enrollment (`SEC-01`, `SEC-03`–`SEC-05`)**: Lab tests use synthetic ephemeral CA/leaf/revoked/expired certificates from `FakePkiFixture` without disabling TLS, EKU, SAN, or revocation validation in production code; organization PKI enrollment is **PENDING EXTERNAL AUTHORIZATION**.
+- **Service identity (`SEC-09`, `WIN-02`)**: Windows Service tests target dedicated virtual service accounts (`NT SERVICE\SqlTunnelGateway`, `NT SERVICE\SqlTunnelClient`), and `--console` / portable mode uses current caller identity; production `adminGroup`/`operatorGroup` SIDs are **PENDING EXTERNAL AUTHORIZATION**.

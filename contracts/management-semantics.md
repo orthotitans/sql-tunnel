@@ -15,7 +15,7 @@ OpenAPI JSON is the interface source of truth; this document specifies semantics
 | GET sessions | Active/reserved connecting/closing sessions, order startedAt then ID; no target or payload beyond authorized route metadata. |
 | POST sessions/{id}/terminate | Admin; cancel specific session and audit intent/outcome; 404 if already absent; unaffected sessions unchanged. |
 | GET certificates | Metadata for configured references and eligible local leaf certs only, no key export; operator sees configured metadata, admin eligible list. |
-| GET logs | Sanitized bounded snapshot, order timestamp desc then stable event sequence; optional filters. Max query window 14 days or configured retention, whichever less. |
+| GET logs | Sanitized bounded snapshot, order timestamp desc then stable event sequence; optional filters. Max query window 14 days or configured retention, whichever less. CLI `admin logs export` uses `listLogs` paging over the local pipe to write sanitized records under caller identity. |
 | POST profiles/import-preview | P1 admin, role-specific full candidate normalized against current revision; no live write. Commit via PUT separately. |
 | GET profiles/export | P1 admin, sanitized same-role full config, no key material or credentials; certificate references are nonsecret identifiers. User reviews before sharing. |
 | POST support/export | P1 operator; ZIP <=10 MiB, version, health, redacted summary, bounded recent diagnostic metadata. No payload, passwords, raw connection strings. |

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>SqlTunnel.Integration.Tests</RootNamespace>
+    <AssemblyName>SqlTunnel.Integration.Tests</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\SqlTunnel.Core\SqlTunnel.Core.csproj" />
+    <ProjectReference Include="..\..\src\SqlTunnel.Transport\SqlTunnel.Transport.csproj" />
+    <ProjectReference Include="..\..\src\SqlTunnel.Management\SqlTunnel.Management.csproj" />
+    <ProjectReference Include="..\SqlTunnel.TestFixtures\SqlTunnel.TestFixtures.csproj" />
+  </ItemGroup>
+</Project>

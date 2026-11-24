@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>SqlTunnel.Management</RootNamespace>
+    <AssemblyName>SqlTunnel.Management</AssemblyName>
+    <WebDistDir>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\SqlTunnel.Web\dist'))</WebDistDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.Negotiate" />
+    <ProjectReference Include="..\SqlTunnel.Core\SqlTunnel.Core.csproj" />
+  </ItemGroup>
+
+  <Target Name="IncludeWebDistAssets" BeforeTargets="AssignTargetPaths;GetCopyToOutputDirectoryItems" Condition="Exists('$(WebDistDir)')">
+    <ItemGroup>
+      <_WebDistFiles Include="$(WebDistDir)\**\*" />
+      <EmbeddedResource Include="@(_WebDistFiles)" Link="wwwroot\%(RecursiveDir)%(Filename)%(Extension)" />
+      <Content Include="@(_WebDistFiles)" Link="wwwroot\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+</Project>

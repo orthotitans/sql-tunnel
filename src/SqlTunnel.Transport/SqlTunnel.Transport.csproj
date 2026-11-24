@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>SqlTunnel.Transport</RootNamespace>
+    <AssemblyName>SqlTunnel.Transport</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\SqlTunnel.Core\SqlTunnel.Core.csproj" />
+  </ItemGroup>
+</Project>

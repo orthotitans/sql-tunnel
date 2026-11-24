@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>SqlTunnel.Core</RootNamespace>
+    <AssemblyName>SqlTunnel.Core</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="JsonSchema.Net" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Schemas\client.schema.json" LogicalName="SqlTunnel.Core.Schemas.client.schema.json" />
+    <EmbeddedResource Include="Schemas\gateway.schema.json" LogicalName="SqlTunnel.Core.Schemas.gateway.schema.json" />
+  </ItemGroup>
+</Project>
