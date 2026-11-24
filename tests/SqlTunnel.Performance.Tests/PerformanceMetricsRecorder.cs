@@ -18,6 +18,7 @@ internal static class PerformanceMetricsRecorder
 
     private static LatencyBenchmarkMetrics? s_latency;
     private static ThroughputMemoryMetrics? s_throughput;
+    private static StartupIdleMetrics? s_startupIdle;
     private static CapacityMetrics? s_capacity;
     private static ChurnLeakMetrics? s_churn;
     private static EnduranceSoakMetrics? s_soak;
@@ -37,6 +38,15 @@ internal static class PerformanceMetricsRecorder
         {
             s_throughput = metrics;
             EmitAndPersist("throughputMemory", metrics, output);
+        }
+    }
+
+    public static void RecordStartupIdle(StartupIdleMetrics metrics, ITestOutputHelper output)
+    {
+        lock (Sync)
+        {
+            s_startupIdle = metrics;
+            EmitAndPersist("startupAndIdle", metrics, output);
         }
     }
 
@@ -91,6 +101,18 @@ internal static class PerformanceMetricsRecorder
         return sortedValues[low] + ((sortedValues[high] - sortedValues[low]) * fraction);
     }
 
+    public static double ComputeMedian(IReadOnlyList<double> values)
+    {
+        if (values.Count == 0)
+        {
+            return 0.0;
+        }
+
+        double[] sorted = [.. values];
+        Array.Sort(sorted);
+        return ComputePercentile(sorted, 50.0);
+    }
+
     public static double BytesToMiB(long bytes) =>
         Math.Round(bytes / (1024.0 * 1024.0), 3);
 
@@ -107,9 +129,11 @@ internal static class PerformanceMetricsRecorder
                 FrameworkDescription: RuntimeInformation.FrameworkDescription,
                 ProcessArchitecture: RuntimeInformation.ProcessArchitecture.ToString(),
                 ProcessorCount: Environment.ProcessorCount,
-                SoakHoursEnv: Environment.GetEnvironmentVariable("SQLTUNNEL_SOAK_HOURS")),
+                SoakHoursEnv: Environment.GetEnvironmentVariable("SQLTUNNEL_SOAK_HOURS"),
+                Full1GiBEnv: Environment.GetEnvironmentVariable("SQLTUNNEL_FULL_1GIB")),
             Latency: s_latency,
             ThroughputMemory: s_throughput,
+            StartupAndIdle: s_startupIdle,
             Capacity100Sessions: s_capacity,
             ChurnLeak: s_churn,
             EnduranceSoak: s_soak);
@@ -161,6 +185,7 @@ internal sealed record PerformanceSummaryReport(
     BenchmarkEnvironmentInfo Environment,
     LatencyBenchmarkMetrics? Latency,
     ThroughputMemoryMetrics? ThroughputMemory,
+    StartupIdleMetrics? StartupAndIdle,
     CapacityMetrics? Capacity100Sessions,
     ChurnLeakMetrics? ChurnLeak,
     EnduranceSoakMetrics? EnduranceSoak);
@@ -170,7 +195,8 @@ internal sealed record BenchmarkEnvironmentInfo(
     string FrameworkDescription,
     string ProcessArchitecture,
     int ProcessorCount,
-    string? SoakHoursEnv);
+    string? SoakHoursEnv,
+    string? Full1GiBEnv);
 
 internal sealed record LatencyDistributionMs(
     double P50,
@@ -192,26 +218,48 @@ internal sealed record LatencyBenchmarkMetrics(
     double ThresholdP95DeltaMs,
     bool Passed);
 
-internal sealed record ThroughputMemoryMetrics(
-    long TotalBytesTransferred,
-    double ElapsedSeconds,
-    double ThroughputMiBps,
-    double ThroughputMBps,
-    long GcAllocatedBytesDelta,
-    double GcAllocatedBytesPerMiB,
+internal sealed record ThroughputComparisonModeMetrics(
+    int SimultaneousStreams,
+    int RunsPerMode,
+    long TotalBytesPerRun,
+    IReadOnlyList<double> DirectRunMiBps,
+    IReadOnlyList<double> TunneledMtlsRunMiBps,
+    double DirectMedianMiBps,
+    double TunneledMtlsMedianMiBps,
+    double TunneledToDirectRatio,
+    double GcAllocatedBytesDelta,
     double ManagedHeapBeforeMiB,
-    double ManagedHeapCheckpoint32MiBMiB,
-    double ManagedHeapAfter128MiBMiB,
-    double ManagedHeapLinearGrowthMiB,
+    double ManagedHeapAfterMiB,
+    double ManagedHeapGrowthMiB,
     double PeakWorkingSetMiB,
-    double WorkingSetLimitMiB,
     bool Sha256Verified);
+
+internal sealed record ThroughputMemoryMetrics(
+    bool Full1GiBMode,
+    string TlsProtocol,
+    string NegotiatedAlpn,
+    double WorkingSetLimitMiB,
+    ThroughputComparisonModeMetrics SingleStream,
+    ThroughputComparisonModeMetrics TenStreams);
+
+internal sealed record StartupIdleMetrics(
+    int ColdStartSamples,
+    double ColdStartP50Ms,
+    double ColdStartP95Ms,
+    double ColdStartMaxMs,
+    double ColdStartLimitMs,
+    double IdleWorkingSetMiB,
+    double IdleWorkingSetLimitMiB,
+    double IdleManagedHeapMiB);
 
 internal sealed record CapacityMetrics(
     int ConfiguredMaxSessions,
+    int ConfiguredRoutesCount,
     int IdentitiesCount,
     int ActiveSessionsAtPeak,
     int VerifiedPayloadsExchanged,
+    int PendingExcessAttemptsTested,
+    int PendingExcessRejectedCount,
     byte Rejected101stStatus,
     byte Rejected101stReason,
     bool Client101stRejected,
@@ -221,23 +269,31 @@ internal sealed record CapacityMetrics(
 
 internal sealed record ChurnLeakMetrics(
     int TotalCycles,
+    int HealthyCycles,
+    int MixedFailureCycles,
     int ConcurrentWorkers,
     int PayloadBytesPerCycle,
-    int CompletedCycles,
-    int FailedLeases,
+    int CompletedHealthyCycles,
+    int CompletedFailureCycles,
+    int UnexpectedErrors,
     long ActiveSessionsAfterSettle,
+    int TrackedGatewayTasksAfterSettle,
+    int TrackedEchoTasksAfterSettle,
     double ManagedHeapBeforeMiB,
     double ManagedHeapAfterMiB,
     double ManagedHeapGrowthMiB,
     int HandleCountBefore,
     int HandleCountAfter,
     int HandleCountDelta,
+    int MaxAllowedHandleDelta,
     bool NonReplayInterruptionVerified);
 
 internal sealed record SoakTelemetrySample(
     double ElapsedSeconds,
     long ActiveSessions,
     long TotalBytesTransferred,
+    long ProbesCompleted,
+    long ConfigReadsCompleted,
     double ManagedHeapMiB,
     double WorkingSetMiB,
     int Errors);
@@ -248,9 +304,13 @@ internal sealed record EnduranceSoakMetrics(
     int ConcurrentSessions,
     long TotalTransfersCompleted,
     long TotalBytesTransferred,
+    long ProbesCompleted,
+    long ConfigReadsCompleted,
     int ErrorCount,
     double BaselineHeapMiB,
     double FinalHeapMiB,
+    double MaxAllowedFinalHeapMiB,
     double PeakWorkingSetMiB,
     long ActiveSessionsAfterStop,
+    int SampleRingCapacity,
     IReadOnlyList<SoakTelemetrySample> Samples);

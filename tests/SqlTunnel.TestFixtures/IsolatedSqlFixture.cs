@@ -18,10 +18,16 @@ public sealed class IsolatedSqlFixture : IAsyncDisposable
             InitialCatalog = database,
             IntegratedSecurity = true,
             Encrypt = true,
-            TrustServerCertificate = true,
+            TrustServerCertificate = false,
             ConnectTimeout = 5
         };
-        return builder.ConnectionString;
+        string cs = builder.ConnectionString;
+        if (!cs.Contains("TrustServerCertificate", StringComparison.OrdinalIgnoreCase))
+        {
+            cs += ";TrustServerCertificate=False";
+        }
+
+        return cs;
     }
 
     public static async Task<bool> IsLocalDbAvailableAsync(CancellationToken cancellationToken = default)
