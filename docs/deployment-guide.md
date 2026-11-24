@@ -9,7 +9,7 @@ This runbook documents the repeatable packaging, verification, installation, upg
 
 ## 1. Release Packaging (`scripts/publish.ps1`)
 
-`scripts/publish.ps1` builds the React management bundle (`src/SqlTunnel.Web`) first so static assets are embedded and copied into `wwwroot/`, restores `.NET` dependencies with `--locked-mode`, publishes self-contained `win-x64` executables for `SqlTunnel.Gateway`, `SqlTunnel.Client`, and `SqlTunnel.Tray`, generates a CycloneDX 1.5 SBOM (`sbom.cdx.json`) from `packages.lock.json` and `package-lock.json`, optionally signs artifacts with Windows Kits `signtool.exe`, writes `release-manifest.json`, and generates `SHA256SUMS.txt`.
+`scripts/publish.ps1` builds the React management bundle (`src/SqlTunnel.Web`) first so static assets are embedded and copied into `wwwroot/`, restores `.NET` dependencies with `--locked-mode`, publishes self-contained `win-x64` executables (with `-p:DebugType=none -p:DebugSymbols=false` so zero `.pdb` files ship) for `SqlTunnel.Gateway`, `SqlTunnel.Client`, and `SqlTunnel.Tray`, generates a CycloneDX 1.5 SBOM (`sbom.cdx.json`) from `packages.lock.json`, `package-lock.json`, and published `*.deps.json` runtime targets, optionally signs artifacts with Windows Kits `signtool.exe`, writes `release-manifest.json` (including `knownLimitations` and `evidence`), and generates `SHA256SUMS.txt`.
 
 ### Lab Build (Explicitly Marked Unsigned)
 ```powershell
@@ -36,9 +36,9 @@ pwsh -File scripts/publish.ps1 -Version 2.0.0 -PfxPath C:\secure\codesign.pfx -P
 - `Tray/` — self-contained `SqlTunnel.Tray.exe`
 - `config/` — `gateway.example.json`, `client.example.json`
 - `scripts/` — `install/`, `uninstall/`, `upgrade/`, `rollback/`, `verify/`
-- `sbom.cdx.json` — CycloneDX 1.5 JSON dependency inventory
-- `release-manifest.json` — git commit/tag, build timestamp, signing status, component SHA-256 hashes
-- `SHA256SUMS.txt` — SHA-256 checksums for every file in the bundle
+- `sbom.cdx.json` — CycloneDX 1.5 JSON dependency inventory (NuGet, npm, and shipped `.NET 10 win-x64` runtime packs)
+- `release-manifest.json` — git commit/tag, build timestamp, signing status, `knownLimitations`, `evidence` paths, component SHA-256 hashes
+- `SHA256SUMS.txt` — SHA-256 checksums for every file in the bundle (zero `.pdb` files)
 
 ---
 
@@ -55,13 +55,13 @@ pwsh -File scripts/verify/Verify-SqlTunnelRelease.ps1 -ReleaseDir artifacts/rele
 ```
 
 Verification checks:
-1. Required layout, `release-manifest.json`, `sbom.cdx.json`, `SHA256SUMS.txt`, and `wwwroot/index.html` presence.
-2. Full `SHA256SUMS.txt` integrity check across all files.
-3. CycloneDX 1.5 schema and PURL component validation.
+1. Required layout, `release-manifest.json` (including `knownLimitations` and `evidence`), `sbom.cdx.json`, `SHA256SUMS.txt`, zero `.pdb` files, and `wwwroot/index.html` presence.
+2. Full `SHA256SUMS.txt` integrity check across all files (failing on missing, tampered, or unlisted files).
+3. CycloneDX 1.5 schema, PURL component validation, and `.NET` runtime pack coverage.
 4. `Get-AuthenticodeSignature` check on executables, `SqlTunnel.*.dll`, and `.ps1` scripts.
 5. Example config safety checks (schema v1, P1 flags default-off, no wildcard bindings, no port `3389`).
 6. PowerShell AST syntax parse across all bundled scripts.
-7. Executable `--version` and `--validate-config` smoke checks.
+7. Executable `--version` (`Gateway`, `Client`, `Tray`) and `--validate-config` (`Gateway`, `Client`) smoke checks.
 
 ---
 
@@ -112,9 +112,10 @@ pwsh -File scripts/install/Install-SqlTunnel.ps1 `
 
 ### Directories, Service Identity & ACLs Applied
 - **Binaries (`-InstallRoot`)**: `%ProgramFiles%\SqlTunnel\{Gateway|Client}` — inheritance disabled; `SYSTEM` (`FullControl`), `Administrators` (`FullControl`), `NT SERVICE\SqlTunnel{Gateway|Client}` (`ReadAndExecute`). `Users` and `Everyone` have zero access.
-- **Data (`-DataRoot`)**: `%ProgramData%\SqlTunnel\{Gateway|Client}` (`settings.json`, `state/`, `logs/`, `audit/`, `rollback/`) — inheritance disabled; `SYSTEM` (`FullControl`), `Administrators` (`FullControl`), `NT SERVICE\SqlTunnel{Gateway|Client}` (`Modify` on data/state/logs/audit, `ReadAndExecute` on `rollback/`).
-- **SCM Service (`WIN-04`)**: Virtual service account `NT SERVICE\SqlTunnel{Gateway|Client}`, `delayed-auto` startup (or `-StartupType Automatic`), failure recovery `5s -> 15s -> 60s` with `24h` reset (`failureflag 1`).
-- **Config Preservation**: Existing `settings.json` is never overwritten unless `-OverwriteConfig` is explicitly supplied.
+- **Data (`-DataRoot`)**: `%ProgramData%\SqlTunnel\{Gateway|Client}` (`config.json`, `config.lkg.json`, `intent-journal.json`, optional `settings.json` initial seed, `state/`, `logs/`, `audit/`, `rollback/`) — inheritance disabled; `SYSTEM` (`FullControl`), `Administrators` (`FullControl`), `NT SERVICE\SqlTunnel{Gateway|Client}` (`Modify` on data/state/logs/audit, `ReadAndExecute` on `rollback/`).
+- **SCM Service & Event Log (`WIN-04`, `OBS-04`)**: Virtual service account `NT SERVICE\SqlTunnel{Gateway|Client}`, `delayed-auto` startup (or `-StartupType Automatic`), failure recovery `5s -> 15s -> 60s` with `24h` reset (`failureflag 1`), and Windows Event Log source (`SqlTunnelGateway` / `SqlTunnelClient` in the `Application` log) registered during elevated install.
+- **Config Preservation**: Existing live configuration (`config.json`, `config.lkg.json`, `intent-journal.json`) and initial seed `settings.json` are never overwritten unless `-OverwriteConfig` is explicitly supplied for `settings.json`.
+- **Exit Codes**: Non-elevated invocation without `-DryRun` or `-WhatIf` exits immediately with code `3` without making partial changes.
 
 ---
 
@@ -136,16 +137,16 @@ pwsh -File scripts/upgrade/Upgrade-SqlTunnel.ps1 `
 
 Atomic upgrade sequence:
 1. Verifies every file in `$ReleaseDir\SHA256SUMS.txt` and enforces `Valid` Authenticode signatures (unless `-AllowUnsignedLab`).
-2. Backs up current binaries and `settings.json` / `state/` to `%ProgramData%\SqlTunnel\<Role>\rollback\<timestamp>-<old>-to-<new>\` with `rollback-manifest.json`.
+2. Backs up current binaries and live configuration (`config.json`, `config.lkg.json`, `intent-journal.json`, plus optional `settings.json` seed if present and `state/`) to `%ProgramData%\SqlTunnel\<Role>\rollback\<timestamp>-<old>-to-<new>\` with per-file SHA-256 hashes in `rollback-manifest.json`. (`settings.json` is optional; Setup-Wizard-configured installations without `settings.json` upgrade cleanly.)
 3. Stops the SCM service cleanly (15s drain wait).
 4. Stages and swaps new binaries into `$InstallRoot`.
-5. Executes `SqlTunnel.<Role>.exe --validate-config` against `$DataRoot\settings.json`.
-6. Re-applies strict NTFS ACLs and updates `install-manifest.json`.
-7. Starts the service and checks readiness (`--status`) up to `-ReadinessTimeoutSeconds` (default `30s`).
-8. **Automatic Rollback (`WIN-07-T01`)**: If config validation or readiness fails, `Upgrade-SqlTunnel.ps1` automatically invokes `Rollback-SqlTunnel.ps1` to restore prior binaries and compatible configuration and exits with code `7`.
+5. Executes `SqlTunnel.<Role>.exe --validate-config` against the active live config (`config.json`, falling back to `config.lkg.json` or `settings.json`) in `$DataRoot`.
+6. Re-applies strict NTFS ACLs on `$InstallRoot` and `$DataRoot` (`state/`, `logs/`, `audit/`, `rollback/`) and updates `install-manifest.json`.
+7. Starts the service (unless `-NoStart`) and checks readiness (`--status`) up to `-ReadinessTimeoutSeconds` (default `30s`).
+8. **Automatic Rollback (`WIN-07-T01`)**: If config validation or readiness fails, `Upgrade-SqlTunnel.ps1` automatically invokes `Rollback-SqlTunnel.ps1` (passing `-NoStart` if the service was originally stopped or `-NoStart` was requested) to restore prior binaries and compatible live configuration, and exits with code `7`.
 
 ### Repair Mode (`WIN-07`)
-Re-applies strict NTFS ACLs, verifies binary SHA-256 hashes, restores missing or corrupted binaries from `-ReleaseDir` without overwriting `settings.json`, and re-applies SCM failure recovery:
+Re-applies strict NTFS ACLs, verifies binary SHA-256 hashes, restores missing or corrupted binaries from `-ReleaseDir` without overwriting live configuration (`config.json`, `config.lkg.json`, `intent-journal.json`, `settings.json`), and re-applies SCM failure recovery:
 ```powershell
 pwsh -File scripts/upgrade/Upgrade-SqlTunnel.ps1 -Role Gateway -ReleaseDir C:\staging\release\2.0.0 -Repair
 ```
@@ -162,10 +163,10 @@ pwsh -File scripts/rollback/Rollback-SqlTunnel.ps1 -Role Gateway -DryRun
 # Execute rollback to latest snapshot:
 pwsh -File scripts/rollback/Rollback-SqlTunnel.ps1 -Role Gateway
 
-# Roll back binaries only while keeping current settings.json:
+# Roll back binaries only while keeping current live configuration:
 pwsh -File scripts/rollback/Rollback-SqlTunnel.ps1 -Role Gateway -KeepCurrentConfig
 ```
-`Rollback-SqlTunnel.ps1` verifies backup SHA-256 hashes in `rollback-manifest.json` before stopping the service, restores binaries and compatible `settings.json` (preserving `logs/` and `audit/`), runs `--validate-config`, re-applies NTFS ACLs, starts the service, and verifies readiness within 30s.
+`Rollback-SqlTunnel.ps1` verifies backup SHA-256 hashes in `rollback-manifest.json` before stopping the service, restores binaries and compatible live configuration (`config.json`, `config.lkg.json`, `intent-journal.json`, optional `settings.json`, and `state/`, while preserving `logs/` and `audit/`), runs `--validate-config` against the active live config, re-applies NTFS ACLs on `$InstallRoot` and `$DataRoot`, starts the service (unless `-NoStart`), and verifies readiness within 30s (exiting with code `7` on readiness failure, or `3` if non-elevated).
 
 ---
 

@@ -94,7 +94,7 @@ public sealed class WindowsScmElevationGateTests : IDisposable
             ],
             repoRoot);
 
-        Assert.NotEqual(0, installRes.ExitCode);
+        Assert.Equal(3, installRes.ExitCode);
         Assert.Contains("Administrator privileges are required", installRes.CombinedOutput, StringComparison.OrdinalIgnoreCase);
         Assert.False(Directory.Exists(fakeInstallRoot), "Non-elevated install must fail before creating InstallRoot (WIN-02-T02).");
         Assert.False(Directory.Exists(fakeDataRoot), "Non-elevated install must fail before creating DataRoot (WIN-02-T02).");
@@ -104,7 +104,7 @@ public sealed class WindowsScmElevationGateTests : IDisposable
             ["-Role", "Client", "-InstallRoot", fakeInstallRoot, "-DataRoot", fakeDataRoot],
             repoRoot);
 
-        Assert.NotEqual(0, uninstallRes.ExitCode);
+        Assert.Equal(3, uninstallRes.ExitCode);
         Assert.Contains("Administrator privileges are required", uninstallRes.CombinedOutput, StringComparison.OrdinalIgnoreCase);
 
         ProcessExecutionResult upgradeRes = await LifecycleTestFixture.RunPwshFileAsync(
@@ -112,7 +112,7 @@ public sealed class WindowsScmElevationGateTests : IDisposable
             ["-Role", "Client", "-ReleaseDir", fakeSourceDir, "-InstallRoot", fakeInstallRoot, "-DataRoot", fakeDataRoot],
             repoRoot);
 
-        Assert.NotEqual(0, upgradeRes.ExitCode);
+        Assert.Equal(3, upgradeRes.ExitCode);
         Assert.Contains("Administrator privileges are required", upgradeRes.CombinedOutput, StringComparison.OrdinalIgnoreCase);
 
         ProcessExecutionResult rollbackRes = await LifecycleTestFixture.RunPwshFileAsync(
@@ -120,7 +120,7 @@ public sealed class WindowsScmElevationGateTests : IDisposable
             ["-Role", "Client", "-InstallRoot", fakeInstallRoot, "-DataRoot", fakeDataRoot],
             repoRoot);
 
-        Assert.NotEqual(0, rollbackRes.ExitCode);
+        Assert.Equal(3, rollbackRes.ExitCode);
         Assert.Contains("Administrator privileges are required", rollbackRes.CombinedOutput, StringComparison.OrdinalIgnoreCase);
     }
 }

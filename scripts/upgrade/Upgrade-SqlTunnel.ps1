@@ -13,7 +13,8 @@
 
     In -Repair mode: re-applies strict NTFS ACLs, verifies binary SHA-256 hashes, restores
     missing or corrupted binaries from -ReleaseDir (when provided) without overwriting
-    settings.json, and verifies SCM recovery configuration.
+    live configuration (`config.json`, `config.lkg.json`, `intent-journal.json`, `settings.json`),
+    and verifies SCM recovery configuration.
 .PARAMETER Role
     Target role: Gateway or Client.
 .PARAMETER InstanceId
@@ -177,7 +178,7 @@ if (-not $IsWindows) {
 $IsSimulation = $DryRun.IsPresent -or $WhatIfPreference
 $elevated = Test-IsElevated
 if (-not $elevated -and -not $IsSimulation) {
-    Write-Error 'Administrator privileges are required to upgrade or repair SQL Tunnel. No changes were made.'
+    [Console]::Error.WriteLine('Administrator privileges are required to upgrade or repair SQL Tunnel. No changes were made.')
     exit 3
 }
 
@@ -188,8 +189,37 @@ if (-not $DataRoot) { $DataRoot = Join-Path $env:ProgramData "SqlTunnel\$Role$su
 $ServiceAccount = "NT SERVICE\$ServiceName"
 $ExeName = "SqlTunnel.$Role.exe"
 $TargetExe = Join-Path $InstallRoot $ExeName
+$ConfigJsonPath = Join-Path $DataRoot 'config.json'
+$LkgJsonPath = Join-Path $DataRoot 'config.lkg.json'
+$IntentJournalPath = Join-Path $DataRoot 'intent-journal.json'
 $SettingsPath = Join-Path $DataRoot 'settings.json'
 $InstallManifestPath = Join-Path $DataRoot 'install-manifest.json'
+
+function Resolve-ActiveValidationConfigPath {
+    if (Test-Path -LiteralPath $ConfigJsonPath) { return $ConfigJsonPath }
+    if (Test-Path -LiteralPath $LkgJsonPath) { return $LkgJsonPath }
+    if (Test-Path -LiteralPath $SettingsPath) { return $SettingsPath }
+    return $null
+}
+
+function Set-RestrictedDataAndInstallAcls {
+    $rx = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
+    $modify = [System.Security.AccessControl.FileSystemRights]::Modify
+    Set-RestrictedDirectoryAcl -Path $InstallRoot -ServiceAccountName $ServiceAccount -ServiceRights $rx
+    if (Test-Path -LiteralPath $DataRoot) {
+        Set-RestrictedDirectoryAcl -Path $DataRoot -ServiceAccountName $ServiceAccount -ServiceRights $modify
+    }
+    foreach ($sub in @('state', 'logs', 'audit')) {
+        $subPath = Join-Path $DataRoot $sub
+        if (Test-Path -LiteralPath $subPath) {
+            Set-RestrictedDirectoryAcl -Path $subPath -ServiceAccountName $ServiceAccount -ServiceRights $modify
+        }
+    }
+    $rbDir = Join-Path $DataRoot 'rollback'
+    if (Test-Path -LiteralPath $rbDir) {
+        Set-RestrictedDirectoryAcl -Path $rbDir -ServiceAccountName $ServiceAccount -ServiceRights $rx
+    }
+}
 
 if (-not $Repair -and -not $ReleaseDir) {
     throw '-ReleaseDir is required unless -Repair is specified.'
@@ -200,12 +230,15 @@ if ($ReleaseDir) {
     $ReleaseManifest = Test-ReleaseBundleIntegrity -BundleDir $ReleaseDir -TargetRole $Role -AllowUnsigned:$AllowUnsignedLab
 }
 
+$PreviewConfigPath = Resolve-ActiveValidationConfigPath
+
 Write-Host "=== SQL Tunnel $(if ($Repair) { 'Repair' } else { 'Upgrade' }) Plan ==="
 Write-Host "  Role           : $Role"
 Write-Host "  InstanceId     : $InstanceId"
 Write-Host "  ServiceName    : $ServiceName"
 Write-Host "  InstallRoot    : $InstallRoot"
 Write-Host "  DataRoot       : $DataRoot"
+Write-Host "  ConfigSource   : $(if ($PreviewConfigPath) { $PreviewConfigPath } else { '(not present in DataRoot)' })"
 if ($ReleaseManifest) {
     Write-Host "  TargetVersion  : $($ReleaseManifest.version) (signing: $($ReleaseManifest.signing.mode))"
 }
@@ -257,24 +290,9 @@ if ($Repair) {
         }
     }
 
-    # Re-apply strict NTFS ACLs without touching settings.json
-    $rx = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
-    $modify = [System.Security.AccessControl.FileSystemRights]::Modify
+    # Re-apply strict NTFS ACLs without overwriting live configuration
     if ($PSCmdlet.ShouldProcess($InstallRoot, 'Re-apply strict NTFS ACLs on InstallRoot and DataRoot')) {
-        Set-RestrictedDirectoryAcl -Path $InstallRoot -ServiceAccountName $ServiceAccount -ServiceRights $rx
-        if (Test-Path -LiteralPath $DataRoot) {
-            Set-RestrictedDirectoryAcl -Path $DataRoot -ServiceAccountName $ServiceAccount -ServiceRights $modify
-        }
-        foreach ($sub in @('state', 'logs', 'audit')) {
-            $subPath = Join-Path $DataRoot $sub
-            if (Test-Path -LiteralPath $subPath) {
-                Set-RestrictedDirectoryAcl -Path $subPath -ServiceAccountName $ServiceAccount -ServiceRights $modify
-            }
-        }
-        $rbDir = Join-Path $DataRoot 'rollback'
-        if (Test-Path -LiteralPath $rbDir) {
-            Set-RestrictedDirectoryAcl -Path $rbDir -ServiceAccountName $ServiceAccount -ServiceRights $rx
-        }
+        Set-RestrictedDataAndInstallAcls
     }
 
     # Verify SCM failure recovery actions
@@ -284,7 +302,7 @@ if ($Repair) {
         $null = & sc.exe failureflag $ServiceName 1 2>&1
     }
 
-    Write-Host "Repair completed for $ServiceName (settings.json preserved)."
+    Write-Host "Repair completed for $ServiceName (existing configuration preserved)."
     return
 }
 
@@ -292,8 +310,9 @@ if ($Repair) {
 if (-not (Test-Path -LiteralPath $TargetExe)) {
     throw "Existing installation not found at '$TargetExe'. Run Install-SqlTunnel.ps1 for initial install."
 }
-if (-not (Test-Path -LiteralPath $SettingsPath)) {
-    throw "Existing settings.json not found at '$SettingsPath'."
+$ValidationConfigPath = Resolve-ActiveValidationConfigPath
+if (-not $ValidationConfigPath) {
+    throw "No existing configuration found in '$DataRoot' (checked config.json, config.lkg.json, and settings.json)."
 }
 
 $prevVersion = 'unknown'
@@ -321,7 +340,17 @@ if ($PSCmdlet.ShouldProcess($BackupDir, "Back up current binaries ($prevVersion)
     $null = New-Item -ItemType Directory -Path $BackupBinDir -Force
     $null = New-Item -ItemType Directory -Path $BackupCfgDir -Force
     Copy-Item -Path (Join-Path $InstallRoot '*') -Destination $BackupBinDir -Recurse -Force
-    Copy-Item -LiteralPath $SettingsPath -Destination (Join-Path $BackupCfgDir 'settings.json') -Force
+
+    $configHashes = [ordered]@{}
+    foreach ($cfgName in @('config.json', 'config.lkg.json', 'intent-journal.json', 'settings.json')) {
+        $srcFile = Join-Path $DataRoot $cfgName
+        if (Test-Path -LiteralPath $srcFile) {
+            $dstFile = Join-Path $BackupCfgDir $cfgName
+            Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+            $configHashes[$cfgName] = (Get-FileHash -LiteralPath $dstFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    }
+
     if (Test-Path -LiteralPath $InstallManifestPath) {
         Copy-Item -LiteralPath $InstallManifestPath -Destination (Join-Path $BackupCfgDir 'install-manifest.json') -Force
     }
@@ -335,7 +364,18 @@ if ($PSCmdlet.ShouldProcess($BackupDir, "Back up current binaries ($prevVersion)
         $rel = [System.IO.Path]::GetRelativePath($BackupBinDir, $_.FullName).Replace('\', '/')
         $backupHashes[$rel] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     }
-    $cfgHash = (Get-FileHash -LiteralPath (Join-Path $BackupCfgDir 'settings.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $cfgHash = if ($configHashes.Contains('config.json')) {
+        $configHashes['config.json']
+    }
+    elseif ($configHashes.Contains('config.lkg.json')) {
+        $configHashes['config.lkg.json']
+    }
+    elseif ($configHashes.Contains('settings.json')) {
+        $configHashes['settings.json']
+    }
+    else {
+        $null
+    }
 
     $rollbackManifest = [ordered]@{
         schemaVersion      = 1
@@ -350,6 +390,7 @@ if ($PSCmdlet.ShouldProcess($BackupDir, "Back up current binaries ($prevVersion)
         previousWasRunning = $wasRunning
         createdAtUtc       = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         configSha256       = $cfgHash
+        configHashes       = $configHashes
         binaryHashes       = $backupHashes
     }
     $rollbackManifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $BackupDir 'rollback-manifest.json') -Encoding UTF8
@@ -363,11 +404,23 @@ function Invoke-AutoRollback {
     if (-not (Test-Path -LiteralPath $RollbackScript)) {
         throw "Automatic rollback aborted: Rollback-SqlTunnel.ps1 not found at $RollbackScript. Manual recovery required from '$BackupDir'."
     }
-    & $RollbackScript -Role $Role -InstanceId $InstanceId -RollbackDir $BackupDir -InstallRoot $InstallRoot -DataRoot $DataRoot -ServiceName $ServiceName -ReadinessTimeoutSeconds $ReadinessTimeoutSeconds
+    $rbArgs = @(
+        '-Role', $Role,
+        '-InstanceId', $InstanceId,
+        '-RollbackDir', $BackupDir,
+        '-InstallRoot', $InstallRoot,
+        '-DataRoot', $DataRoot,
+        '-ServiceName', $ServiceName,
+        '-ReadinessTimeoutSeconds', $ReadinessTimeoutSeconds
+    )
+    if (-not $wasRunning -or $NoStart) {
+        $rbArgs += '-NoStart'
+    }
+    & $RollbackScript @rbArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Automatic rollback exited with code $LASTEXITCODE. Manual intervention required."
     }
-    Write-Error "Upgrade to $targetVersion failed ($Reason); rolled back to $prevVersion."
+    [Console]::Error.WriteLine("Upgrade to $targetVersion failed ($Reason); rolled back to $prevVersion.")
     exit 7
 }
 
@@ -404,17 +457,16 @@ if ($PSCmdlet.ShouldProcess($InstallRoot, "Stage and swap binaries from $SourceR
 }
 
 # 4. Validate config schema & semantics with new binary
-if ($PSCmdlet.ShouldProcess($SettingsPath, 'Validate configuration with upgraded binary')) {
-    & $TargetExe --validate-config --config $SettingsPath --data-root $DataRoot
+if ($PSCmdlet.ShouldProcess($ValidationConfigPath, 'Validate configuration with upgraded binary')) {
+    & $TargetExe --validate-config --config $ValidationConfigPath --data-root $DataRoot
     if ($LASTEXITCODE -ne 0) {
         Invoke-AutoRollback -Reason "Config validation failed with exit code $LASTEXITCODE"
     }
 }
 
 # 5. Re-apply strict NTFS ACLs and update install-manifest.json
-$rx = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
 if ($PSCmdlet.ShouldProcess($InstallRoot, 'Apply strict NTFS ACLs and update install-manifest.json')) {
-    Set-RestrictedDirectoryAcl -Path $InstallRoot -ServiceAccountName $ServiceAccount -ServiceRights $rx
+    Set-RestrictedDataAndInstallAcls
     $newHashes = @{}
     Get-ChildItem -LiteralPath $InstallRoot -Recurse -File | ForEach-Object {
         $rel = [System.IO.Path]::GetRelativePath($InstallRoot, $_.FullName).Replace('\', '/')
@@ -446,7 +498,7 @@ if (-not $NoStart) {
             while ((Get-Date) -lt $deadline) {
                 $svc.Refresh()
                 if ($svc.Status -eq 'Running') {
-                    & $TargetExe --status --config $SettingsPath --data-root $DataRoot *> $null
+                    & $TargetExe --status --config $ValidationConfigPath --data-root $DataRoot *> $null
                     if ($LASTEXITCODE -eq 0) {
                         $ready = $true
                         break
