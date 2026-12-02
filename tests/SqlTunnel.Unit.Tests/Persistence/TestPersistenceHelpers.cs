@@ -105,11 +105,18 @@ internal sealed class RecordingAuditSink : IAuditSink
 
     public bool ThrowOnWrite { get; set; }
 
+    public Exception? ExceptionToThrow { get; set; }
+
     public List<AuditEvent> Events { get; } = [];
 
     public Task WriteAsync(AuditEvent auditEvent, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (ExceptionToThrow is not null)
+        {
+            throw ExceptionToThrow;
+        }
+
         if (ThrowOnWrite)
         {
             throw new IOException("Simulated audit write failure.");

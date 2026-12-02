@@ -93,9 +93,16 @@ public sealed class CircuitBreakerRegistry : ICircuitBreakerRegistry
         }
     }
 
-    public bool AllowAttempt(string routeId, DateTimeOffset nowUtc)
+    public bool AllowAttempt(string routeId, DateTimeOffset nowUtc) =>
+        TryAllowAttempt(routeId, nowUtc, out _);
+
+    /// <summary>
+    /// Evaluates whether a route attempt is permitted and returns an opaque half-open trial token when a half-open trial slot is claimed.
+    /// </summary>
+    public bool TryAllowAttempt(string routeId, DateTimeOffset nowUtc, out long? halfOpenTrialId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(routeId);
+        halfOpenTrialId = null;
 
         if (!_enabled)
         {
@@ -119,6 +126,8 @@ public sealed class CircuitBreakerRegistry : ICircuitBreakerRegistry
                     {
                         state.Status = CircuitBreakerStatus.HalfOpen;
                         state.HalfOpenTrialInFlight = true;
+                        state.HalfOpenTrialSequence++;
+                        halfOpenTrialId = state.HalfOpenTrialSequence;
                         return true;
                     }
 
@@ -128,6 +137,8 @@ public sealed class CircuitBreakerRegistry : ICircuitBreakerRegistry
                     if (!state.HalfOpenTrialInFlight)
                     {
                         state.HalfOpenTrialInFlight = true;
+                        state.HalfOpenTrialSequence++;
+                        halfOpenTrialId = state.HalfOpenTrialSequence;
                         return true;
                     }
 
@@ -135,6 +146,50 @@ public sealed class CircuitBreakerRegistry : ICircuitBreakerRegistry
 
                 default:
                     return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Releases a claimed half-open trial slot when the attempt aborted or was rejected locally without completing target evaluation.
+    /// </summary>
+    public void ReleaseHalfOpenTrial(string routeId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(routeId);
+
+        if (!_routes.TryGetValue(routeId, out RouteBreakerState? state))
+        {
+            return;
+        }
+
+        lock (state.Sync)
+        {
+            if (state.Status == CircuitBreakerStatus.HalfOpen)
+            {
+                state.HalfOpenTrialInFlight = false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Releases the specific claimed half-open trial slot identified by <paramref name="halfOpenTrialId"/> if still active.
+    /// </summary>
+    public void ReleaseHalfOpenTrial(string routeId, long halfOpenTrialId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(routeId);
+
+        if (!_routes.TryGetValue(routeId, out RouteBreakerState? state))
+        {
+            return;
+        }
+
+        lock (state.Sync)
+        {
+            if (state.Status == CircuitBreakerStatus.HalfOpen &&
+                state.HalfOpenTrialInFlight &&
+                state.HalfOpenTrialSequence == halfOpenTrialId)
+            {
+                state.HalfOpenTrialInFlight = false;
             }
         }
     }
@@ -248,6 +303,8 @@ public sealed class CircuitBreakerRegistry : ICircuitBreakerRegistry
         public DateTimeOffset? OpenUntilUtc { get; set; }
 
         public bool HalfOpenTrialInFlight { get; set; }
+
+        public long HalfOpenTrialSequence { get; set; }
 
         public void Reset(TimeSpan baseDuration)
         {

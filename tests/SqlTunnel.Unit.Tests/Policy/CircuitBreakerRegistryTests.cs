@@ -140,4 +140,40 @@ public sealed class CircuitBreakerRegistryTests
         Assert.Equal(CircuitBreakerStatus.Closed, removed.Status);
         Assert.Equal(0, removed.ConsecutiveFailures);
     }
+
+    [Fact]
+    public void ReleaseHalfOpenTrial_UnblocksNextTrialAndIgnoresStaleTrialId()
+    {
+        var clock = new FakeClock();
+        var breaker = new CircuitBreakerRegistry(enabled: true, clock: clock);
+
+        for (int i = 0; i < 5; i++)
+        {
+            breaker.RecordTransientFailure("sql-a", clock.UtcNow);
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(30));
+
+        Assert.True(breaker.TryAllowAttempt("sql-a", clock.UtcNow, out long? trial1));
+        Assert.NotNull(trial1);
+        Assert.False(breaker.TryAllowAttempt("sql-a", clock.UtcNow, out _));
+
+        // Releasing with wrong/stale trial id does not clear the active trial.
+        breaker.ReleaseHalfOpenTrial("sql-a", trial1.Value + 99);
+        Assert.False(breaker.TryAllowAttempt("sql-a", clock.UtcNow, out _));
+
+        // Releasing with matching trial id allows a subsequent half-open trial.
+        breaker.ReleaseHalfOpenTrial("sql-a", trial1.Value);
+        Assert.True(breaker.TryAllowAttempt("sql-a", clock.UtcNow, out long? trial2));
+        Assert.NotNull(trial2);
+        Assert.NotEqual(trial1, trial2);
+
+        // Parameterless ReleaseHalfOpenTrial also releases active half-open slot cleanly.
+        breaker.ReleaseHalfOpenTrial("sql-a");
+        Assert.True(breaker.TryAllowAttempt("sql-a", clock.UtcNow, out long? trial3));
+        Assert.NotNull(trial3);
+
+        breaker.RecordSuccess("sql-a", clock.UtcNow);
+        Assert.Equal(CircuitBreakerStatus.Closed, breaker.GetState("sql-a").Status);
+    }
 }

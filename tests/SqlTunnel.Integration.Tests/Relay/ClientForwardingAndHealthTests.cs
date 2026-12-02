@@ -693,6 +693,455 @@ public sealed class ClientForwardingAndHealthTests
         await monitor.DisposeAsync();
     }
 
+    [Fact]
+    public async Task DiagnosticProbeService_Caller1CancelsEarly_DoesNotCancelCoalescedCaller2()
+    {
+        await using var sqlFixture = new IsolatedSqlFixture();
+        IPEndPoint echoEp = sqlFixture.StartLoopbackEchoServer();
+
+        var gwRoute = new RouteConfig("sql-a", "SQL A", RouteEnvironment.Test, "127.0.0.1", echoEp.Port, ["127.0.0.1/32"], true, false);
+        GatewayConfig gwConfig = TestConfigFactory.CreateGatewayConfig([gwRoute]);
+        var gwEngine = new GatewayForwardingEngine(
+            new StubPolicyStore(gwConfig),
+            new StubSessionRegistry(),
+            new StubRouteRegistry(),
+            new StubCircuitBreakerRegistry(),
+            new PolicyCheckedTargetDialer(options: new TargetDialOptions { AllowLoopbackTargets = true }),
+            new BoundedDuplexRelay());
+
+        var clock = new FakeClock();
+        ClientConfig clConfig = TestConfigFactory.CreateClientConfig(
+            [TestConfigFactory.CreateProfile("gw-1")],
+            [new MappingConfig("map-a", "Map A", RouteEnvironment.Test, "gw-1", "sql-a", "127.0.0.1", 0, true)]);
+        var clPolicy = new StubPolicyStore(clConfig);
+        var clRoutes = new StubRouteRegistry();
+
+        int connectorCalls = 0;
+        var connectorEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseConnector = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken observedConnectorToken = default;
+        var gwTasks = new ConcurrentBag<Task>();
+
+        var connector = new StubTransportConnector(async (_, _, ct) =>
+        {
+            Interlocked.Increment(ref connectorCalls);
+            observedConnectorToken = ct;
+            connectorEntered.TrySetResult();
+            await releaseConnector.Task.WaitAsync(ct).ConfigureAwait(false);
+
+            (SocketAuthenticatedDuplex clientSide, SocketAuthenticatedDuplex gwSide) =
+                await SocketAuthenticatedDuplex.CreateConnectedPairAsync("id-1", TestConfigFactory.SampleFingerprint).ConfigureAwait(false);
+            gwTasks.Add(gwEngine.HandleConnectionAsync(gwSide, ct));
+            return clientSide;
+        });
+
+        await using var probeService = new DiagnosticProbeService(clPolicy, clRoutes, connector: connector, clock: clock);
+
+        using var cts1 = new CancellationTokenSource();
+        using var cts2 = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        Task<DiagnosticResult> caller1Task = probeService.ProbeRouteAsync("map-a", Guid.NewGuid(), cts1.Token);
+        await connectorEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Task<DiagnosticResult> caller2Task = probeService.ProbeRouteAsync("map-a", Guid.NewGuid(), cts2.Token);
+        Assert.Equal(1, Volatile.Read(ref connectorCalls));
+
+        await cts1.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => caller1Task).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(observedConnectorToken.IsCancellationRequested);
+
+        releaseConnector.TrySetResult();
+        DiagnosticResult caller2Result = await caller2Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(7, caller2Result.Stages.Count);
+        Assert.All(caller2Result.Stages.Take(6), s => Assert.Equal(DiagnosticStageState.Passed, s.State));
+        Assert.Equal(DiagnosticStageState.Skipped, caller2Result.Stages[6].State);
+        Assert.Equal(ReachabilityState.Reachable, clRoutes.GetRoute("map-a")?.Reachability);
+
+        await Task.WhenAll(gwTasks).WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task DiagnosticProbeService_CallerCancellation_DoesNotMapToProtocolInvalidOrFlipReachability()
+    {
+        var clock = new FakeClock();
+        ClientConfig clConfig = TestConfigFactory.CreateClientConfig(
+            [TestConfigFactory.CreateProfile("gw-1")],
+            [new MappingConfig("map-a", "Map A", RouteEnvironment.Test, "gw-1", "sql-a", "127.0.0.1", 0, true)]);
+        var clPolicy = new StubPolicyStore(clConfig);
+        var clRoutes = new StubRouteRegistry();
+        clRoutes.UpdateReachability("map-a", ReachabilityState.Reachable, ReachabilitySource.Probe, clock.UtcNow);
+
+        var stg1ReadEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connector = new StubTransportConnector((_, _, _) =>
+            Task.FromResult<IAuthenticatedDuplex>(new BlockingReadDuplex(stg1ReadEntered)));
+
+        await using var probeService = new DiagnosticProbeService(
+            clPolicy,
+            clRoutes,
+            connector: connector,
+            clock: clock,
+            options: new DiagnosticProbeOptions { ThrottleWindow = TimeSpan.Zero });
+
+        using var cts = new CancellationTokenSource();
+        Task<DiagnosticResult> probeTask = probeService.ProbeRouteAsync("map-a", Guid.NewGuid(), cts.Token);
+        await stg1ReadEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => probeTask).WaitAsync(TimeSpan.FromSeconds(5));
+
+        RouteRuntimeStatus? status = clRoutes.GetRoute("map-a");
+        Assert.NotNull(status);
+        Assert.Equal(ReachabilityState.Reachable, status.Reachability);
+        Assert.Null(status.LastErrorCode);
+    }
+
+    [Fact]
+    public async Task DiagnosticProbeService_ProbeTimeout_MapsToTimeoutErrorRatherThanProtocolInvalid()
+    {
+        var clock = new FakeClock();
+        var options = new DiagnosticProbeOptions
+        {
+            ThrottleWindow = TimeSpan.Zero,
+            ProbeTimeout = TimeSpan.FromMilliseconds(80)
+        };
+
+        // 1. Client STG1 probe timeout -> GatewayUnreachable (not ProtocolInvalid).
+        ClientConfig clConfig = TestConfigFactory.CreateClientConfig(
+            [TestConfigFactory.CreateProfile("gw-1")],
+            [new MappingConfig("map-a", "Map A", RouteEnvironment.Test, "gw-1", "sql-a", "127.0.0.1", 0, true)]);
+        var clRoutes = new StubRouteRegistry();
+        var stg1ReadEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clConnector = new StubTransportConnector((_, _, _) =>
+            Task.FromResult<IAuthenticatedDuplex>(new BlockingReadDuplex(stg1ReadEntered)));
+
+        await using (var clProbe = new DiagnosticProbeService(new StubPolicyStore(clConfig), clRoutes, connector: clConnector, clock: clock, options: options))
+        {
+            DiagnosticResult res = await clProbe.ProbeRouteAsync("map-a", Guid.NewGuid(), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(7, res.Stages.Count);
+            Assert.Equal(DiagnosticStageId.Authorization, res.Stages[3].Id);
+            Assert.Equal(DiagnosticStageState.Failed, res.Stages[3].State);
+            Assert.Equal(ErrorCode.GatewayUnreachable, res.Stages[3].Code);
+            Assert.Equal(ReachabilityState.Unavailable, clRoutes.GetRoute("map-a")?.Reachability);
+            Assert.Equal(ErrorCode.GatewayUnreachable, clRoutes.GetRoute("map-a")?.LastErrorCode);
+        }
+
+        // 2. Gateway destination DNS probe timeout -> TargetTimeout (not ProtocolInvalid).
+        var gwRoute = new RouteConfig("sql-a", "SQL A", RouteEnvironment.Test, "stalled-dns.internal", 1433, ["127.0.0.1/32"], true, false);
+        GatewayConfig gwConfig = TestConfigFactory.CreateGatewayConfig([gwRoute]);
+        var gwRoutes = new StubRouteRegistry();
+        var stalledDns = new TestDnsResolver(async (_, ct) =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return [IPAddress.Loopback];
+        });
+        var dialer = new PolicyCheckedTargetDialer(stalledDns, new TargetDialOptions { AllowLoopbackTargets = true });
+
+        await using (var gwProbe = new DiagnosticProbeService(new StubPolicyStore(gwConfig), gwRoutes, targetDialer: dialer, clock: clock, options: options))
+        {
+            DiagnosticResult res = await gwProbe.ProbeRouteAsync("sql-a", Guid.NewGuid(), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(7, res.Stages.Count);
+            Assert.Equal(DiagnosticStageId.DestinationDns, res.Stages[4].Id);
+            Assert.Equal(DiagnosticStageState.Failed, res.Stages[4].State);
+            Assert.Equal(ErrorCode.TargetTimeout, res.Stages[4].Code);
+            Assert.Equal(ReachabilityState.Unavailable, gwRoutes.GetRoute("sql-a")?.Reachability);
+            Assert.Equal(ErrorCode.TargetTimeout, gwRoutes.GetRoute("sql-a")?.LastErrorCode);
+        }
+    }
+
+    [Fact]
+    public async Task ClientEngine_NonTlsUpstreamExceptions_MapAccuratelyAndNotToTlsValidationFailed()
+    {
+        var scenarios = new (string Name, Func<Task<IAuthenticatedDuplex>> Thrower, ErrorCode ExpectedCode, string ExpectedEventId)[]
+        {
+            ("timeout", () => Task.FromException<IAuthenticatedDuplex>(new TimeoutException("Timed out")), ErrorCode.GatewayUnreachable, "CLIENT_CONNECT_FAILED"),
+            ("protocol", () => Task.FromResult<IAuthenticatedDuplex>(new ThrowingStreamDuplex(new Stg1ProtocolException(ErrorCode.ProtocolInvalid, "Malformed STG1"))), ErrorCode.ProtocolInvalid, "CLIENT_PROTOCOL_ERROR"),
+            ("generic", () => Task.FromException<IAuthenticatedDuplex>(new InvalidOperationException("Unexpected failure")), ErrorCode.InternalError, "CLIENT_UPSTREAM_ERROR"),
+            ("tls", () => Task.FromException<IAuthenticatedDuplex>(new AuthenticationException("Bad TLS")), ErrorCode.TlsValidationFailed, "CLIENT_UPSTREAM_ERROR")
+        };
+
+        foreach ((string _, Func<Task<IAuthenticatedDuplex>> thrower, ErrorCode expectedCode, string expectedEventId) in scenarios)
+        {
+            ProfileConfig profile = TestConfigFactory.CreateProfile("gw-1");
+            var mapping = new MappingConfig("map-a", "Map A", RouteEnvironment.Test, "gw-1", "sql-a", "127.0.0.1", 0, true);
+            ClientConfig config = TestConfigFactory.CreateClientConfig([profile], [mapping], localTrustAccepted: true);
+
+            var connector = new StubTransportConnector((_, _, _) => thrower());
+            var routes = new StubRouteRegistry();
+            var logs = new StubLogEventStore();
+
+            await using var engine = new ClientForwardingEngine(connector, routes, new BoundedDuplexRelay(), logStore: logs);
+            await engine.StartAsync(config, CancellationToken.None);
+            IPEndPoint ep = engine.GetBoundEndpoint("map-a")!;
+
+            using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+            {
+                await sock.ConnectAsync(ep);
+                byte[] buf = new byte[1];
+                try
+                {
+                    await sock.ReceiveAsync(buf, SocketFlags.None).WaitAsync(TimeSpan.FromSeconds(2));
+                }
+                catch (SocketException)
+                {
+                }
+            }
+
+            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(2);
+            while (routes.GetRoute("map-a")?.LastErrorCode is null && DateTimeOffset.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.Equal(expectedCode, routes.GetRoute("map-a")?.LastErrorCode);
+            Assert.Contains(logs.Events, e => e.EventId == expectedEventId && e.ErrorCode == expectedCode);
+        }
+    }
+
+    [Fact]
+    public async Task ClientEngine_ReconfigureUnrelatedChanges_KeepsUntouchedMappingListenerBound()
+    {
+        using var concurrentEcho = StartConcurrentEchoServer();
+        IPEndPoint echoEp = concurrentEcho.EndPoint;
+
+        var gwRoute = new RouteConfig("sql-a", "SQL A", RouteEnvironment.Test, "127.0.0.1", echoEp.Port, ["127.0.0.1/32"], true, false);
+        GatewayConfig gwConfig = TestConfigFactory.CreateGatewayConfig([gwRoute]);
+        var gwEngine = new GatewayForwardingEngine(
+            new StubPolicyStore(gwConfig),
+            new StubSessionRegistry(),
+            new StubRouteRegistry(),
+            new StubCircuitBreakerRegistry(),
+            new PolicyCheckedTargetDialer(options: new TargetDialOptions { AllowLoopbackTargets = true }),
+            new BoundedDuplexRelay());
+
+        var gwTasks = new ConcurrentBag<Task>();
+        var connector = new StubTransportConnector(async (_, _, _) =>
+        {
+            (SocketAuthenticatedDuplex clientSide, SocketAuthenticatedDuplex gwSide) =
+                await SocketAuthenticatedDuplex.CreateConnectedPairAsync("id-1", TestConfigFactory.SampleFingerprint).ConfigureAwait(false);
+            gwTasks.Add(gwEngine.HandleConnectionAsync(gwSide, CancellationToken.None));
+            return clientSide;
+        });
+
+        ProfileConfig profile1 = TestConfigFactory.CreateProfile("gw-1");
+        var mapA1 = new MappingConfig("map-a", "Map A", RouteEnvironment.Test, "gw-1", "sql-a", "127.0.0.1", 0, true);
+        var mapB1 = new MappingConfig("map-b", "Map B", RouteEnvironment.Test, "gw-1", "sql-a", "127.0.0.1", 0, true);
+        ClientConfig config1 = TestConfigFactory.CreateClientConfig([profile1], [mapA1, mapB1], localTrustAccepted: true);
+
+        var routes = new RecordingListenerRouteRegistry();
+        await using var clientEngine = new ClientForwardingEngine(connector, routes, new BoundedDuplexRelay());
+        await clientEngine.StartAsync(config1, CancellationToken.None);
+
+        IPEndPoint initialEpA = clientEngine.GetBoundEndpoint("map-a")!;
+        Assert.NotNull(initialEpA);
+        Assert.NotNull(clientEngine.GetBoundEndpoint("map-b"));
+
+        // Keep an active SQL stream open across reconfiguration.
+        using var activeSock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await activeSock.ConnectAsync(initialEpA);
+        await using var activeStream = new NetworkStream(activeSock, ownsSocket: false);
+        byte[] beforePayload = "BEFORE_UNRELATED_RECONF"u8.ToArray();
+        await activeStream.WriteAsync(beforePayload);
+        byte[] beforeEcho = new byte[beforePayload.Length];
+        await ReadExactAsync(activeStream, beforeEcho);
+        Assert.Equal(beforePayload, beforeEcho);
+
+        int transitionsBeforeReconf = routes.GetTransitionCount("map-a");
+
+        // Reconfigure with bumped Revision, changed logging/management settings, toggled map-b, and freshly instantiated identical map-a/profile.
+        ProfileConfig profile2 = TestConfigFactory.CreateProfile("gw-1") with
+        {
+            Label = "Profile gw-1 renamed",
+            Trust = new TrustConfig([TestConfigFactory.SampleFingerprint], RevocationModeSetting.Online)
+        };
+        var mapA2 = new MappingConfig("map-a", "Map A renamed", RouteEnvironment.Test, "gw-1", "sql-a", "127.0.0.1", 0, true);
+        var mapB2 = mapB1 with { Enabled = false };
+        ClientConfig config2 = config1 with
+        {
+            Revision = 2,
+            Logging = new LoggingConfig(DiagnosticRetentionDays: 30),
+            Management = config1.Management with { Enabled = true },
+            Profiles = [profile2],
+            Mappings = [mapA2, mapB2]
+        };
+
+        await clientEngine.ReconfigureAsync(config2, CancellationToken.None);
+
+        Assert.Equal(initialEpA, clientEngine.GetBoundEndpoint("map-a"));
+        Assert.Null(clientEngine.GetBoundEndpoint("map-b"));
+        Assert.Equal(transitionsBeforeReconf, routes.GetTransitionCount("map-a"));
+
+        // Active stream on map-a continues uninterrupted and new connections bind to the same unchanged port.
+        byte[] afterPayload = "AFTER_UNRELATED_RECONF"u8.ToArray();
+        await activeStream.WriteAsync(afterPayload);
+        byte[] afterEcho = new byte[afterPayload.Length];
+        await ReadExactAsync(activeStream, afterEcho);
+        Assert.Equal(afterPayload, afterEcho);
+
+        using (var secondSock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+        {
+            await secondSock.ConnectAsync(initialEpA);
+            await using var secondStream = new NetworkStream(secondSock, ownsSocket: false);
+            byte[] secondPayload = "NEW_CONN_SAME_LISTENER"u8.ToArray();
+            await secondStream.WriteAsync(secondPayload);
+            byte[] secondEcho = new byte[secondPayload.Length];
+            await ReadExactAsync(secondStream, secondEcho);
+            Assert.Equal(secondPayload, secondEcho);
+            secondSock.Shutdown(SocketShutdown.Send);
+        }
+
+        activeSock.Shutdown(SocketShutdown.Send);
+        await clientEngine.StopAsync();
+        await Task.WhenAll(gwTasks).WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    private sealed class RecordingListenerRouteRegistry : IRouteRegistry
+    {
+        private readonly StubRouteRegistry _inner = new();
+        private readonly ConcurrentDictionary<string, List<ListenerState>> _transitions = new(StringComparer.Ordinal);
+
+        public int GetTransitionCount(string routeId) =>
+            _transitions.TryGetValue(routeId, out List<ListenerState>? list) ? list.Count : 0;
+
+        public RouteRuntimeStatus? GetRoute(string routeId) => _inner.GetRoute(routeId);
+
+        public PagedResult<RouteRuntimeStatus> ListRoutes(int limit = 50, string? cursor = null) => _inner.ListRoutes(limit, cursor);
+
+        public IReadOnlyList<RouteRuntimeStatus> GetAllRoutes() => _inner.GetAllRoutes();
+
+        public void UpdateListenerState(string routeId, ListenerState state, string? localEndpoint, ErrorCode? errorCode)
+        {
+            _transitions.AddOrUpdate(
+                routeId,
+                _ => [state],
+                (_, list) =>
+                {
+                    lock (list)
+                    {
+                        list.Add(state);
+                    }
+
+                    return list;
+                });
+            _inner.UpdateListenerState(routeId, state, localEndpoint, errorCode);
+        }
+
+        public void UpdateReachability(string routeId, ReachabilityState reachability, ReachabilitySource source, DateTimeOffset observedAtUtc, ErrorCode? errorCode = null) =>
+            _inner.UpdateReachability(routeId, reachability, source, observedAtUtc, errorCode);
+
+        public void UpdateDrainState(string routeId, bool draining, DateTimeOffset? drainUntilUtc) =>
+            _inner.UpdateDrainState(routeId, draining, drainUntilUtc);
+    }
+
+    private sealed class BlockingReadDuplex(TaskCompletionSource readEntered) : IAuthenticatedDuplex
+    {
+        public Guid ConnectionId { get; } = Guid.NewGuid();
+        public string? PeerIdentityId => "id-1";
+        public string? PeerFingerprintSha256 => TestConfigFactory.SampleFingerprint;
+        public IPAddress RemoteAddress => IPAddress.Loopback;
+        public int RemotePort => 7443;
+        public TransportKind Transport => TransportKind.TcpTls;
+        public Stream Stream { get; } = new BlockingReadStream(readEntered);
+
+        public Task CompleteWritesAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public void Abort() { }
+        public ValueTask DisposeAsync() => Stream.DisposeAsync();
+    }
+
+    private sealed class BlockingReadStream(TaskCompletionSource readEntered) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            readEntered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+            return 0;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) { }
+    }
+
+    private static ConcurrentEchoServer StartConcurrentEchoServer() => new();
+
+    private sealed class ConcurrentEchoServer : IDisposable
+    {
+        private readonly CancellationTokenSource _cts = new();
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly Task _acceptTask;
+
+        public ConcurrentEchoServer()
+        {
+            _listener.Start();
+            EndPoint = (IPEndPoint)_listener.LocalEndpoint;
+            _acceptTask = Task.Run(async () =>
+            {
+                while (!_cts.IsCancellationRequested)
+                {
+                    TcpClient client;
+                    try
+                    {
+                        client = await _listener.AcceptTcpClientAsync(_cts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch (SocketException)
+                    {
+                        break;
+                    }
+
+                    _ = Task.Run(async () =>
+                    {
+                        using (client)
+                        await using (NetworkStream ns = client.GetStream())
+                        {
+                            byte[] buf = new byte[4096];
+                            while (true)
+                            {
+                                int read = await ns.ReadAsync(buf, _cts.Token).ConfigureAwait(false);
+                                if (read == 0)
+                                {
+                                    break;
+                                }
+
+                                await ns.WriteAsync(buf.AsMemory(0, read), _cts.Token).ConfigureAwait(false);
+                            }
+                        }
+                    }, CancellationToken.None);
+                }
+            }, CancellationToken.None);
+        }
+
+        public IPEndPoint EndPoint { get; }
+
+        public void Dispose()
+        {
+            _cts.Cancel();
+            _listener.Stop();
+            try
+            {
+                _acceptTask.Wait(TimeSpan.FromSeconds(2));
+            }
+            catch
+            {
+            }
+
+            _cts.Dispose();
+        }
+    }
+
     private sealed class ThrowingStreamDuplex(Exception readException) : IAuthenticatedDuplex
     {
         public Guid ConnectionId { get; } = Guid.NewGuid();

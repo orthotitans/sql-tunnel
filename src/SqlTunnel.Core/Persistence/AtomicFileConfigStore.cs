@@ -699,5 +699,8 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
         catch (InvalidOperationException)
         {
         }
+        catch (UnauthorizedAccessException)
+        {
+        }
     }
 }

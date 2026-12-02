@@ -444,6 +444,26 @@ public sealed class AtomicFileConfigStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task LoadInitialAsync_LkgRecovery_WhenAuditThrowsUnauthorizedAccessException_SucceedsGracefully()
+    {
+        var audit = new RecordingAuditSink
+        {
+            ExceptionToThrow = new UnauthorizedAccessException("Simulated ACL denial on audit directory.")
+        };
+        GatewayConfig initial = PersistenceTestFixture.CreateSampleGatewayConfig(revision: 4);
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes<TunnelConfig>(initial, TunnelJsonOptions.Indented);
+        await File.WriteAllBytesAsync(Path.Combine(_tempDir, AtomicFileConfigStore.LkgConfigFileName), bytes);
+        await File.WriteAllTextAsync(Path.Combine(_tempDir, AtomicFileConfigStore.ActiveConfigFileName), "{ corrupt");
+
+        using var store = new AtomicFileConfigStore(_tempDir, _validator, auditSink: audit, expectedRole: TunnelRole.Gateway);
+        TunnelConfig loaded = await store.LoadInitialAsync(CancellationToken.None);
+
+        Assert.Equal(4, loaded.Revision);
+        Assert.True(File.Exists(store.ConfigFilePath));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(store.ConfigFilePath));
+    }
+
+    [Fact]
     public async Task CommitAsync_WhenCancelled_ThrowsAndLeavesActiveUntouched()
     {
         GatewayConfig initial = PersistenceTestFixture.CreateSampleGatewayConfig(revision: 1);
