@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiProblemError, SqlTunnelApiClient } from '../../api/client';
 import type { LogEvent, Problem, Status } from '../../api/generated';
+import { formatBytes } from '../../shared/formatters';
 import { exportZipBundle, extractCategory, formatSanitizedLogJson } from './sanitize';
 import './logs.css';
 
@@ -26,6 +27,49 @@ const LEVEL_DISPLAY: Record<LogLevel, { readonly icon: string; readonly label: s
   critical: { icon: '‼', label: 'CRITICAL' },
 };
 
+export function buildStableLogRowKey(event: LogEvent, occurrence = 0): string {
+  const base = [
+    event.timestamp,
+    event.eventId,
+    event.level,
+    event.routeId ?? '',
+    event.correlationId ?? '',
+    event.errorCode ?? '',
+    event.message,
+  ].join('|');
+  return occurrence === 0 ? base : `${base}#${occurrence}`;
+}
+
+function stableDomToken(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function parseUtcTimestampFilter(
+  raw: string,
+  label: string,
+): { value?: string; ms?: number; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { value: undefined, ms: undefined };
+  }
+  const ms = Date.parse(trimmed);
+  if (Number.isNaN(ms)) {
+    return {
+      error: `${label} must be a valid UTC ISO-8601 timestamp (for example, 2026-11-24T01:00:00Z).`,
+    };
+  }
+  const hasExplicitTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+  return {
+    value: hasExplicitTz ? trimmed : new Date(ms).toISOString(),
+    ms,
+  };
+}
+
 export function LogsView({
   role,
   status,
@@ -41,6 +85,11 @@ export function LogsView({
   const [levelFilter, setLevelFilter] = useState<string>(initialParams?.level ?? '');
   const [routeIdFilter, setRouteIdFilter] = useState<string>(initialParams?.routeId ?? '');
   const [appliedRouteId, setAppliedRouteId] = useState<string>(initialParams?.routeId ?? '');
+  const [fromFilter, setFromFilter] = useState<string>(initialParams?.from ?? '');
+  const [toFilter, setToFilter] = useState<string>(initialParams?.to ?? '');
+  const [appliedFrom, setAppliedFrom] = useState<string>(initialParams?.from ?? '');
+  const [appliedTo, setAppliedTo] = useState<string>(initialParams?.to ?? '');
+  const [filterError, setFilterError] = useState<string | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<string>(initialParams?.category ?? '');
   const [correlationFilter, setCorrelationFilter] = useState<string>(
     initialParams?.correlationId ?? '',
@@ -72,6 +121,8 @@ export function LogsView({
       limitArg: number,
       levelArg: string,
       routeArg: string,
+      fromArg: string,
+      toArg: string,
       signal?: AbortSignal,
     ) => {
       setLoading(true);
@@ -82,6 +133,8 @@ export function LogsView({
           cursor: cursorArg,
           level: levelArg || undefined,
           routeId: routeArg.trim() || undefined,
+          from: fromArg.trim() || undefined,
+          to: toArg.trim() || undefined,
           signal,
         });
         if (signal?.aborted) return;
@@ -107,17 +160,51 @@ export function LogsView({
 
   useEffect(() => {
     const controller = new AbortController();
-    void loadLogs(currentCursor, pageSize, levelFilter, appliedRouteId, controller.signal);
+    void loadLogs(
+      currentCursor,
+      pageSize,
+      levelFilter,
+      appliedRouteId,
+      appliedFrom,
+      appliedTo,
+      controller.signal,
+    );
     return () => controller.abort();
-  }, [currentCursor, pageSize, levelFilter, appliedRouteId, loadLogs]);
+  }, [currentCursor, pageSize, levelFilter, appliedRouteId, appliedFrom, appliedTo, loadLogs]);
+
+  const keyedEvents = useMemo(() => {
+    const occurrenceByBase = new Map<string, number>();
+    return events.map((ev) => {
+      const baseKey = buildStableLogRowKey(ev, 0);
+      const count = occurrenceByBase.get(baseKey) ?? 0;
+      occurrenceByBase.set(baseKey, count + 1);
+      const rowKey = count === 0 ? baseKey : buildStableLogRowKey(ev, count);
+      return {
+        ev,
+        rowKey,
+        detailId: `log-detail-${stableDomToken(rowKey)}`,
+      };
+    });
+  }, [events]);
 
   const filteredEvents = useMemo(() => {
     const routeQ = routeIdFilter.trim().toLowerCase();
     const catQ = categoryFilter.trim().toLowerCase();
     const corrQ = correlationFilter.trim().toLowerCase();
     const searchQ = searchFilter.trim().toLowerCase();
+    const fromMs = appliedFrom ? Date.parse(appliedFrom) : Number.NaN;
+    const toMs = appliedTo ? Date.parse(appliedTo) : Number.NaN;
 
-    return events.filter((ev) => {
+    return keyedEvents.filter(({ ev }) => {
+      if (!Number.isNaN(fromMs) || !Number.isNaN(toMs)) {
+        const evMs = Date.parse(ev.timestamp);
+        if (!Number.isNaN(fromMs) && (Number.isNaN(evMs) || evMs < fromMs)) {
+          return false;
+        }
+        if (!Number.isNaN(toMs) && (Number.isNaN(evMs) || evMs > toMs)) {
+          return false;
+        }
+      }
       if (routeQ && !(ev.routeId ?? '').toLowerCase().includes(routeQ)) {
         return false;
       }
@@ -147,7 +234,7 @@ export function LogsView({
       }
       return true;
     });
-  }, [events, routeIdFilter, categoryFilter, correlationFilter, searchFilter]);
+  }, [keyedEvents, routeIdFilter, categoryFilter, correlationFilter, searchFilter, appliedFrom, appliedTo]);
 
   const supportBundleEnabled = Boolean(status?.features?.supportBundle);
   const auditExportEnabled = Boolean(status?.features?.auditExport);
@@ -167,15 +254,42 @@ export function LogsView({
 
   const handleApplyServerFilters = (e: React.FormEvent) => {
     e.preventDefault();
+    const parsedFrom = parseUtcTimestampFilter(fromFilter, 'From (UTC)');
+    if (parsedFrom.error) {
+      setFilterError(parsedFrom.error);
+      return;
+    }
+    const parsedTo = parseUtcTimestampFilter(toFilter, 'To (UTC)');
+    if (parsedTo.error) {
+      setFilterError(parsedTo.error);
+      return;
+    }
+    if (
+      parsedFrom.ms !== undefined &&
+      parsedTo.ms !== undefined &&
+      parsedFrom.ms > parsedTo.ms
+    ) {
+      setFilterError('From (UTC) timestamp must be earlier than or equal to To (UTC).');
+      return;
+    }
+
+    setFilterError(null);
     setCursorHistory([undefined]);
     setExpandedKeys(new Set());
     setAppliedRouteId(routeIdFilter.trim());
+    setAppliedFrom(parsedFrom.value ?? '');
+    setAppliedTo(parsedTo.value ?? '');
   };
 
   const handleClearFilters = () => {
     setLevelFilter('');
     setRouteIdFilter('');
     setAppliedRouteId('');
+    setFromFilter('');
+    setToFilter('');
+    setAppliedFrom('');
+    setAppliedTo('');
+    setFilterError(null);
     setCategoryFilter('');
     setCorrelationFilter('');
     setSearchFilter('');
@@ -220,7 +334,7 @@ export function LogsView({
       const result = await exportZipBundle(client, endpoint, fallbackName);
       setExportNotice({
         kind: 'success',
-        message: `Downloaded ${result.filename} (${result.sizeBytes} bytes). Review contents before external sharing.`,
+        message: `Downloaded ${result.filename} (${formatBytes(result.sizeBytes)}). Review contents before external sharing.`,
       });
     } catch (err) {
       if (err instanceof ApiProblemError) {
@@ -393,6 +507,42 @@ export function LogsView({
           />
         </div>
 
+        <div className="logs-field">
+          <label htmlFor="logs-filter-from" className="logs-label">
+            From (UTC)
+          </label>
+          <input
+            id="logs-filter-from"
+            type="text"
+            className="logs-input"
+            value={fromFilter}
+            onChange={(e) => {
+              setFromFilter(e.target.value);
+              setFilterError(null);
+            }}
+            placeholder="2026-11-24T00:00:00Z"
+            aria-invalid={Boolean(filterError)}
+          />
+        </div>
+
+        <div className="logs-field">
+          <label htmlFor="logs-filter-to" className="logs-label">
+            To (UTC)
+          </label>
+          <input
+            id="logs-filter-to"
+            type="text"
+            className="logs-input"
+            value={toFilter}
+            onChange={(e) => {
+              setToFilter(e.target.value);
+              setFilterError(null);
+            }}
+            placeholder="2026-11-24T23:59:59Z"
+            aria-invalid={Boolean(filterError)}
+          />
+        </div>
+
         <div className="logs-filter-actions">
           <button type="submit" className="logs-btn logs-btn-primary" disabled={loading}>
             Apply Filters
@@ -402,6 +552,12 @@ export function LogsView({
           </button>
         </div>
       </form>
+
+      {filterError && (
+        <div className="logs-banner logs-banner-error" role="alert" data-testid="logs-filter-error">
+          {filterError}
+        </div>
+      )}
 
       {error && hasLoadedRef.current && (
         <div className="logs-banner logs-banner-stale" role="status">
@@ -417,7 +573,7 @@ export function LogsView({
             className="logs-btn"
             onClick={() => {
               setCursorHistory([undefined]);
-              void loadLogs(undefined, pageSize, levelFilter, appliedRouteId);
+              void loadLogs(undefined, pageSize, levelFilter, appliedRouteId, appliedFrom, appliedTo);
             }}
           >
             Reset / Retry
@@ -435,7 +591,9 @@ export function LogsView({
             <button
               type="button"
               className="logs-btn"
-              onClick={() => void loadLogs(currentCursor, pageSize, levelFilter, appliedRouteId)}
+              onClick={() =>
+                void loadLogs(currentCursor, pageSize, levelFilter, appliedRouteId, appliedFrom, appliedTo)
+              }
             >
               Retry
             </button>
@@ -463,9 +621,7 @@ export function LogsView({
               </tr>
             </thead>
             <tbody>
-              {filteredEvents.map((ev, index) => {
-                const rowKey = `${ev.timestamp}-${ev.eventId}-${index}`;
-                const detailId = `log-detail-${index}`;
+              {filteredEvents.map(({ ev, rowKey, detailId }) => {
                 const isExpanded = expandedKeys.has(rowKey);
                 const levelDisplay = LEVEL_DISPLAY[ev.level];
                 const category = extractCategory(ev);

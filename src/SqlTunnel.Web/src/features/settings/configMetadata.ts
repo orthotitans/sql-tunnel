@@ -188,9 +188,76 @@ export function computeConfigDiff(current: Config | null, candidate: Config): Co
         candidateValue: formatSummaryValue(candidate.listener),
       });
     }
+    if (current.probeIntervalSeconds !== candidate.probeIntervalSeconds) {
+      rows.push({
+        path: 'probeIntervalSeconds',
+        change:
+          current.probeIntervalSeconds === undefined
+            ? 'added'
+            : candidate.probeIntervalSeconds === undefined
+              ? 'removed'
+              : 'modified',
+        currentValue: formatSummaryValue(current.probeIntervalSeconds),
+        candidateValue: formatSummaryValue(candidate.probeIntervalSeconds),
+      });
+    }
     compareById('routes', current.routes, candidate.routes);
     compareById('identities', current.identities, candidate.identities);
   }
 
   return rows;
+}
+
+/**
+ * Returns true if either the current or candidate configuration contains any protected gateway routes.
+ */
+export function hasProtectedRoutesInConfig(config: Config | null): boolean {
+  return Boolean(
+    config?.role === 'gateway' &&
+      Array.isArray(config.routes) &&
+      config.routes.some((route) => Boolean(route.protected)),
+  );
+}
+
+/**
+ * Detects whether any protected gateway route was added, modified, unprotected, or deleted
+ * between the saved configuration and the candidate draft (including Raw JSON deletions).
+ */
+export function hasProtectedRouteChanges(
+  current: Config | null,
+  candidate: Config,
+): boolean {
+  const currentRoutes =
+    current?.role === 'gateway' && Array.isArray(current.routes) ? current.routes : [];
+  const candidateRoutes =
+    candidate.role === 'gateway' && Array.isArray(candidate.routes) ? candidate.routes : [];
+
+  if (!current || current.role !== 'gateway') {
+    return candidateRoutes.some((route) => Boolean(route.protected));
+  }
+
+  if (candidate.role !== 'gateway') {
+    return currentRoutes.some((route) => Boolean(route.protected));
+  }
+
+  const currentById = new Map(currentRoutes.map((route) => [route.id, route]));
+  const candidateById = new Map(candidateRoutes.map((route) => [route.id, route]));
+
+  for (const [id, currRoute] of currentById.entries()) {
+    if (!currRoute.protected) continue;
+    const candRoute = candidateById.get(id);
+    if (!candRoute || JSON.stringify(currRoute) !== JSON.stringify(candRoute)) {
+      return true;
+    }
+  }
+
+  for (const [id, candRoute] of candidateById.entries()) {
+    if (!candRoute.protected) continue;
+    const currRoute = currentById.get(id);
+    if (!currRoute || JSON.stringify(currRoute) !== JSON.stringify(candRoute)) {
+      return true;
+    }
+  }
+
+  return false;
 }
