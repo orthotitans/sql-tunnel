@@ -546,7 +546,7 @@ internal sealed class PerformanceTunnelHarness : IAsyncDisposable
                         Role: CertificateValidationRole.Server,
                         Trust: _trustConfig,
                         ExpectedServerName: expectedServerName,
-                        IntermediateCertificates: ExtractIntermediates(chain),
+                        IntermediateCertificates: TunnelCertificateValidator.ExtractIntermediateCertificates(typed, chain),
                         TrustedRootCertificatesOverride: [_pki.RootCa]));
                     return result.IsValid;
                 }
