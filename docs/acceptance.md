@@ -9,7 +9,7 @@ Record actual OS/build, CPU, memory, disk, NIC, VPN path and RTT, driver and SQL
 | Test | Workload | Pass criteria |
 |---|---|---|
 | Latency | 10,000 sequential 64-byte request/responses on warmed connection, 3 direct and 3 tunneled runs | p95 incremental RTT <5 ms; report both distributions |
-| Throughput | 1 GiB each direction, 1 and 10 simultaneous streams, 3 runs | median >=90% direct comparable baseline, exact hash |
+| Throughput | 1 GiB each direction, 1 and 10 simultaneous streams, 3 runs | 2-host 1 GbE G4 gate: median >=90% direct comparable baseline; single-host loopback harness (`ADR-15`): median >=20% direct loopback (`MinTunneledToDirectRatio = 0.20`), exact hash |
 | Capacity | 100 concurrent forwarding sessions across >=5 identities (default 20 each), 50 configured routes, 20 additional pending attempts | 100 admitted, excess bounded/rejected, no cross-route data; configured limits respected |
 | Memory | 5 min idle then 100 sessions sustained 30 min | each service idle working set <100 MiB, gateway active <250 MiB; report managed heap and working set |
 | CPU | 5 min idle with management polling disabled | <1% normalized total CPU per process, report sampling method |
