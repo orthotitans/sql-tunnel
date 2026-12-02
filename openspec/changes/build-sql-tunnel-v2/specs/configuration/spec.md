@@ -36,7 +36,7 @@ Configuration writes SHALL use optimistic concurrency, durable atomic replacemen
 
 ### Requirement: CFG-04 The service
 
-The service SHALL stage changes and roll back if required listener or identity activation fails. Release tier: P0.
+The service SHALL stage changes and roll back if required listener or identity activation fails, and live management endpoint reconfigurations SHALL NOT self-cancel the committing management request. Release tier: P0.
 
 #### Scenario: CFG-04-T01 Occupied replacement
 - **WHEN** the new listener cannot bind
@@ -48,7 +48,7 @@ The service SHALL stage changes and roll back if required listener or identity a
 
 ### Requirement: CFG-05 Route disable, deletion or access revocation
 
-Route disable, deletion or access revocation SHALL block new admissions and terminate affected active sessions. Release tier: P0.
+Route disable, deletion or access revocation SHALL block new admissions and terminate affected active sessions, and CIDR narrowing SHALL evict only invalidated sessions. Release tier: P0.
 
 #### Scenario: CFG-05-T01 Disable race
 - **WHEN** a session is connecting while its route is disabled
@@ -64,11 +64,11 @@ Ordinary destination edits SHALL affect only subsequent admissions and SHALL NOT
 
 ### Requirement: CFG-07 Profile import and export
 
-Profile import and export SHALL omit secrets and require full validation and explicit confirmation before commit. Release tier: P1.
+Profile import and export SHALL omit secrets, reset `localTrustAccepted` on export, validate certificate store/private-key eligibility and endpoint reassignments, and require explicit confirmation before commit. Release tier: P1.
 
 #### Scenario: CFG-07-T01 Untrusted import
-- **WHEN** an imported profile contains an unknown gateway or certificate reference
-- **THEN** the preview shows errors and makes no changes
+- **WHEN** an imported profile contains an unknown gateway or certificate reference or ineligible certificate
+- **THEN** the preview reports structured errors, warnings, and conflicts and makes no changes
 
 ### Requirement: CFG-08 Authorized administrators
 

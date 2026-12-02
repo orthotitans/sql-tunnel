@@ -467,7 +467,7 @@ public sealed class AtomicFileConfigStore : IConfigStore, IDisposable
         stream.Flush(flushToDisk: true);
     }
 
-    private static bool RequiresProductionConfirmation(TunnelConfig? previous, TunnelConfig candidate)
+    public static bool RequiresProductionConfirmation(TunnelConfig? previous, TunnelConfig candidate)
     {
         if (candidate is not GatewayConfig nextGw)
         {

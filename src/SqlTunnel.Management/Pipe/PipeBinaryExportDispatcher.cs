@@ -1,10 +1,14 @@
-namespace SqlTunnel.Gateway.Hosting;
+namespace SqlTunnel.Management.Pipe;
 
 using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Management.Contracts;
 
+/// <summary>
+/// Wraps <see cref="IManagementCommandDispatcher"/> for named-pipe callers by encoding
+/// bounded ZIP export payloads (<c>&lt;= 1 MiB</c>) into JSON base64 envelopes.
+/// </summary>
 public sealed class PipeBinaryExportDispatcher(IManagementCommandDispatcher inner) : IManagementCommandDispatcher
 {
     private const int SafePipeBinaryEnvelopeOverheadBytes = 1024;
