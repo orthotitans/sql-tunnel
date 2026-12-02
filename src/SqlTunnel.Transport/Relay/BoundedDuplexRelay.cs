@@ -1,10 +1,12 @@
 namespace SqlTunnel.Transport.Relay;
 
 using System.Buffers;
+using System.Net.Security;
 using System.Net.Sockets;
 using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Protocol;
+using SqlTunnel.Transport.Wss;
 
 public sealed record RelayOptions
 {
@@ -371,11 +373,16 @@ public sealed class BoundedDuplexRelay
             }
         }
 
+        bool trackActivity = idleTask is not null;
+
         async Task PumpAsync(RelayEndpoint source, RelayEndpoint destination, bool isUpDirection)
         {
+            // Stay below the 85,000-byte .NET LOH threshold so pooled buffers remain in SOH and never retain LOH memory.
+            const int RelayBufferBytes = 64 * 1024;
             const long LeaseFlushThresholdBytes = 256 * 1024;
-            bool shouldFlush = destination.Stream is not NetworkStream;
-            byte[] buffer = ArrayPool<byte>.Shared.Rent(Stg1Constants.RelayBufferSizeBytes);
+
+            bool shouldFlush = destination.Stream is not NetworkStream and not WssBinaryFrameStream and not SslStream;
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(RelayBufferBytes);
             long localBytes = 0;
             long pendingLeaseBytes = 0;
 
@@ -402,9 +409,11 @@ public sealed class BoundedDuplexRelay
             {
                 while (!pumpCts.IsCancellationRequested)
                 {
-                    int read = await source.Stream
-                        .ReadAsync(buffer.AsMemory(0, Stg1Constants.RelayBufferSizeBytes), pumpCts.Token)
-                        .ConfigureAwait(false);
+                    ValueTask<int> readVt = source.Stream.ReadAsync(buffer.AsMemory(0, RelayBufferBytes), pumpCts.Token);
+                    int read = readVt.IsCompletedSuccessfully
+                        ? readVt.Result
+                        : await readVt.ConfigureAwait(false);
+
                     if (read == 0)
                     {
                         await destination.CompleteWritesAsync(pumpCts.Token).ConfigureAwait(false);
@@ -412,20 +421,38 @@ public sealed class BoundedDuplexRelay
                         break;
                     }
 
-                    await destination.Stream
-                        .WriteAsync(buffer.AsMemory(0, read), pumpCts.Token)
-                        .ConfigureAwait(false);
-                    if (shouldFlush)
+                    if (trackActivity)
                     {
-                        await destination.Stream
-                            .FlushAsync(pumpCts.Token)
-                            .ConfigureAwait(false);
+                        Volatile.Write(ref lastActivityTimestamp, _clock.GetTimestamp());
                     }
 
-                    Volatile.Write(ref lastActivityTimestamp, _clock.GetTimestamp());
+                    ValueTask writeVt = destination.Stream.WriteAsync(buffer.AsMemory(0, read), pumpCts.Token);
+                    if (writeVt.IsCompletedSuccessfully)
+                    {
+                        writeVt.GetAwaiter().GetResult();
+                    }
+                    else
+                    {
+                        await writeVt.ConfigureAwait(false);
+                    }
+
+                    if (shouldFlush)
+                    {
+                        Task flushTask = destination.Stream.FlushAsync(pumpCts.Token);
+                        if (!flushTask.IsCompletedSuccessfully)
+                        {
+                            await flushTask.ConfigureAwait(false);
+                        }
+                    }
+
+                    if (trackActivity)
+                    {
+                        Volatile.Write(ref lastActivityTimestamp, _clock.GetTimestamp());
+                    }
+
                     localBytes += read;
                     pendingLeaseBytes += read;
-                    if (pendingLeaseBytes >= LeaseFlushThresholdBytes || read < Stg1Constants.RelayBufferSizeBytes)
+                    if (pendingLeaseBytes >= LeaseFlushThresholdBytes)
                     {
                         FlushPendingLeaseBytes();
                     }

@@ -1,9 +1,9 @@
 namespace SqlTunnel.Core.Observability;
 
+using System.Buffers;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using SqlTunnel.Core.Abstractions;
@@ -138,24 +138,25 @@ public sealed class SupportBundleExporter
             Environment.ProcessorCount,
             Environment.Is64BitProcess);
 
-        List<LogEventRecord> recentLogs = CollectRecentLogs(cancellationToken);
+        IReadOnlyList<LogEventRecord> recentLogs = CollectRecentLogs(cancellationToken);
 
-        var staticEntries = new SortedDictionary<string, byte[]>(StringComparer.Ordinal)
+        var staticEntries = new (string Path, byte[] Bytes, string Sha256)[]
         {
-            ["certificates.json"] = JsonSerializer.SerializeToUtf8Bytes(certificates, JsonIndented),
-            ["config-summary.json"] = JsonSerializer.SerializeToUtf8Bytes(sanitizedSummary, JsonIndented),
-            ["metrics.json"] = JsonSerializer.SerializeToUtf8Bytes(metricsSnapshot, JsonIndented),
-            ["routes-diagnostics.json"] = JsonSerializer.SerializeToUtf8Bytes(routeDiagnostics, JsonIndented),
-            ["runtime.json"] = JsonSerializer.SerializeToUtf8Bytes(runtimeInfo, JsonIndented),
-            ["status.json"] = JsonSerializer.SerializeToUtf8Bytes(status, JsonIndented)
+            BuildStaticEntry("certificates.json", JsonSerializer.SerializeToUtf8Bytes(certificates, JsonIndented)),
+            BuildStaticEntry("config-summary.json", JsonSerializer.SerializeToUtf8Bytes(sanitizedSummary, JsonIndented)),
+            BuildStaticEntry("metrics.json", JsonSerializer.SerializeToUtf8Bytes(metricsSnapshot, JsonIndented)),
+            BuildStaticEntry("routes-diagnostics.json", JsonSerializer.SerializeToUtf8Bytes(routeDiagnostics, JsonIndented)),
+            BuildStaticEntry("runtime.json", JsonSerializer.SerializeToUtf8Bytes(runtimeInfo, JsonIndented)),
+            BuildStaticEntry("status.json", JsonSerializer.SerializeToUtf8Bytes(status, JsonIndented))
         };
 
-        List<byte[]> serializedLogLines = SerializeLogLines(recentLogs);
+        (ArrayBufferWriter<byte> logBuffer, int[] lineEndOffsets) = SerializeLogBuffer(recentLogs);
 
-        int countToInclude = serializedLogLines.Count;
+        int countToInclude = lineEndOffsets.Length;
         byte[]? candidateZip = TryBuildArchive(
             staticEntries,
-            serializedLogLines,
+            logBuffer,
+            lineEndOffsets,
             countToInclude,
             truncatedLogs: false,
             status,
@@ -169,7 +170,7 @@ public sealed class SupportBundleExporter
 
         // Binary search the largest prefix of newest logs that fits within effectiveMaxBytes.
         int low = 0;
-        int high = serializedLogLines.Count;
+        int high = lineEndOffsets.Length;
         byte[]? bestZip = null;
 
         while (low <= high)
@@ -178,9 +179,10 @@ public sealed class SupportBundleExporter
             int mid = low + ((high - low) / 2);
             byte[]? attempt = TryBuildArchive(
                 staticEntries,
-                serializedLogLines,
+                logBuffer,
+                lineEndOffsets,
                 mid,
-                truncatedLogs: mid < serializedLogLines.Count,
+                truncatedLogs: mid < lineEndOffsets.Length,
                 status,
                 generatedAtUtc,
                 effectiveMaxBytes);
@@ -252,8 +254,13 @@ public sealed class SupportBundleExporter
         return new RouteDiagnosticsBundle(routes, diagnostics);
     }
 
-    private List<LogEventRecord> CollectRecentLogs(CancellationToken cancellationToken)
+    private IReadOnlyList<LogEventRecord> CollectRecentLogs(CancellationToken cancellationToken)
     {
+        if (_logStore is StructuredLogEventStore concreteStore)
+        {
+            return concreteStore.GetRecentOrderedSnapshot(MaxBundleLogs);
+        }
+
         var collected = new List<LogEventRecord>();
         var filter = new LogQueryFilter();
         string? cursor = null;
@@ -282,11 +289,20 @@ public sealed class SupportBundleExporter
         return collected;
     }
 
-    private static List<byte[]> SerializeLogLines(List<LogEventRecord> logs)
+    private static (ArrayBufferWriter<byte> Buffer, int[] LineEndOffsets) SerializeLogBuffer(IReadOnlyList<LogEventRecord> logs)
     {
-        var lines = new List<byte[]>(logs.Count);
-        foreach (LogEventRecord log in logs)
+        if (logs.Count == 0)
         {
+            return (new ArrayBufferWriter<byte>(0), []);
+        }
+
+        var buffer = new ArrayBufferWriter<byte>(Math.Min(logs.Count * 256, 4 * 1024 * 1024));
+        int[] lineEndOffsets = new int[logs.Count];
+
+        using var jsonWriter = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = false, SkipValidation = true });
+        for (int i = 0; i < logs.Count; i++)
+        {
+            LogEventRecord log = logs[i];
             var dto = new BundleLogLineDto(
                 log.Timestamp.ToUniversalTime(),
                 log.EventId,
@@ -296,37 +312,49 @@ public sealed class SupportBundleExporter
                 log.CorrelationId,
                 log.ErrorCode);
 
-            byte[] json = JsonSerializer.SerializeToUtf8Bytes(dto, JsonlCompact);
-            byte[] line = new byte[json.Length + 1];
-            Buffer.BlockCopy(json, 0, line, 0, json.Length);
-            line[^1] = (byte)'\n';
-            lines.Add(line);
+            JsonSerializer.Serialize(jsonWriter, dto, JsonlCompact);
+            jsonWriter.Flush();
+            jsonWriter.Reset();
+
+            Span<byte> newline = buffer.GetSpan(1);
+            newline[0] = (byte)'\n';
+            buffer.Advance(1);
+
+            lineEndOffsets[i] = buffer.WrittenCount;
         }
 
-        return lines;
+        return (buffer, lineEndOffsets);
     }
 
+    private static (string Path, byte[] Bytes, string Sha256) BuildStaticEntry(string path, byte[] bytes) =>
+        (path, bytes, Convert.ToHexStringLower(SHA256.HashData(bytes)));
+
     private static byte[]? TryBuildArchive(
-        SortedDictionary<string, byte[]> staticEntries,
-        List<byte[]> serializedLogLines,
+        (string Path, byte[] Bytes, string Sha256)[] staticEntries,
+        ArrayBufferWriter<byte> logBuffer,
+        int[] lineEndOffsets,
         int logCount,
         bool truncatedLogs,
         StatusSnapshot status,
         DateTimeOffset generatedAtUtc,
         long maxBytes)
     {
-        byte[] logsPayload = CombineLines(serializedLogLines, logCount);
+        ReadOnlyMemory<byte> logsPayload = logCount > 0
+            ? logBuffer.WrittenMemory[..lineEndOffsets[logCount - 1]]
+            : ReadOnlyMemory<byte>.Empty;
 
-        var allEntries = new SortedDictionary<string, byte[]>(staticEntries, StringComparer.Ordinal)
+        string logsSha256 = Convert.ToHexStringLower(SHA256.HashData(logsPayload.Span));
+        var manifestEntries = new List<BundleManifestEntry>(staticEntries.Length + 1);
+        for (int i = 0; i < 2; i++)
         {
-            ["logs/recent.jsonl"] = logsPayload
-        };
+            manifestEntries.Add(new BundleManifestEntry(staticEntries[i].Path, staticEntries[i].Bytes.Length, staticEntries[i].Sha256));
+        }
 
-        var manifestEntries = new List<BundleManifestEntry>(allEntries.Count);
-        foreach (KeyValuePair<string, byte[]> kvp in allEntries)
+        // Ordinal sort places "logs/recent.jsonl" after "config-summary.json" and before "metrics.json".
+        manifestEntries.Add(new BundleManifestEntry("logs/recent.jsonl", logsPayload.Length, logsSha256));
+        for (int i = 2; i < staticEntries.Length; i++)
         {
-            string sha256 = Convert.ToHexStringLower(SHA256.HashData(kvp.Value));
-            manifestEntries.Add(new BundleManifestEntry(kvp.Key, kvp.Value.Length, sha256));
+            manifestEntries.Add(new BundleManifestEntry(staticEntries[i].Path, staticEntries[i].Bytes.Length, staticEntries[i].Sha256));
         }
 
         var manifest = new BundleManifest(
@@ -341,17 +369,21 @@ public sealed class SupportBundleExporter
             Files: manifestEntries);
 
         byte[] manifestBytes = JsonSerializer.SerializeToUtf8Bytes(manifest, JsonIndented);
-        allEntries["manifest.json"] = manifestBytes;
 
         using var ms = new MemoryStream();
         using (var archive = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
         {
-            foreach (KeyValuePair<string, byte[]> kvp in allEntries)
+            for (int i = 0; i < 2; i++)
             {
-                ZipArchiveEntry entry = archive.CreateEntry(kvp.Key, CompressionLevel.Optimal);
-                entry.LastWriteTime = generatedAtUtc;
-                using Stream entryStream = entry.Open();
-                entryStream.Write(kvp.Value, 0, kvp.Value.Length);
+                WriteZipEntry(archive, staticEntries[i].Path, staticEntries[i].Bytes, generatedAtUtc);
+            }
+
+            WriteZipEntry(archive, "logs/recent.jsonl", logsPayload.Span, generatedAtUtc);
+            WriteZipEntry(archive, "manifest.json", manifestBytes, generatedAtUtc);
+
+            for (int i = 2; i < staticEntries.Length; i++)
+            {
+                WriteZipEntry(archive, staticEntries[i].Path, staticEntries[i].Bytes, generatedAtUtc);
             }
         }
 
@@ -363,29 +395,16 @@ public sealed class SupportBundleExporter
         return ms.ToArray();
     }
 
-    private static byte[] CombineLines(List<byte[]> lines, int count)
+    private static void WriteZipEntry(
+        ZipArchive archive,
+        string path,
+        ReadOnlySpan<byte> payload,
+        DateTimeOffset timestampUtc)
     {
-        if (count <= 0)
-        {
-            return [];
-        }
-
-        int totalLength = 0;
-        for (int i = 0; i < count; i++)
-        {
-            totalLength += lines[i].Length;
-        }
-
-        byte[] buffer = new byte[totalLength];
-        int offset = 0;
-        for (int i = 0; i < count; i++)
-        {
-            byte[] line = lines[i];
-            Buffer.BlockCopy(line, 0, buffer, offset, line.Length);
-            offset += line.Length;
-        }
-
-        return buffer;
+        ZipArchiveEntry entry = archive.CreateEntry(path, CompressionLevel.Optimal);
+        entry.LastWriteTime = timestampUtc;
+        using Stream entryStream = entry.Open();
+        entryStream.Write(payload);
     }
 
     private static ConfigSummarySnapshot SanitizeConfigSummary(ConfigSummarySnapshot summary)

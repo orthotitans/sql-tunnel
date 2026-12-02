@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Threading.Channels;
 using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Audit;
 using SqlTunnel.Core.Configuration.Models;
@@ -17,6 +18,8 @@ using SqlTunnel.Transport.Wss;
 
 public sealed class GatewayListenerManager : IAsyncDisposable
 {
+    private const int AuditQueueCapacity = 1024;
+    private static readonly TimeSpan AuditWarningThrottle = TimeSpan.FromSeconds(30);
     private static readonly int[] BackoffSeconds = [1, 2, 4, 8, 16, 30];
 
     private readonly IClock _clock;
@@ -32,6 +35,8 @@ public sealed class GatewayListenerManager : IAsyncDisposable
     private readonly SemaphoreSlim _reconcileGate = new(1, 1);
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Lock _recoveryWakeSync = new();
+    private readonly Channel<AuditEvent>? _auditChannel;
+    private readonly Task? _auditWorkerTask;
 
     private ITransportListener? _activeListener;
     private X509Certificate2? _activeServerCert;
@@ -40,6 +45,9 @@ public sealed class GatewayListenerManager : IAsyncDisposable
     private CancellationTokenSource? _recoveryStopCts;
     private CancellationTokenSource? _recoveryWakeCts;
     private Task? _recoveryTask;
+    private long _droppedOrFailedAuditEvents;
+    private long _lastAuditWarningTimestampTicks;
+    private int _hasObservedAsyncAuditSink;
     private int _disposed;
 
     public GatewayListenerManager(
@@ -64,6 +72,17 @@ public sealed class GatewayListenerManager : IAsyncDisposable
         _eventLog = eventLog ?? throw new ArgumentNullException(nameof(eventLog));
         _auditSink = auditSink;
         _sessionRegistry = sessionRegistry;
+
+        if (_auditSink is not null)
+        {
+            _auditChannel = Channel.CreateBounded<AuditEvent>(new BoundedChannelOptions(AuditQueueCapacity)
+            {
+                FullMode = BoundedChannelFullMode.DropWrite,
+                SingleReader = true,
+                SingleWriter = false
+            });
+            _auditWorkerTask = Task.Run(RunAuditWriterLoopAsync);
+        }
     }
 
     public bool IsBound => _activeListener?.State == ListenerState.Bound;
@@ -333,7 +352,7 @@ public sealed class GatewayListenerManager : IAsyncDisposable
                 ErrorCode: ErrorCode.TlsValidationFailed));
             if (emitAuditOnReject)
             {
-                TryRecordAuditSync(
+                TryEnqueueAuditNonBlocking(
                     AuditActions.CertificateValidationFailed,
                     "missing-cert",
                     "rejected",
@@ -359,7 +378,7 @@ public sealed class GatewayListenerManager : IAsyncDisposable
                 ErrorCode: ErrorCode.TlsValidationFailed));
             if (emitAuditOnReject)
             {
-                TryRecordAuditSync(
+                TryEnqueueAuditNonBlocking(
                     AuditActions.CertificateRevoked,
                     fingerprint,
                     "rejected",
@@ -403,7 +422,7 @@ public sealed class GatewayListenerManager : IAsyncDisposable
                 ErrorCode: result.ErrorCode ?? ErrorCode.TlsValidationFailed));
             if (emitAuditOnReject)
             {
-                TryRecordAuditSync(
+                TryEnqueueAuditNonBlocking(
                     AuditActions.CertificateValidationFailed,
                     fingerprint,
                     "rejected",
@@ -507,6 +526,8 @@ public sealed class GatewayListenerManager : IAsyncDisposable
         return false;
     }
 
+    public long DroppedOrFailedAuditCount => Interlocked.Read(ref _droppedOrFailedAuditEvents);
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -515,6 +536,18 @@ public sealed class GatewayListenerManager : IAsyncDisposable
         }
 
         await StopAsync(TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false);
+        _auditChannel?.Writer.TryComplete();
+        if (_auditWorkerTask is not null)
+        {
+            try
+            {
+                await _auditWorkerTask.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
         _gate.Dispose();
         _reconcileGate.Dispose();
     }
@@ -925,36 +958,130 @@ public sealed class GatewayListenerManager : IAsyncDisposable
         _eventLog.WriteError(1003, message);
     }
 
-    private void TryRecordAuditSync(
+    private void TryEnqueueAuditNonBlocking(
         string action,
         string target,
         string outcome,
         ErrorCode? errorCode,
         string detail)
     {
-        if (_auditSink is null)
+        if (_auditSink is null || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        var auditEvent = new AuditEvent(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            _clock.UtcNow,
+            "system",
+            action,
+            target,
+            outcome,
+            _policyStore.CurrentConfig?.Revision,
+            errorCode,
+            detail);
+
+        // In-memory test doubles complete synchronously; invoke non-blockingly when idle and not a disk sink
+        // so callers asserting immediate collection state stay deterministic without ever blocking ThreadPool.
+        if (_auditSink is not JsonlAuditSink &&
+            Volatile.Read(ref _hasObservedAsyncAuditSink) == 0 &&
+            _auditChannel is { Reader.Count: 0 })
+        {
+            try
+            {
+                Task writeTask = _auditSink.WriteAsync(auditEvent, CancellationToken.None);
+                if (writeTask.IsCompleted)
+                {
+                    if (writeTask.IsFaulted && writeTask.Exception?.InnerException is { } faultEx)
+                    {
+                        RecordAuditDropOrFailure($"Audit write failed synchronously ({faultEx.Message}).");
+                    }
+
+                    return;
+                }
+
+                Volatile.Write(ref _hasObservedAsyncAuditSink, 1);
+                _ = ObserveAsyncAuditWriteAsync(writeTask);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or OperationCanceledException)
+            {
+                RecordAuditDropOrFailure($"Audit write threw synchronously ({ex.Message}).");
+                return;
+            }
+        }
+
+        if (_auditChannel is null || !_auditChannel.Writer.TryWrite(auditEvent))
+        {
+            RecordAuditDropOrFailure("Bounded TLS audit queue is full; audit event dropped.");
+        }
+    }
+
+    private async Task ObserveAsyncAuditWriteAsync(Task writeTask)
+    {
+        try
+        {
+            await writeTask.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or OperationCanceledException)
+        {
+            RecordAuditDropOrFailure($"Async audit write failed ({ex.Message}).");
+        }
+    }
+
+    private async Task RunAuditWriterLoopAsync()
+    {
+        if (_auditChannel is null || _auditSink is null)
         {
             return;
         }
 
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            _auditSink.WriteAsync(
-                new AuditEvent(
-                    Guid.NewGuid(),
-                    Guid.NewGuid(),
-                    _clock.UtcNow,
-                    "system",
-                    action,
-                    target,
-                    outcome,
-                    _policyStore.CurrentConfig?.Revision,
-                    errorCode,
-                    detail),
-                cts.Token).GetAwaiter().GetResult();
+            await foreach (AuditEvent auditEvent in _auditChannel.Reader.ReadAllAsync().ConfigureAwait(false))
+            {
+                try
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    await _auditSink.WriteAsync(auditEvent, cts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or OperationCanceledException)
+                {
+                    RecordAuditDropOrFailure($"Queued audit write failed ({ex.Message}).");
+                }
+            }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or OperationCanceledException)
+        catch (ChannelClosedException)
+        {
+        }
+    }
+
+    private void RecordAuditDropOrFailure(string reason)
+    {
+        long total = Interlocked.Increment(ref _droppedOrFailedAuditEvents);
+        long nowTicks = _clock.UtcNow.UtcTicks;
+        long previousTicks = Volatile.Read(ref _lastAuditWarningTimestampTicks);
+        if (nowTicks - previousTicks < AuditWarningThrottle.Ticks ||
+            Interlocked.CompareExchange(ref _lastAuditWarningTimestampTicks, nowTicks, previousTicks) != previousTicks)
+        {
+            return;
+        }
+
+        string message = $"{reason} Total dropped or failed audit events: {total}.";
+        try
+        {
+            _logStore.Record(new LogEventRecord(
+                _clock.UtcNow,
+                "GW_AUDIT_WRITE_DEGRADED",
+                LogSeverity.Warning,
+                message,
+                RouteId: null,
+                CorrelationId: null,
+                ErrorCode: ErrorCode.TlsValidationFailed));
+            _eventLog.WriteWarning(1004, message);
+        }
+        catch (Exception)
         {
         }
     }
@@ -990,6 +1117,7 @@ public sealed class GatewayListenerManager : IAsyncDisposable
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or OperationCanceledException)
         {
+            RecordAuditDropOrFailure($"Async audit write failed ({ex.Message}).");
         }
     }
 

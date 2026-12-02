@@ -34,6 +34,12 @@ public sealed record Stg1ReadResult(
 
 public static class Stg1WireCodec
 {
+    private static readonly SearchValues<char> RouteTailChars =
+        SearchValues.Create("abcdefghijklmnopqrstuvwxyz0123456789_-");
+
+    private static readonly SearchValues<byte> RouteTailBytes =
+        SearchValues.Create("abcdefghijklmnopqrstuvwxyz0123456789_-"u8);
+
     public static int EncodeRequest(string routeId, Guid correlationId, Span<byte> destination)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(routeId);
@@ -145,17 +151,7 @@ public static class Stg1WireCodec
             }
 
             ReadOnlySpan<byte> correlationBytes = buffer.AsSpan(routeIdLength, Stg1Constants.CorrelationIdLength);
-            bool allZero = true;
-            for (int i = 0; i < correlationBytes.Length; i++)
-            {
-                if (correlationBytes[i] != 0)
-                {
-                    allZero = false;
-                    break;
-                }
-            }
-
-            if (allZero)
+            if (!correlationBytes.ContainsAnyExcept((byte)0))
             {
                 return Stg1ReadResult.Fail(Stg1Status.ProtocolError, Stg1Reason.Malformed, ErrorCode.ProtocolInvalid);
             }
@@ -176,19 +172,66 @@ public static class Stg1WireCodec
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        byte[] response = new byte[Stg1Constants.ResponseLength];
-        int read = await ReadAtMostAsync(stream, response.AsMemory(), cancellationToken).ConfigureAwait(false);
-        if (read < Stg1Constants.ResponseLength)
+        byte[] response = ArrayPool<byte>.Shared.Rent(Stg1Constants.ResponseLength);
+        try
         {
-            return (false, (byte)Stg1Status.ProtocolError, (byte)Stg1Reason.Malformed);
-        }
+            int read = await ReadAtMostAsync(stream, response.AsMemory(0, Stg1Constants.ResponseLength), cancellationToken).ConfigureAwait(false);
+            if (read < Stg1Constants.ResponseLength)
+            {
+                return (false, (byte)Stg1Status.ProtocolError, (byte)Stg1Reason.Malformed);
+            }
 
-        return (true, response[0], response[1]);
+            return (true, response[0], response[1]);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(response, clearArray: false);
+        }
     }
 
-    private static async ValueTask<int> ReadAtMostAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
+    private static ValueTask<int> ReadAtMostAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
     {
-        int totalRead = 0;
+        if (buffer.IsEmpty)
+        {
+            return ValueTask.FromResult(0);
+        }
+
+        ValueTask<int> firstRead = stream.ReadAsync(buffer, cancellationToken);
+        if (firstRead.IsCompletedSuccessfully)
+        {
+            int read = firstRead.Result;
+            if (read == 0 || read == buffer.Length)
+            {
+                return ValueTask.FromResult(read);
+            }
+
+            return ReadRemainderAsync(stream, buffer, read, cancellationToken);
+        }
+
+        return AwaitFirstAndRemainderAsync(firstRead, stream, buffer, cancellationToken);
+    }
+
+    private static async ValueTask<int> AwaitFirstAndRemainderAsync(
+        ValueTask<int> firstRead,
+        Stream stream,
+        Memory<byte> buffer,
+        CancellationToken cancellationToken)
+    {
+        int read = await firstRead.ConfigureAwait(false);
+        if (read == 0 || read == buffer.Length)
+        {
+            return read;
+        }
+
+        return await ReadRemainderAsync(stream, buffer, read, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<int> ReadRemainderAsync(
+        Stream stream,
+        Memory<byte> buffer,
+        int totalRead,
+        CancellationToken cancellationToken)
+    {
         while (totalRead < buffer.Length)
         {
             int read = await stream.ReadAsync(buffer.Slice(totalRead), cancellationToken).ConfigureAwait(false);
@@ -216,16 +259,7 @@ public static class Stg1WireCodec
             return false;
         }
 
-        for (int i = 1; i < chars.Length; i++)
-        {
-            char c = chars[i];
-            if (c is not ((>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '-'))
-            {
-                return false;
-            }
-        }
-
-        return true;
+        return chars.Length == 1 || !chars[1..].ContainsAnyExcept(RouteTailChars);
     }
 
     private static bool IsValidRouteIdBytes(ReadOnlySpan<byte> bytes)
@@ -241,15 +275,6 @@ public static class Stg1WireCodec
             return false;
         }
 
-        for (int i = 1; i < bytes.Length; i++)
-        {
-            byte b = bytes[i];
-            if (b is not ((>= (byte)'a' and <= (byte)'z') or (>= (byte)'0' and <= (byte)'9') or (byte)'_' or (byte)'-'))
-            {
-                return false;
-            }
-        }
-
-        return true;
+        return bytes.Length == 1 || !bytes[1..].ContainsAnyExcept(RouteTailBytes);
     }
 }

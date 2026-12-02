@@ -1,5 +1,6 @@
 namespace SqlTunnel.Unit.Tests.Observability;
 
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -248,6 +249,66 @@ public sealed class SupportBundleExporterTests
         Assert.NotNull(sinkReceived);
         Assert.Equal(ErrorCode.InvalidConfig, report.Category);
         Assert.Equal("InvalidOperationException", report.ExceptionType);
+    }
+
+    [Fact]
+    public async Task ExportAsync_TenThousandRedactedLogs_SinglePassFullAndTruncatedExportsStayFastAndValid()
+    {
+        var clock = new FakeClock(new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero));
+        await using var logStore = new StructuredLogEventStore(new StructuredLogEventStoreOptions(), clock);
+
+        for (int i = 0; i < 10_000; i++)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+            string noise = Convert.ToHexString(BitConverter.GetBytes((long)i * 6364136223846793005L + 1442695040888963407L));
+            logStore.Record(new LogEventRecord(
+                clock.UtcNow,
+                "perf.bundle",
+                LogSeverity.Info,
+                $"Trace event {i} Bearer secretToken_{i} entropy={noise}",
+                "prod-sql",
+                null,
+                null));
+        }
+
+        var exporter = new SupportBundleExporter(clock, logStore);
+        StatusSnapshot status = CreateStatus(clock, supportBundleEnabled: true);
+        ConfigSummarySnapshot summary = CreateSummary(supportBundleEnabled: true);
+
+        var sw = Stopwatch.StartNew();
+        byte[] fullZip = await exporter.ExportAsync(status, summary, SupportBundleExporter.DefaultMaxBytes, CancellationToken.None);
+        byte[] truncatedZip = await exporter.ExportAsync(status, summary, 24 * 1024, CancellationToken.None);
+        sw.Stop();
+
+        Assert.True(
+            sw.Elapsed < TimeSpan.FromSeconds(5),
+            $"10k support bundle exports took too long: {sw.Elapsed.TotalMilliseconds:F1} ms.");
+
+        Assert.True(fullZip.Length <= SupportBundleExporter.DefaultMaxBytes);
+        Assert.True(truncatedZip.Length <= 24 * 1024);
+
+        using (var fullMs = new MemoryStream(fullZip))
+        using (var archive = new ZipArchive(fullMs, ZipArchiveMode.Read))
+        {
+            ZipArchiveEntry recentLogs = archive.GetEntry("logs/recent.jsonl")!;
+            using var reader = new StreamReader(recentLogs.Open(), Encoding.UTF8);
+            string text = await reader.ReadToEndAsync();
+            string[] lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal(10_000, lines.Length);
+            Assert.DoesNotContain("secretToken_", text, StringComparison.Ordinal);
+            Assert.Contains("Trace event 9999", lines[0], StringComparison.Ordinal);
+        }
+
+        using (var truncMs = new MemoryStream(truncatedZip))
+        using (var archive = new ZipArchive(truncMs, ZipArchiveMode.Read))
+        {
+            ZipArchiveEntry manifestEntry = archive.GetEntry("manifest.json")!;
+            using var stream = manifestEntry.Open();
+            using JsonDocument doc = await JsonDocument.ParseAsync(stream);
+            Assert.True(doc.RootElement.GetProperty("truncatedLogs").GetBoolean());
+            int includedCount = doc.RootElement.GetProperty("includedLogCount").GetInt32();
+            Assert.InRange(includedCount, 1, 9_999);
+        }
     }
 
     private static StatusSnapshot CreateStatus(FakeClock clock, bool supportBundleEnabled) =>

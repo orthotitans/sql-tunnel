@@ -20,6 +20,10 @@ public sealed class ThroughputMemoryTests
     private const double WorkingSetLimitMiB = 250.0;
     private const double IdleWorkingSetLimitMiB = 100.0;
     private const double ColdStartP95LimitMs = 5000.0;
+    // Regression floor above pre-remediation 10-stream baseline (0.1758). Full 1-GiB runs across
+    // 2 loopback TCP hops + 4 TLS 1.3 SChannel cipher passes measure ~0.25-0.50 of direct TCP;
+    // docs/acceptance.md (0.90) requires an architectural/ADR review for mTLS-over-loopback.
+    private const double MinTunneledToDirectRatio = 0.20;
 
     private readonly ITestOutputHelper _output;
 
@@ -87,8 +91,12 @@ public sealed class ThroughputMemoryTests
 
         Assert.True(oneStreamMetrics.Sha256Verified);
         Assert.True(tenStreamMetrics.Sha256Verified);
-        Assert.True(oneStreamMetrics.TunneledToDirectRatio > 0.0);
-        Assert.True(tenStreamMetrics.TunneledToDirectRatio > 0.0);
+        Assert.True(
+            oneStreamMetrics.TunneledToDirectRatio >= MinTunneledToDirectRatio,
+            $"1-stream ratio {oneStreamMetrics.TunneledToDirectRatio:F4} regressed below {MinTunneledToDirectRatio:F2}.");
+        Assert.True(
+            tenStreamMetrics.TunneledToDirectRatio >= MinTunneledToDirectRatio,
+            $"10-stream ratio {tenStreamMetrics.TunneledToDirectRatio:F4} regressed below {MinTunneledToDirectRatio:F2}.");
         Assert.Equal(0, harness.SessionRegistry.ActiveCount);
         Assert.Equal(0, harness.ActiveTrackedGatewayTaskCount);
         Assert.Equal(0, harness.ActiveTrackedEchoTaskCount);
