@@ -155,21 +155,60 @@ public sealed class ProfileRoutingTransportConnector : ITransportConnector, IDis
         }
     }
 
-    private bool ValidateGatewayCertificate(
+    internal bool ValidateGatewayCertificate(
         X509Certificate2? certificate,
         X509Chain? chain,
         SslPolicyErrors sslPolicyErrors,
         PeerCertificateValidationContext context)
     {
-        _ = chain;
+        ArgumentNullException.ThrowIfNull(context);
         _ = sslPolicyErrors;
+
+        IReadOnlyList<X509Certificate2>? intermediates = ExtractIntermediateCertificates(certificate, chain);
 
         CertificateValidationResult result = _certificateValidator.Validate(new CertificateValidationRequest(
             Certificate: certificate,
             Role: CertificateValidationRole.Server,
             Trust: context.Trust,
-            ExpectedServerName: context.ExpectedServerName));
+            ExpectedServerName: context.ExpectedServerName,
+            IntermediateCertificates: intermediates));
 
         return result.IsValid;
+    }
+
+    internal static IReadOnlyList<X509Certificate2>? ExtractIntermediateCertificates(
+        X509Certificate2? leafCertificate,
+        X509Chain? chain)
+    {
+        if (leafCertificate is null || chain is null)
+        {
+            return null;
+        }
+
+        string leafFingerprint = TunnelCertificateValidator.GetNormalizedSha256Fingerprint(leafCertificate);
+        var seenFingerprints = new HashSet<string>(StringComparer.Ordinal) { leafFingerprint };
+        List<X509Certificate2>? intermediates = null;
+
+        void TryAdd(X509Certificate2 candidate)
+        {
+            string fingerprint = TunnelCertificateValidator.GetNormalizedSha256Fingerprint(candidate);
+            if (seenFingerprints.Add(fingerprint))
+            {
+                intermediates ??= [];
+                intermediates.Add(candidate);
+            }
+        }
+
+        foreach (X509Certificate2 extra in chain.ChainPolicy.ExtraStore)
+        {
+            TryAdd(extra);
+        }
+
+        for (int i = 0; i < chain.ChainElements.Count; i++)
+        {
+            TryAdd(chain.ChainElements[i].Certificate);
+        }
+
+        return intermediates;
     }
 }

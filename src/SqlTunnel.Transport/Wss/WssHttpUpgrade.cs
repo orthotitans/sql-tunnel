@@ -1,5 +1,6 @@
 namespace SqlTunnel.Transport.Wss;
 
+using System.Buffers;
 using System.Net;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
@@ -24,9 +25,10 @@ internal static class WssHttpUpgrade
         timeoutCts.CancelAfter(timeout);
 
         string headerText;
+        byte[] trailingBytes;
         try
         {
-            headerText = await ReadHttpHeadersAsync(tlsStream, timeoutCts.Token).ConfigureAwait(false);
+            (headerText, trailingBytes) = await ReadHttpHeadersAsync(tlsStream, timeoutCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
         {
@@ -92,6 +94,17 @@ internal static class WssHttpUpgrade
             throw new TransportException(ErrorCode.OriginDenied, "Cross-origin or browser WSS upgrades are forbidden.");
         }
 
+        foreach (string headerName in headers.Keys)
+        {
+            if (IsUntrustedForwardingHeader(headerName))
+            {
+                await SendHttpErrorAsync(tlsStream, "400 Bad Request", cancellationToken).ConfigureAwait(false);
+                throw new TransportException(
+                    ErrorCode.ProtocolInvalid,
+                    $"Untrusted client-supplied forwarding header '{headerName}' is not permitted.");
+            }
+        }
+
         if (!headers.ContainsKey("Host") ||
             !headers.TryGetValue("Upgrade", out string? upgradeValue) ||
             !string.Equals(upgradeValue, "websocket", StringComparison.OrdinalIgnoreCase) ||
@@ -127,8 +140,12 @@ internal static class WssHttpUpgrade
         await tlsStream.WriteAsync(responseBytes, timeoutCts.Token).ConfigureAwait(false);
         await tlsStream.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
 
+        Stream webSocketStream = trailingBytes.Length > 0
+            ? new PrefixedReadStream(tlsStream, trailingBytes)
+            : tlsStream;
+
         return WebSocket.CreateFromStream(
-            tlsStream,
+            webSocketStream,
             new WebSocketCreationOptions
             {
                 IsServer = true,
@@ -181,7 +198,7 @@ internal static class WssHttpUpgrade
             await tlsStream.WriteAsync(requestBytes, timeoutCts.Token).ConfigureAwait(false);
             await tlsStream.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
 
-            string headerText = await ReadHttpHeadersAsync(tlsStream, timeoutCts.Token).ConfigureAwait(false);
+            (string headerText, byte[] trailingBytes) = await ReadHttpHeadersAsync(tlsStream, timeoutCts.Token).ConfigureAwait(false);
             string[] lines = headerText.Split("\r\n", StringSplitOptions.None);
             if (lines.Length < 2 || !lines[0].StartsWith("HTTP/1.1 101 ", StringComparison.Ordinal))
             {
@@ -225,8 +242,12 @@ internal static class WssHttpUpgrade
                     "WSS server upgrade response failed subprotocol or security header verification.");
             }
 
+            Stream webSocketStream = trailingBytes.Length > 0
+                ? new PrefixedReadStream(tlsStream, trailingBytes)
+                : tlsStream;
+
             return WebSocket.CreateFromStream(
-                tlsStream,
+                webSocketStream,
                 new WebSocketCreationOptions
                 {
                     IsServer = false,
@@ -240,32 +261,53 @@ internal static class WssHttpUpgrade
         }
     }
 
-    private static async Task<string> ReadHttpHeadersAsync(Stream stream, CancellationToken cancellationToken)
+    private static async Task<(string HeaderText, byte[] TrailingBytes)> ReadHttpHeadersAsync(
+        Stream stream,
+        CancellationToken cancellationToken)
     {
-        byte[] buffer = new byte[MaxHttpHeaderBytes];
-        int length = 0;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(MaxHttpHeaderBytes);
+        int totalRead = 0;
 
-        while (length < MaxHttpHeaderBytes)
+        try
         {
-            int read = await stream.ReadAsync(buffer.AsMemory(length, 1), cancellationToken).ConfigureAwait(false);
-            if (read == 0)
+            while (totalRead < MaxHttpHeaderBytes)
             {
-                throw new TransportException(ErrorCode.ProtocolInvalid, "Unexpected EOF during WSS HTTP upgrade.");
+                int read = await stream.ReadAsync(
+                    buffer.AsMemory(totalRead, MaxHttpHeaderBytes - totalRead),
+                    cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    throw new TransportException(ErrorCode.ProtocolInvalid, "Unexpected EOF during WSS HTTP upgrade.");
+                }
+
+                int scanStart = Math.Max(0, totalRead - 3);
+                totalRead += read;
+
+                int terminatorOffset = buffer.AsSpan(scanStart, totalRead - scanStart).IndexOf("\r\n\r\n"u8);
+                if (terminatorOffset >= 0)
+                {
+                    int headerLength = scanStart + terminatorOffset;
+                    int bodyStart = headerLength + 4;
+                    int trailingLength = totalRead - bodyStart;
+                    byte[] trailing = trailingLength > 0
+                        ? buffer.AsSpan(bodyStart, trailingLength).ToArray()
+                        : [];
+                    string headerText = Encoding.ASCII.GetString(buffer, 0, headerLength);
+                    return (headerText, trailing);
+                }
             }
 
-            length++;
-            if (length >= 4 &&
-                buffer[length - 4] == (byte)'\r' &&
-                buffer[length - 3] == (byte)'\n' &&
-                buffer[length - 2] == (byte)'\r' &&
-                buffer[length - 1] == (byte)'\n')
-            {
-                return Encoding.ASCII.GetString(buffer, 0, length - 4);
-            }
+            throw new TransportException(ErrorCode.ProtocolInvalid, "WSS HTTP upgrade headers exceeded maximum size.");
         }
-
-        throw new TransportException(ErrorCode.ProtocolInvalid, "WSS HTTP upgrade headers exceeded maximum size.");
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
     }
+
+    private static bool IsUntrustedForwardingHeader(string headerName) =>
+        string.Equals(headerName, "Forwarded", StringComparison.OrdinalIgnoreCase) ||
+        headerName.StartsWith("X-Forwarded-", StringComparison.OrdinalIgnoreCase);
 
     private static async Task SendHttpErrorAsync(Stream stream, string statusLine, CancellationToken cancellationToken)
     {
@@ -316,5 +358,127 @@ internal static class WssHttpUpgrade
         byte[] hash = SHA1.HashData(input);
 #pragma warning restore CA5350
         return Convert.ToBase64String(hash);
+    }
+
+    private sealed class PrefixedReadStream(Stream innerStream, byte[] prefix) : Stream
+    {
+        private byte[] _prefix = prefix;
+        private int _prefixOffset;
+
+        public override bool CanRead => innerStream.CanRead;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => innerStream.CanWrite;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => innerStream.Flush();
+
+        public override Task FlushAsync(CancellationToken cancellationToken) =>
+            innerStream.FlushAsync(cancellationToken);
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+            return Read(buffer.AsSpan(offset, count));
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (buffer.IsEmpty)
+            {
+                return 0;
+            }
+
+            if (TryConsumePrefix(buffer, out int copied))
+            {
+                return copied;
+            }
+
+            return innerStream.Read(buffer);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+            return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return ValueTask.FromCanceled<int>(cancellationToken);
+            }
+
+            if (buffer.IsEmpty)
+            {
+                return ValueTask.FromResult(0);
+            }
+
+            if (TryConsumePrefix(buffer.Span, out int copied))
+            {
+                return ValueTask.FromResult(copied);
+            }
+
+            return innerStream.ReadAsync(buffer, cancellationToken);
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) =>
+            innerStream.Write(buffer, offset, count);
+
+        public override void Write(ReadOnlySpan<byte> buffer) =>
+            innerStream.Write(buffer);
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            innerStream.WriteAsync(buffer, offset, count, cancellationToken);
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            innerStream.WriteAsync(buffer, cancellationToken);
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _prefix.Length > 0)
+            {
+                Array.Clear(_prefix);
+                _prefix = [];
+                _prefixOffset = 0;
+            }
+
+            base.Dispose(disposing);
+        }
+
+        private bool TryConsumePrefix(Span<byte> destination, out int copied)
+        {
+            int remaining = _prefix.Length - _prefixOffset;
+            if (remaining <= 0)
+            {
+                copied = 0;
+                return false;
+            }
+
+            copied = Math.Min(remaining, destination.Length);
+            _prefix.AsSpan(_prefixOffset, copied).CopyTo(destination);
+            _prefixOffset += copied;
+            if (_prefixOffset >= _prefix.Length)
+            {
+                Array.Clear(_prefix);
+                _prefix = [];
+                _prefixOffset = 0;
+            }
+
+            return true;
+        }
     }
 }

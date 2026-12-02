@@ -15,6 +15,7 @@ using SqlTunnel.Core.Protocol;
 using SqlTunnel.Core.Sessions;
 using SqlTunnel.TestFixtures;
 using SqlTunnel.Transport.Protocol;
+using SqlTunnel.Transport.Relay;
 using SqlTunnel.Transport.Tls;
 using SqlTunnel.Transport.Wss;
 using Xunit;
@@ -30,7 +31,7 @@ public sealed class WssTransportTests
     {
         using var pki = new FakePkiFixture();
         TrustConfig trust = new([pki.RootCaFingerprintSha256], RevocationModeSetting.Online);
-        ListenerConfig listenerConfig = CreateWssListenerConfig(pki.GatewayServerFingerprintSha256);
+        ListenerConfig listenerConfig = CreateWssListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256);
 
         TransportException listenerEx = Assert.Throws<TransportException>(() =>
             new WssTransportListener("wss-disabled", listenerConfig, DefaultLimits, WssDisabledFeatures, CreateServerOptions(pki)));
@@ -82,13 +83,14 @@ public sealed class WssTransportTests
         using var releaseDrainGate = new ManualResetEventSlim(true);
         using var enteredDrainGate = new ManualResetEventSlim(false);
 
+        PeerCertificateValidationCallback baseValidator = TransportTestCertValidator.CreateCallback(pki);
         var serverOptions = new TlsTransportServerOptions
         {
             CertificateResolver = _ => pki.GatewayServerCert,
             PeerCertificateValidator = (cert, chain, errors, ctx) =>
             {
                 Interlocked.Increment(ref validatorCalls);
-                return StrictCertificateValidator.Validate(cert, ctx, [pki.RootCa], c => !pki.IsRevokedInTestCrl(c));
+                return baseValidator(cert, chain, errors, ctx);
             },
             HandshakeTimeout = TimeSpan.FromSeconds(5),
             TryAdmitPendingConnection = ip =>
@@ -107,7 +109,7 @@ public sealed class WssTransportTests
 
         var listener = new WssTransportListener(
             "wss-pending",
-            CreateWssListenerConfig(pki.GatewayServerFingerprintSha256),
+            CreateWssListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256),
             limits,
             WssEnabledFeatures,
             serverOptions);
@@ -178,7 +180,7 @@ public sealed class WssTransportTests
         TrustConfig trust = new([pki.RootCaFingerprintSha256], RevocationModeSetting.Online);
         await using var listener = new WssTransportListener(
             "wss-main",
-            CreateWssListenerConfig(pki.GatewayServerFingerprintSha256),
+            CreateWssListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256),
             DefaultLimits,
             WssEnabledFeatures,
             CreateServerOptions(pki));
@@ -195,9 +197,13 @@ public sealed class WssTransportTests
             Assert.Equal(Stg1Constants.WebSocketSubprotocol, tlsDuplex.NegotiatedApplicationProtocol);
             Assert.Equal(pki.ClientAuthFingerprintSha256, tlsDuplex.PeerFingerprintSha256);
 
-            Stg1Request req = await Stg1Codec.ReadRequestAsync(tlsDuplex.Stream, TimeSpan.FromSeconds(3), ct);
-            Assert.Equal("sql-a", req.RouteId);
-            await Stg1Codec.WriteResponseAsync(tlsDuplex.Stream, Stg1Response.Ack, ct);
+            Stg1ReadResult req = await Stg1WireCodec.ReadRequestAsync(tlsDuplex.Stream, ct);
+            Assert.Equal(Stg1ReadOutcome.Success, req.Outcome);
+            Assert.Equal("sql-a", req.Request!.RouteId);
+            byte[] ack = new byte[Stg1Constants.ResponseLength];
+            Stg1WireCodec.EncodeResponse((byte)Stg1Status.Ok, (byte)Stg1Reason.Ok, ack);
+            await tlsDuplex.Stream.WriteAsync(ack, ct);
+            await tlsDuplex.Stream.FlushAsync(ct);
 
             using var received = new MemoryStream();
             byte[] buf = new byte[16_384];
@@ -234,9 +240,11 @@ public sealed class WssTransportTests
         Assert.True(clientDuplex.NegotiatedProtocol is SslProtocols.Tls12 or SslProtocols.Tls13);
         Assert.Equal(pki.GatewayServerFingerprintSha256, clientDuplex.PeerFingerprintSha256);
 
-        await Stg1Codec.WriteRequestAsync(clientDuplex.Stream, new Stg1Request("sql-a", Stg1GoldenVectors.SampleCorrelationId));
-        Stg1Response ack = await Stg1Codec.ReadResponseAsync(clientDuplex.Stream);
-        Assert.True(ack.IsAck);
+        await clientDuplex.Stream.WriteAsync(Stg1WireCodec.EncodeRequest("sql-a", Stg1GoldenVectors.SampleCorrelationId));
+        await clientDuplex.Stream.FlushAsync();
+        (bool ackOk, byte ackStatus, byte ackReason) = await Stg1WireCodec.ReadResponseAsync(clientDuplex.Stream, CancellationToken.None);
+        Assert.True(ackOk);
+        Assert.True(Stg1Constants.IsAck(ackStatus, ackReason));
 
         await clientDuplex.Stream.WriteAsync(largePayload);
         await clientDuplex.CompleteWritesAsync(CancellationToken.None);
@@ -264,7 +272,7 @@ public sealed class WssTransportTests
         using var pki = new FakePkiFixture();
         await using var listener = new WssTransportListener(
             "wss-mtls",
-            CreateWssListenerConfig(pki.GatewayServerFingerprintSha256),
+            CreateWssListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256),
             DefaultLimits,
             WssEnabledFeatures,
             CreateServerOptions(pki));
@@ -319,7 +327,7 @@ public sealed class WssTransportTests
         using var pki = new FakePkiFixture();
         await using var listener = new WssTransportListener(
             "wss-upgrade-reject",
-            CreateWssListenerConfig(pki.GatewayServerFingerprintSha256),
+            CreateWssListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256),
             DefaultLimits,
             WssEnabledFeatures,
             CreateServerOptions(pki));
@@ -450,14 +458,171 @@ public sealed class WssTransportTests
         }
     }
 
-    private static ListenerConfig CreateWssListenerConfig(string certFingerprint) =>
+    [Fact]
+    public async Task WssBinaryFrameStream_ConcurrentWriteCompleteWritesAndDisposeAsync_NeverThrowsSemaphoreDisposedOrDeadlocks()
+    {
+        for (int iteration = 0; iteration < 40; iteration++)
+        {
+            var ws = new SlowBlockingSendWebSocket();
+            var stream = new WssBinaryFrameStream(ws);
+
+            byte[] payload = new byte[128];
+            Random.Shared.NextBytes(payload);
+
+            using var startGate = new ManualResetEventSlim(false);
+            Task writeTask1 = Task.Run(async () =>
+            {
+                startGate.Wait();
+                for (int i = 0; i < 4; i++)
+                {
+                    try
+                    {
+                        await stream.WriteAsync(payload);
+                    }
+                    catch (Exception ex) when (ex is ObjectDisposedException or IOException or OperationCanceledException or WebSocketException or InvalidOperationException)
+                    {
+                        // Concurrent disposal/abort may reject the stream/socket write itself,
+                        // and concurrent CompleteWritesAsync may send FIN before WriteAsync enters the lock,
+                        // but must never fail inside SemaphoreSlim disposal.
+                        Assert.DoesNotContain("SemaphoreSlim", ex.Message, StringComparison.OrdinalIgnoreCase);
+                        if (ex is ObjectDisposedException ode)
+                        {
+                            Assert.DoesNotContain("Semaphore", ode.ObjectName ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+                        }
+                        else if (ex is InvalidOperationException ioe)
+                        {
+                            Assert.Contains("after FIN", ioe.Message, StringComparison.Ordinal);
+                        }
+
+                        break;
+                    }
+                }
+            });
+
+            Task writeTask2 = Task.Run(async () =>
+            {
+                startGate.Wait();
+                try
+                {
+                    await stream.CompleteWritesAsync(CancellationToken.None);
+                }
+                catch (Exception ex) when (ex is IOException or OperationCanceledException or WebSocketException)
+                {
+                }
+            });
+
+            Task readTask = Task.Run(async () =>
+            {
+                startGate.Wait();
+                byte[] buf = new byte[64];
+                try
+                {
+                    _ = await stream.ReadAsync(buf);
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException or IOException or OperationCanceledException)
+                {
+                }
+            });
+
+            Task disposeTask = Task.Run(async () =>
+            {
+                startGate.Wait();
+                await Task.Delay(iteration % 3);
+                if ((iteration & 1) == 0)
+                {
+                    await stream.DisposeAsync();
+                }
+                else
+                {
+                    stream.Dispose();
+                }
+            });
+
+            startGate.Set();
+            await Task.WhenAll(writeTask1, writeTask2, readTask, disposeTask).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task TlsAuthenticatedDuplex_WithWssBinaryFrameStream_ConcurrentAbortAndDispose_CompletesWithoutRace()
+    {
+        for (int iteration = 0; iteration < 30; iteration++)
+        {
+            using var ws = new SlowBlockingSendWebSocket();
+            var frameStream = new WssBinaryFrameStream(ws);
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            var duplex = new TlsAuthenticatedDuplex(
+                Guid.NewGuid(),
+                socket,
+                frameStream,
+                peerCertificate: null,
+                peerIdentityId: "id-wss",
+                IPAddress.Loopback,
+                7443,
+                TransportKind.WebSocket,
+                SslProtocols.Tls13,
+                Stg1Constants.WebSocketSubprotocol,
+                completeWritesOverride: frameStream.CompleteWritesAsync);
+
+            byte[] payload = "WSS-STRESS"u8.ToArray();
+            using var startGate = new ManualResetEventSlim(false);
+
+            Task writeTask = Task.Run(async () =>
+            {
+                startGate.Wait();
+                try
+                {
+                    await duplex.Stream.WriteAsync(payload);
+                    await duplex.CompleteWritesAsync(CancellationToken.None);
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException or IOException or OperationCanceledException or WebSocketException)
+                {
+                    if (ex is ObjectDisposedException ode)
+                    {
+                        Assert.DoesNotContain("Semaphore", ode.ObjectName ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+            });
+
+            Task readTask = Task.Run(async () =>
+            {
+                startGate.Wait();
+                byte[] buf = new byte[32];
+                try
+                {
+                    _ = await duplex.Stream.ReadAsync(buf);
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException or IOException or OperationCanceledException)
+                {
+                }
+            });
+
+            Task abortTask = Task.Run(() =>
+            {
+                startGate.Wait();
+                duplex.Abort();
+            });
+
+            Task disposeTask = Task.Run(async () =>
+            {
+                startGate.Wait();
+                await Task.Delay(iteration % 2);
+                await duplex.DisposeAsync();
+            });
+
+            startGate.Set();
+            await Task.WhenAll(writeTask, readTask, abortTask, disposeTask).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    private static ListenerConfig CreateWssListenerConfig(string certFingerprint, string rootFingerprint) =>
         new(
             BindAddress: "127.0.0.1",
             Port: 0,
             Transport: TransportKind.WebSocket,
             AllowedSourceCidrs: ["127.0.0.1/32"],
             Certificate: new CertificateRef(CertificateStoreLocation.CurrentUser, certFingerprint),
-            Trust: new TrustConfig([], RevocationModeSetting.Online),
+            Trust: new TrustConfig([rootFingerprint], RevocationModeSetting.Online),
             WebSocketPath: Stg1Constants.WebSocketPath);
 
     private static ProfileConfig CreateWssProfileConfig(int port, string certFingerprint, TrustConfig trust) =>
@@ -473,41 +638,98 @@ public sealed class WssTransportTests
             WebSocketPath: Stg1Constants.WebSocketPath);
 
     private static RemoteCertificateValidationCallback ValidateTestServerCert(FakePkiFixture pki) =>
-        (_, cert, _, _) =>
-        {
-            if (cert is null)
-            {
-                return false;
-            }
-
-            using var x509 = new X509Certificate2(cert);
-            var ctx = new PeerCertificateValidationContext(
-                IsServerSide: false,
-                ExpectedServerName: "gateway.internal.example",
-                Trust: new TrustConfig([pki.RootCaFingerprintSha256], RevocationModeSetting.Online),
-                RemoteAddress: IPAddress.Loopback,
-                RemotePort: 0,
-                Transport: TransportKind.WebSocket);
-            return StrictCertificateValidator.Validate(x509, ctx, [pki.RootCa], c => !pki.IsRevokedInTestCrl(c));
-        };
+        TransportTestCertValidator.CreateRemoteCertificateCallback(pki, TransportKind.WebSocket);
 
     private static TlsTransportServerOptions CreateServerOptions(FakePkiFixture pki) =>
         new()
         {
             CertificateResolver = _ => pki.GatewayServerCert,
-            PeerCertificateValidator = StrictCertificateValidator.Create(
-                [pki.RootCa],
-                cert => !pki.IsRevokedInTestCrl(cert))
+            PeerCertificateValidator = TransportTestCertValidator.CreateCallback(pki)
         };
 
     private static TlsTransportClientOptions CreateClientOptions(FakePkiFixture pki, X509Certificate2 clientCert) =>
         new()
         {
             CertificateResolver = _ => clientCert,
-            PeerCertificateValidator = StrictCertificateValidator.Create(
-                [pki.RootCa],
-                cert => !pki.IsRevokedInTestCrl(cert))
+            PeerCertificateValidator = TransportTestCertValidator.CreateCallback(pki)
         };
+
+    private sealed class SlowBlockingSendWebSocket : WebSocket
+    {
+        private readonly CancellationTokenSource _abortCts = new();
+        private WebSocketState _state = WebSocketState.Open;
+        private int _disposed;
+
+        public override WebSocketCloseStatus? CloseStatus => null;
+        public override string? CloseStatusDescription => null;
+        public override WebSocketState State => _state;
+        public override string? SubProtocol => Stg1Constants.WebSocketSubprotocol;
+
+        public override void Abort()
+        {
+            _state = WebSocketState.Aborted;
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                try
+                {
+                    _abortCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+
+        public override Task CloseAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+        {
+            _state = WebSocketState.Closed;
+            Abort();
+            return Task.CompletedTask;
+        }
+
+        public override Task CloseOutputAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+        {
+            _state = WebSocketState.CloseSent;
+            return Task.CompletedTask;
+        }
+
+        public override void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _state = WebSocketState.Closed;
+                try
+                {
+                    _abortCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+
+                _abortCts.Dispose();
+            }
+        }
+
+        public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public override async ValueTask<ValueWebSocketReceiveResult> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _abortCts.Token);
+            await Task.Delay(Timeout.Infinite, linked.Token).ConfigureAwait(false);
+            return new ValueWebSocketReceiveResult(0, WebSocketMessageType.Close, true);
+        }
+
+        public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken) =>
+            SendAsync(buffer.AsMemory(), messageType, endOfMessage, cancellationToken).AsTask();
+
+        public override async ValueTask SendAsync(ReadOnlyMemory<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken)
+        {
+            ObjectDisposedException.ThrowIf(_state == WebSocketState.Closed, this);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _abortCts.Token);
+            await Task.Delay(2, linked.Token).ConfigureAwait(false);
+        }
+    }
 
     private sealed class FakeReceiveWebSocket : WebSocket
     {

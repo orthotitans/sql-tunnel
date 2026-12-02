@@ -4,6 +4,8 @@ using System.Net;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using SqlTunnel.Core.Abstractions;
+using SqlTunnel.Core.Security;
 
 public sealed class FakePkiFixture : IDisposable
 {
@@ -116,6 +118,82 @@ public sealed class FakePkiFixture : IDisposable
         return chain;
     }
 
+    public TunnelCertificateValidator CreateCertificateValidator(
+        IClock? clock = null,
+        IReadOnlyList<byte[]>? additionalCrls = null)
+    {
+        IClock effectiveClock = clock ?? new FakeClock(DateTimeOffset.UtcNow);
+        byte[][] crls = additionalCrls is { Count: > 0 }
+            ? [CrlDer, .. additionalCrls]
+            : [CrlDer];
+        var revocationChecker = new CrlCertificateRevocationChecker(() => crls, effectiveClock);
+        return new TunnelCertificateValidator(effectiveClock, revocationChecker: revocationChecker);
+    }
+
+    public IntermediateChainBundle CreateIntermediateChain(bool useUntrustedRoot = false)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        X509Certificate2 anchor = useUntrustedRoot ? UntrustedRootCa : RootCa;
+        string prefix = useUntrustedRoot ? "untrusted-chained" : "chained";
+
+        X509Certificate2 intermediateCa = CreateSignedIntermediateCa(
+            $"CN=SqlTunnel {prefix} Intermediate CA {Guid.NewGuid():N}",
+            anchor,
+            now.AddDays(-2),
+            now.AddYears(3));
+
+        X509Certificate2 serverCert = CreateLeaf(
+            "CN=gateway.internal.example",
+            intermediateCa,
+            now.AddDays(-1),
+            now.AddYears(1),
+            [ServerAuthOid],
+            dnsNames: ["gateway.internal.example", "localhost"],
+            ipAddresses: [IPAddress.Loopback, IPAddress.IPv6Loopback]);
+
+        X509Certificate2 clientCert = CreateLeaf(
+            $"CN={prefix}-client.internal.example",
+            intermediateCa,
+            now.AddDays(-1),
+            now.AddYears(1),
+            [ClientAuthOid],
+            dnsNames: [$"{prefix}-client.internal.example"],
+            ipAddresses: []);
+
+        byte[] intermediateCrlDer = BuildCrl(intermediateCa, [], now.AddMinutes(-5), now.AddDays(30));
+        return new IntermediateChainBundle(intermediateCa, serverCert, clientCert, intermediateCrlDer);
+    }
+
+    private static X509Certificate2 CreateSignedIntermediateCa(
+        string subjectName,
+        X509Certificate2 issuer,
+        DateTimeOffset notBefore,
+        DateTimeOffset notAfter)
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest(subjectName, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, true, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(
+            X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign | X509KeyUsageFlags.DigitalSignature,
+            critical: true));
+        request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
+
+        Span<byte> serial = stackalloc byte[16];
+        RandomNumberGenerator.Fill(serial);
+        serial[0] &= 0x7F;
+        if (serial[0] == 0)
+        {
+            serial[0] = 1;
+        }
+
+        using X509Certificate2 signed = request.Create(issuer, notBefore, notAfter, serial);
+        using X509Certificate2 withKey = signed.CopyWithPrivateKey(rsa);
+        return X509CertificateLoader.LoadPkcs12(
+            withKey.Export(X509ContentType.Pfx),
+            password: null,
+            X509KeyStorageFlags.Exportable);
+    }
+
     private static X509Certificate2 CreateCa(string subjectName, DateTimeOffset notBefore, DateTimeOffset notAfter)
     {
         using var rsa = RSA.Create(2048);
@@ -222,5 +300,24 @@ public sealed class FakePkiFixture : IDisposable
         WrongEkuCert.Dispose();
         UntrustedClientCert.Dispose();
         RevokedClientCert.Dispose();
+    }
+}
+
+public sealed class IntermediateChainBundle(
+    X509Certificate2 intermediateCa,
+    X509Certificate2 serverCert,
+    X509Certificate2 clientCert,
+    byte[] intermediateCrlDer) : IDisposable
+{
+    public X509Certificate2 IntermediateCa { get; } = intermediateCa;
+    public X509Certificate2 ServerCert { get; } = serverCert;
+    public X509Certificate2 ClientCert { get; } = clientCert;
+    public byte[] IntermediateCrlDer { get; } = intermediateCrlDer;
+
+    public void Dispose()
+    {
+        IntermediateCa.Dispose();
+        ServerCert.Dispose();
+        ClientCert.Dispose();
     }
 }

@@ -1,5 +1,6 @@
 namespace SqlTunnel.Core.Security;
 
+using System.Diagnostics;
 using System.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -24,6 +25,24 @@ public sealed class WindowsTrustedRootProvider : ITrustedRootProvider
 {
     public static WindowsTrustedRootProvider Instance { get; } = new();
 
+    public static WindowsTrustedRootProvider LocalMachineOnly { get; } = new(includeCurrentUserStore: false);
+
+    private readonly bool? _includeCurrentUserStoreOverride;
+    private readonly Func<bool> _isWindowsService;
+    private readonly Func<StoreName, StoreLocation, X509Certificate2Collection> _storeCertificateReader;
+
+    public WindowsTrustedRootProvider(
+        bool? includeCurrentUserStore = null,
+        Func<bool>? isWindowsService = null,
+        Func<StoreName, StoreLocation, X509Certificate2Collection>? storeCertificateReader = null)
+    {
+        _includeCurrentUserStoreOverride = includeCurrentUserStore;
+        _isWindowsService = isWindowsService ?? IsRunningAsWindowsService;
+        _storeCertificateReader = storeCertificateReader ?? ReadStoreCertificates;
+    }
+
+    public bool IncludeCurrentUserStore => _includeCurrentUserStoreOverride ?? !_isWindowsService();
+
     public IReadOnlyList<X509Certificate2> ResolveTrustedRoots(IReadOnlyList<string> trustedRootFingerprintsSha256)
     {
         ArgumentNullException.ThrowIfNull(trustedRootFingerprintsSha256);
@@ -42,14 +61,53 @@ public sealed class WindowsTrustedRootProvider : ITrustedRootProvider
             }
         }
 
+        if (wanted.Count == 0)
+        {
+            return [];
+        }
+
         var matched = new Dictionary<string, X509Certificate2>(StringComparer.Ordinal);
         SearchStore(StoreName.Root, StoreLocation.LocalMachine, wanted, matched);
-        SearchStore(StoreName.Root, StoreLocation.CurrentUser, wanted, matched);
+
+        if (IncludeCurrentUserStore)
+        {
+            SearchStore(StoreName.Root, StoreLocation.CurrentUser, wanted, matched);
+        }
 
         return matched.Values.ToArray();
     }
 
-    private static void SearchStore(
+    internal static bool IsRunningAsWindowsService()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        if (Environment.UserInteractive)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var current = Process.GetCurrentProcess();
+            return current.SessionId == 0;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or PlatformNotSupportedException)
+        {
+            return !Environment.UserInteractive;
+        }
+    }
+
+    private static X509Certificate2Collection ReadStoreCertificates(StoreName storeName, StoreLocation storeLocation)
+    {
+        using var store = new X509Store(storeName, storeLocation);
+        store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
+        return store.Certificates;
+    }
+
+    private void SearchStore(
         StoreName storeName,
         StoreLocation storeLocation,
         HashSet<string> wanted,
@@ -60,17 +118,20 @@ public sealed class WindowsTrustedRootProvider : ITrustedRootProvider
             return;
         }
 
+        X509Certificate2Collection? certificates = null;
         try
         {
-            using var store = new X509Store(storeName, storeLocation);
-            store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
+            certificates = _storeCertificateReader(storeName, storeLocation);
 
-            foreach (X509Certificate2 cert in store.Certificates)
+            foreach (X509Certificate2 cert in certificates)
             {
-                string fingerprint = Convert.ToHexString(cert.GetCertHash(HashAlgorithmName.SHA256));
-                if (wanted.Contains(fingerprint) && !matched.ContainsKey(fingerprint))
+                if (matched.Count < wanted.Count)
                 {
-                    matched[fingerprint] = X509CertificateLoader.LoadCertificate(cert.RawData);
+                    string fingerprint = Convert.ToHexString(cert.GetCertHash(HashAlgorithmName.SHA256));
+                    if (wanted.Contains(fingerprint) && !matched.ContainsKey(fingerprint))
+                    {
+                        matched[fingerprint] = X509CertificateLoader.LoadCertificate(cert.RawData);
+                    }
                 }
             }
         }
@@ -85,6 +146,16 @@ public sealed class WindowsTrustedRootProvider : ITrustedRootProvider
         catch (UnauthorizedAccessException)
         {
             // Store access denied; caller fails closed if required roots are missing.
+        }
+        finally
+        {
+            if (certificates is not null)
+            {
+                foreach (X509Certificate2 cert in certificates)
+                {
+                    cert.Dispose();
+                }
+            }
         }
     }
 }

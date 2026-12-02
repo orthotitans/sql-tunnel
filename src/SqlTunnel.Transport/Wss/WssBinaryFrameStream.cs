@@ -9,6 +9,7 @@ using SqlTunnel.Transport.Protocol;
 public sealed class WssBinaryFrameStream : Stream
 {
     private const int MaxReceiveBufferLength = Stg1Constants.WssMaxFrameLength + 1;
+    private const int WriteDisposedBit = 0x4000_0000;
 
     private readonly WebSocket _webSocket;
     private readonly Stream? _underlyingStream;
@@ -19,7 +20,9 @@ public sealed class WssBinaryFrameStream : Stream
     private int _readCount;
     private bool _remoteFinReceived;
     private bool _localFinSent;
-    private int _readInProgress;
+    private int _activeReads;
+    private int _writeSyncState;
+    private int _writeLockDisposed;
     private int _disposed;
 
     public WssBinaryFrameStream(WebSocket webSocket, Stream? underlyingStream = null)
@@ -69,7 +72,7 @@ public sealed class WssBinaryFrameStream : Stream
         Memory<byte> buffer,
         CancellationToken cancellationToken = default)
     {
-        Interlocked.Exchange(ref _readInProgress, 1);
+        Interlocked.Increment(ref _activeReads);
         try
         {
             byte[]? receiveBuffer = Volatile.Read(ref _receiveBuffer);
@@ -201,8 +204,7 @@ public sealed class WssBinaryFrameStream : Stream
         }
         finally
         {
-            Volatile.Write(ref _readInProgress, 0);
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Interlocked.Decrement(ref _activeReads) == 0 && Volatile.Read(ref _disposed) != 0)
             {
                 ReturnReceiveBuffer();
             }
@@ -219,84 +221,120 @@ public sealed class WssBinaryFrameStream : Stream
         ReadOnlyMemory<byte> buffer,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (buffer.IsEmpty)
-        {
-            return;
-        }
+        ObjectDisposedException.ThrowIf(!TryEnterWriteOperation(), this);
 
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_localFinSent)
+            if (buffer.IsEmpty)
             {
-                throw new InvalidOperationException("Cannot write WSS DATA after FIN has been sent.");
+                return;
             }
 
-            int offset = 0;
-            byte[] rented = ArrayPool<byte>.Shared.Rent(Stg1Constants.WssMaxFrameLength);
+            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                rented[0] = Stg1Constants.WssDataFrameType;
-                while (offset < buffer.Length)
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                if (_localFinSent)
                 {
-                    int chunkLength = Math.Min(Stg1Constants.WssMaxDataPayloadBytes, buffer.Length - offset);
-                    buffer.Span.Slice(offset, chunkLength).CopyTo(rented.AsSpan(1, chunkLength));
+                    throw new InvalidOperationException("Cannot write WSS DATA after FIN has been sent.");
+                }
 
-                    await _webSocket.SendAsync(
-                        rented.AsMemory(0, 1 + chunkLength),
-                        WebSocketMessageType.Binary,
-                        endOfMessage: true,
-                        cancellationToken).ConfigureAwait(false);
+                int offset = 0;
+                byte[] rented = ArrayPool<byte>.Shared.Rent(Stg1Constants.WssMaxFrameLength);
+                try
+                {
+                    rented[0] = Stg1Constants.WssDataFrameType;
+                    while (offset < buffer.Length)
+                    {
+                        int chunkLength = Math.Min(Stg1Constants.WssMaxDataPayloadBytes, buffer.Length - offset);
+                        buffer.Span.Slice(offset, chunkLength).CopyTo(rented.AsSpan(1, chunkLength));
 
-                    offset += chunkLength;
+                        await _webSocket.SendAsync(
+                            rented.AsMemory(0, 1 + chunkLength),
+                            WebSocketMessageType.Binary,
+                            endOfMessage: true,
+                            cancellationToken).ConfigureAwait(false);
+
+                        offset += chunkLength;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented, clearArray: true);
                 }
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+                _writeLock.Release();
             }
         }
         finally
         {
-            _writeLock.Release();
+            ExitWriteOperation();
         }
     }
 
     public async Task CompleteWritesAsync(CancellationToken cancellationToken)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (!TryEnterWriteOperation())
+        {
+            return;
+        }
 
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_localFinSent)
+            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                return;
-            }
+                if (Volatile.Read(ref _disposed) != 0 || _localFinSent)
+                {
+                    return;
+                }
 
-            _localFinSent = true;
-            byte[] finFrame = [Stg1Constants.WssFinFrameType];
-            await _webSocket.SendAsync(
-                finFrame.AsMemory(),
-                WebSocketMessageType.Binary,
-                endOfMessage: true,
-                cancellationToken).ConfigureAwait(false);
+                _localFinSent = true;
+                byte[] finFrame = [Stg1Constants.WssFinFrameType];
+                try
+                {
+                    await _webSocket.SendAsync(
+                        finFrame.AsMemory(),
+                        WebSocketMessageType.Binary,
+                        endOfMessage: true,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
+                {
+                }
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
         }
         finally
         {
-            _writeLock.Release();
+            ExitWriteOperation();
         }
+    }
+
+    internal void Abort()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        AbortWebSocketSafe();
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
         {
+            AbortWebSocketSafe();
             _webSocket.Dispose();
             _underlyingStream?.Dispose();
-            _writeLock.Dispose();
-            if (Volatile.Read(ref _readInProgress) == 0)
+            MarkWriteDisposedAndMaybeDisposeLock();
+            if (Volatile.Read(ref _activeReads) == 0)
             {
                 ReturnReceiveBuffer();
             }
@@ -309,20 +347,94 @@ public sealed class WssBinaryFrameStream : Stream
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
+            AbortWebSocketSafe();
             _webSocket.Dispose();
             if (_underlyingStream is not null)
             {
                 await _underlyingStream.DisposeAsync().ConfigureAwait(false);
             }
 
-            _writeLock.Dispose();
-            if (Volatile.Read(ref _readInProgress) == 0)
+            MarkWriteDisposedAndMaybeDisposeLock();
+            if (Volatile.Read(ref _activeReads) == 0)
             {
                 ReturnReceiveBuffer();
             }
         }
 
         await base.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private bool TryEnterWriteOperation()
+    {
+        int current = Volatile.Read(ref _writeSyncState);
+        while (true)
+        {
+            if ((current & WriteDisposedBit) != 0)
+            {
+                return false;
+            }
+
+            int observed = Interlocked.CompareExchange(ref _writeSyncState, current + 1, current);
+            if (observed == current)
+            {
+                return true;
+            }
+
+            current = observed;
+        }
+    }
+
+    private void ExitWriteOperation()
+    {
+        int remaining = Interlocked.Decrement(ref _writeSyncState);
+        if (remaining == WriteDisposedBit)
+        {
+            DisposeWriteLockOnce();
+        }
+    }
+
+    private void MarkWriteDisposedAndMaybeDisposeLock()
+    {
+        int current = Volatile.Read(ref _writeSyncState);
+        while (true)
+        {
+            if ((current & WriteDisposedBit) != 0)
+            {
+                return;
+            }
+
+            int observed = Interlocked.CompareExchange(ref _writeSyncState, current | WriteDisposedBit, current);
+            if (observed == current)
+            {
+                if (current == 0)
+                {
+                    DisposeWriteLockOnce();
+                }
+
+                return;
+            }
+
+            current = observed;
+        }
+    }
+
+    private void DisposeWriteLockOnce()
+    {
+        if (Interlocked.Exchange(ref _writeLockDisposed, 1) == 0)
+        {
+            _writeLock.Dispose();
+        }
+    }
+
+    private void AbortWebSocketSafe()
+    {
+        try
+        {
+            _webSocket.Abort();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private void ReturnReceiveBuffer()
