@@ -38,6 +38,46 @@ public sealed class TunnelCertificateValidator
         return certificate.GetCertHashString(HashAlgorithmName.SHA256).ToUpperInvariant();
     }
 
+    /// <summary>
+    /// Collects deduplicated intermediate CA certificates from a chain's <see cref="X509ChainPolicy.ExtraStore"/>
+    /// and built <see cref="X509Chain.ChainElements"/>, excluding the leaf certificate itself.
+    /// </summary>
+    public static IReadOnlyList<X509Certificate2>? ExtractIntermediateCertificates(
+        X509Certificate2? leafCertificate,
+        X509Chain? chain)
+    {
+        if (leafCertificate is null || chain is null)
+        {
+            return null;
+        }
+
+        string leafFingerprint = GetNormalizedSha256Fingerprint(leafCertificate);
+        var seenFingerprints = new HashSet<string>(StringComparer.Ordinal) { leafFingerprint };
+        List<X509Certificate2>? intermediates = null;
+
+        void TryAdd(X509Certificate2 candidate)
+        {
+            string fingerprint = GetNormalizedSha256Fingerprint(candidate);
+            if (seenFingerprints.Add(fingerprint))
+            {
+                intermediates ??= [];
+                intermediates.Add(candidate);
+            }
+        }
+
+        foreach (X509Certificate2 extra in chain.ChainPolicy.ExtraStore)
+        {
+            TryAdd(extra);
+        }
+
+        for (int i = 0; i < chain.ChainElements.Count; i++)
+        {
+            TryAdd(chain.ChainElements[i].Certificate);
+        }
+
+        return intermediates;
+    }
+
     public CertificateValidationResult Validate(CertificateValidationRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);

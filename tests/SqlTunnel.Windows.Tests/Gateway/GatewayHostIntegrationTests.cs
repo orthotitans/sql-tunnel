@@ -388,6 +388,88 @@ public sealed class GatewayHostIntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task GatewayListenerManager_SingleIntermediateChainViaExtraStore_AcceptsTrustedAndRejectsUntrusted()
+    {
+        using var pki = new FakePkiFixture();
+        using IntermediateChainBundle trustedChain = pki.CreateIntermediateChain(useUntrustedRoot: false);
+        using IntermediateChainBundle untrustedChain = pki.CreateIntermediateChain(useUntrustedRoot: true);
+        string currentSid = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+
+        string trustedClientFp = TunnelCertificateValidator.GetNormalizedSha256Fingerprint(trustedChain.ClientCert);
+        string untrustedClientFp = TunnelCertificateValidator.GetNormalizedSha256Fingerprint(untrustedChain.ClientCert);
+        GatewayConfig baseConfig = CreateGatewayConfig(
+            "cert-intermediate",
+            GetUnusedLoopbackPort(),
+            GetUnusedLoopbackPort(),
+            currentSid,
+            pki,
+            TransportKind.TcpTls,
+            FeaturesConfig.DefaultP0);
+        var config = baseConfig with
+        {
+            Identities =
+            [
+                .. baseConfig.Identities,
+                new IdentityConfig("id-chain-trusted", true, [trustedClientFp, untrustedClientFp], ["sql-a"])
+            ]
+        };
+
+        var clock = new SystemClock();
+        var certStore = new InMemoryCertStoreReader([pki.GatewayServerCert]);
+        var rootProvider = new InMemoryRootProvider([pki.RootCa]);
+        var revocationChecker = new CrlCertificateRevocationChecker(
+            () => [pki.CrlDer, trustedChain.IntermediateCrlDer, untrustedChain.IntermediateCrlDer],
+            clock);
+        var certValidator = new TunnelCertificateValidator(clock, rootProvider, revocationChecker);
+        var routeRegistry = new RouteRegistry(clock);
+        var breaker = new CircuitBreakerRegistry(false, clock);
+        var sessionRegistry = new SessionRegistry(clock: clock, routeRegistry: routeRegistry);
+        var policyStore = new SqlTunnel.Core.Policy.PolicyEngine(sessionRegistry, routeRegistry, breaker, clock);
+        policyStore.Publish(config, 1);
+
+        var certInventory = new WindowsCertificateInventory(certStore, clock);
+        var metrics = new TunnelMetricsRegistry(clock);
+        var logStore = new StructuredLogEventStore(new StructuredLogEventStoreOptions(), clock);
+        var forwardingEngine = new SqlTunnel.Transport.Relay.GatewayForwardingEngine(
+            policyStore,
+            sessionRegistry,
+            routeRegistry,
+            breaker,
+            new SqlTunnel.Transport.Relay.PolicyCheckedTargetDialer(),
+            new SqlTunnel.Transport.Relay.BoundedDuplexRelay(clock),
+            clock,
+            logStore);
+
+        await using var manager = new GatewayListenerManager(
+            clock,
+            policyStore,
+            certInventory,
+            certValidator,
+            forwardingEngine,
+            logStore,
+            metrics,
+            new RecordingEventLogSink());
+
+        var ctx = new PeerCertificateValidationContext(
+            IsServerSide: true,
+            ExpectedServerName: null,
+            Trust: config.Listener.Trust,
+            RemoteAddress: IPAddress.Loopback,
+            RemotePort: 50001,
+            Transport: TransportKind.TcpTls);
+
+        using var trustedPartialChain = new X509Chain();
+        trustedPartialChain.ChainPolicy.ExtraStore.Add(trustedChain.IntermediateCa);
+        Assert.False(trustedPartialChain.Build(trustedChain.ClientCert));
+        Assert.True(manager.ValidatePeerCertificate(trustedChain.ClientCert, trustedPartialChain, ctx));
+
+        using var untrustedPartialChain = new X509Chain();
+        untrustedPartialChain.ChainPolicy.ExtraStore.Add(untrustedChain.IntermediateCa);
+        _ = untrustedPartialChain.Build(untrustedChain.ClientCert);
+        Assert.False(manager.ValidatePeerCertificate(untrustedChain.ClientCert, untrustedPartialChain, ctx));
+    }
+
+    [Fact]
     public async Task GatewayHostedService_InvalidConfig_ThrowsFromStartAsyncBeforeServiceRunning()
     {
         var eventLog = new RecordingEventLogSink();

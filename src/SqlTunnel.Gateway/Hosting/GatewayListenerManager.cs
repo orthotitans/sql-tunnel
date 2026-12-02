@@ -390,15 +390,7 @@ public sealed class GatewayListenerManager : IAsyncDisposable
         }
 
         HashSet<string>? allowedFingerprints = GetAllowedClientFingerprints();
-        List<X509Certificate2>? intermediates = null;
-        if (chain is not null && chain.ChainElements.Count > 2)
-        {
-            intermediates = [];
-            for (int i = 1; i < chain.ChainElements.Count - 1; i++)
-            {
-                intermediates.Add(chain.ChainElements[i].Certificate);
-            }
-        }
+        IReadOnlyList<X509Certificate2>? intermediates = TunnelCertificateValidator.ExtractIntermediateCertificates(certificate, chain);
 
         var request = new CertificateValidationRequest(
             Certificate: certificate,
