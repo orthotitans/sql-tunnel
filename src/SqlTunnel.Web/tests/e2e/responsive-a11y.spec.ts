@@ -101,12 +101,17 @@ test.describe('Responsive viewports, all 7 views, and WCAG 2.2 AA accessibility'
       await page.goto(server.baseUrl);
       await expect(page.getByTestId('connection-pill')).toContainText('Ready');
 
-      // 1. Skip-link keyboard navigation
+      // 1. Skip-link keyboard navigation (including Windows High Contrast / forced-colors)
+      await page.emulateMedia({ forcedColors: 'active' });
       await page.keyboard.press('Tab');
       const skipLink = page.locator('a.skip-link');
       await expect(skipLink).toBeFocused();
+      await expect(skipLink).toHaveCSS('outline-style', /(solid|auto)/);
       await page.keyboard.press('Enter');
-      await expect(page.locator('main#main-content')).toBeFocused();
+      const mainRegion = page.locator('main#main-content');
+      await expect(mainRegion).toBeFocused();
+      await expect(mainRegion).toHaveCSS('outline-style', /(solid|auto)/);
+      await page.emulateMedia({ forcedColors: 'none' });
 
       // 2. Non-color-only status badges: every .status-badge has both SVG icon and text
       const badges = page.locator('.status-badge');
