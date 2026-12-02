@@ -192,6 +192,61 @@ public sealed class TrayControllerTests
         Assert.Contains("MARS_Connection=yes", bundle.Odbc, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task ComputeHealthState_AndRefreshAsync_MapsActiveRouteDrainingCorrectly()
+    {
+        DateTimeOffset now = new(2026, 11, 24, 12, 0, 0, TimeSpan.Zero);
+        StatusDto running = CreateStatus(ServiceState.Running, ReadinessState.Ready, activeSessions: 2) with
+        {
+            ObservedAt = now
+        };
+
+        RouteSummaryDto activeDrainWithWindow = CreateRoute("m1", true, ListenerState.Bound, ReachabilityState.Reachable, "127.0.0.1:14331") with
+        {
+            Draining = true,
+            DrainUntil = now.AddMinutes(5)
+        };
+        RouteSummaryDto activeDrainUnbounded = CreateRoute("m2", true, ListenerState.Bound, ReachabilityState.Reachable, "127.0.0.1:14332") with
+        {
+            Draining = true,
+            DrainUntil = null
+        };
+        RouteSummaryDto expiredDrain = CreateRoute("m3", true, ListenerState.Bound, ReachabilityState.Reachable, "127.0.0.1:14333") with
+        {
+            Draining = true,
+            DrainUntil = now.AddSeconds(-1)
+        };
+        RouteSummaryDto disabledDrain = CreateRoute("m4", false, ListenerState.Disabled, ReachabilityState.Unknown, "127.0.0.1:14334") with
+        {
+            Draining = true,
+            DrainUntil = now.AddMinutes(5)
+        };
+        RouteSummaryDto bindFailedRoute = CreateRoute("m5", true, ListenerState.BindFailed, ReachabilityState.Reachable, "127.0.0.1:14335");
+
+        Assert.Equal(TrayHealthState.Draining, TrayController.ComputeHealthState(running, [activeDrainWithWindow], now));
+        Assert.Equal(TrayHealthState.Draining, TrayController.ComputeHealthState(running, [activeDrainUnbounded], now));
+        Assert.Equal(TrayHealthState.Connected, TrayController.ComputeHealthState(running, [expiredDrain], now));
+        Assert.Equal(TrayHealthState.Connected, TrayController.ComputeHealthState(running, [disabledDrain], now));
+        Assert.Equal(TrayHealthState.Degraded, TrayController.ComputeHealthState(running, [activeDrainWithWindow, bindFailedRoute], now));
+
+        FakeClock clock = new(now);
+        FakeTrayApi api = new()
+        {
+            NextStatus = running,
+            NextRoutes = [activeDrainWithWindow]
+        };
+        using TrayController controller = new(
+            TrayCliOptions.Default,
+            api,
+            new FakeClipboard(),
+            clock: clock);
+
+        TrayStateSnapshot snapshot = await controller.RefreshAsync();
+        Assert.Equal(TrayHealthState.Draining, snapshot.HealthState);
+        Assert.Equal("Status: Draining (2 active sessions)", snapshot.StatusHeaderText);
+        Assert.Equal("SQL Tunnel: Draining (2 active)", snapshot.NotifyIconText);
+    }
+
     private static StatusDto CreateStatus(ServiceState serviceState, ReadinessState readiness, long activeSessions) =>
         new(
             Role: TunnelRole.Client,

@@ -55,6 +55,26 @@ public sealed class TrayCliParserTests
         Assert.True(helpResult.IsSuccess);
         Assert.True(helpResult.Options!.ShowHelp);
         Assert.Contains("--pipe", TrayCliParser.GetUsageText(), StringComparison.Ordinal);
+        Assert.Contains("--bind", TrayCliParser.GetUsageText(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(new[] { "--bind", "127.0.0.1", "--port", "9443" }, "127.0.0.1", "http://127.0.0.1:9443/", "http://127.0.0.1:9443/api/v1/")]
+    [InlineData(new[] { "--bind", "::1", "--port", "9443" }, "::1", "http://[::1]:9443/", "http://[::1]:9443/api/v1/")]
+    [InlineData(new[] { "--bind=[::1]", "--port=8789" }, "::1", "http://[::1]:8789/", "http://[::1]:8789/api/v1/")]
+    public void Parse_ValidBindOption_NormalizesAndBracketsIpv6Uri(
+        string[] args,
+        string expectedBind,
+        string expectedUiUri,
+        string expectedApiUri)
+    {
+        TrayCliParseResult result = TrayCliParser.Parse(args);
+
+        Assert.True(result.IsSuccess);
+        Assert.NotNull(result.Options);
+        Assert.Equal(expectedBind, result.Options.BindAddress);
+        Assert.Equal(new Uri(expectedUiUri), result.Options.ManagementUiUri);
+        Assert.Equal(new Uri(expectedApiUri), result.Options.ManagementApiBaseUri);
     }
 
     [Theory]
@@ -62,6 +82,11 @@ public sealed class TrayCliParserTests
     [InlineData("--port", "65536")]
     [InlineData("--port", "-1")]
     [InlineData("--port", "not-a-port")]
+    [InlineData("--bind", "0.0.0.0")]
+    [InlineData("--bind", "::")]
+    [InlineData("--bind", "localhost")]
+    [InlineData("--bind", "127.0.0.2")]
+    [InlineData("--bind", " ")]
     [InlineData("--instance", "UpperCase")]
     [InlineData("--instance", "../escape")]
     [InlineData("--instance", "bad space")]
@@ -78,8 +103,10 @@ public sealed class TrayCliParserTests
 
     [Theory]
     [InlineData("--port")]
+    [InlineData("--bind")]
     [InlineData("--instance")]
     [InlineData("--port=")]
+    [InlineData("--bind=")]
     [InlineData("--instance=")]
     public void Parse_MissingOptionValue_ReturnsUsageError(string flag)
     {

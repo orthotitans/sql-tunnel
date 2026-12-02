@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
 using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Audit;
 using SqlTunnel.Core.Configuration.Models;
@@ -519,6 +520,34 @@ public sealed class GatewayCliRunnerTests : IDisposable
 
         Assert.Equal(instanceId, capturedInstanceId);
         Assert.Equal(CliExitCode.ServiceStoppedOrDegraded, exit);
+    }
+
+    [Fact]
+    public async Task GatewayCapabilities_AndDiServiceRegistration_EnableOfflineUpgradeAndSingleDispatcher()
+    {
+        Assert.True(GatewayCapabilities.Supported.OfflineUpgrade);
+
+        string dataRoot = Path.Combine(_tempRoot, "di-single-dispatcher");
+        Directory.CreateDirectory(dataRoot);
+        var hostOptions = new GatewayHostOptions
+        {
+            Paths = GatewayPaths.Resolve(configPath: null, dataRoot: dataRoot, consoleMode: true),
+            AllowLoopbackGatewayBind = true
+        };
+
+        var services = new ServiceCollection();
+        services.AddSqlTunnelGateway(hostOptions);
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        GatewayLifecycleController controller = provider.GetRequiredService<GatewayLifecycleController>();
+        IServiceLifecycleController lifecycle = provider.GetRequiredService<IServiceLifecycleController>();
+        IManagementCommandDispatcher dispatcher1 = provider.GetRequiredService<IManagementCommandDispatcher>();
+        IManagementCommandDispatcher dispatcher2 = provider.GetRequiredService<IManagementCommandDispatcher>();
+        Lazy<IManagementCommandDispatcher> lazyDispatcher = provider.GetRequiredService<Lazy<IManagementCommandDispatcher>>();
+
+        Assert.Same(controller, lifecycle);
+        Assert.Same(dispatcher1, dispatcher2);
+        Assert.Same(dispatcher1, lazyDispatcher.Value);
     }
 
     private sealed class StubDegradedStatusPipeClient(string instanceId) : IGatewayPipeClient

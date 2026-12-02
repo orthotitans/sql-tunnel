@@ -1,8 +1,25 @@
 namespace SqlTunnel.Windows.Tests.Client;
 
+using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.DependencyInjection;
 using SqlTunnel.Client;
 using SqlTunnel.Client.Cli;
+using SqlTunnel.Client.Hosting;
+using SqlTunnel.Core.Abstractions;
+using SqlTunnel.Core.Configuration.Models;
+using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
+using SqlTunnel.Management.Auth;
+using SqlTunnel.Management.Contracts;
+using SqlTunnel.Management.Endpoints;
+using SqlTunnel.Management.Hosting;
+using SqlTunnel.Management.Pipe;
 using Xunit;
 
 public sealed class ClientCliTests
@@ -156,6 +173,216 @@ public sealed class ClientCliTests
 
         Assert.Equal((int)CliExitCode.UsageOrValidation, code);
         Assert.Contains("--console", stderr.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AdminExport_PipeFirstWhenUnderLimit_AndHttpFallbackOnlyWhenArchiveExceedsPipeLimit()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"sqltunnel-cli-export-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            string instanceId = $"cli-exp-{Guid.NewGuid():N}"[..24];
+            int mgmtPort = GetFreeLoopbackPort();
+            string currentSid = WindowsIdentity.GetCurrent().User!.Value;
+
+            // Small ZIP fits inside 1 MiB pipe envelope; large ZIP (~900 KiB raw -> >1 MiB base64 JSON) triggers HTTP fallback.
+            byte[] smallZip = CreateSingleEntryZipBytes("small.txt", "hello-pipe"u8.ToArray());
+            byte[] largeRandom = new byte[900 * 1024];
+            RandomNumberGenerator.Fill(largeRandom);
+            byte[] largeZip = CreateSingleEntryZipBytes("large.bin", largeRandom);
+
+            var csrfService = new CsrfTokenService(SystemClock.Instance);
+            var dispatcher = new StubBinaryExportDispatcher(instanceId, currentSid, mgmtPort, csrfService)
+            {
+                ExportPayload = smallZip
+            };
+
+            var pipeOptions = new NamedPipeServerOptions
+            {
+                Role = TunnelRole.Client,
+                InstanceId = instanceId,
+                PortableMode = true,
+                PortableOwnerSid = currentSid,
+                MaxConcurrentInstances = 2
+            };
+            IWindowsRoleResolver roleResolver = new FixedRoleResolver(
+                new AuthIdentity(currentSid, WindowsIdentity.GetCurrent().Name, ManagementRole.Admin, true));
+
+            await using var pipeServer = new NamedPipeManagementServer(
+                pipeOptions,
+                roleResolver,
+                new PipeBinaryExportDispatcher(dispatcher));
+            await pipeServer.StartAsync(CancellationToken.None);
+
+            // 1. Archive <= 1 MiB succeeds purely over Named Pipe even with HTTP disabled (zero HTTP host running!).
+            dispatcher.ManagementEnabled = false;
+            string pipeZipPath = Path.Combine(tempRoot, "pipe-audit.zip");
+            using (var out1 = new StringWriter())
+            using (var err1 = new StringWriter())
+            {
+                int exit1 = await Program.RunCliAsync(
+                    ["--portable", "--instance", instanceId, "--data-root", tempRoot, "admin", "audit", "export", pipeZipPath],
+                    out1,
+                    err1,
+                    TextReader.Null);
+                Assert.Equal((int)CliExitCode.Success, exit1);
+            }
+            Assert.Equal(smallZip, await File.ReadAllBytesAsync(pipeZipPath));
+
+            // 2. Archive > 1 MiB with management.enabled = false fails cleanly without attempting HTTP.
+            dispatcher.ExportPayload = largeZip;
+            string blockedZipPath = Path.Combine(tempRoot, "blocked-audit.zip");
+            using (var out2 = new StringWriter())
+            using (var err2 = new StringWriter())
+            {
+                int exit2 = await Program.RunCliAsync(
+                    ["--portable", "--instance", instanceId, "--data-root", tempRoot, "admin", "audit", "export", blockedZipPath],
+                    out2,
+                    err2,
+                    TextReader.Null);
+                Assert.Equal((int)CliExitCode.InternalFailure, exit2);
+                Assert.Contains("disabled", err2.ToString(), StringComparison.OrdinalIgnoreCase);
+            }
+            Assert.False(File.Exists(blockedZipPath));
+
+            // 3. Archive > 1 MiB with management.enabled = true falls back to HTTP POST and writes the full ZIP.
+            dispatcher.ManagementEnabled = true;
+            var hostOptions = new ManagementHostOptions
+            {
+                ManagementConfig = new ManagementConfig(true, "127.0.0.1", mgmtPort, currentSid, currentSid),
+                Role = TunnelRole.Client,
+                InstanceId = instanceId,
+                PortableMode = true,
+                PortableOwnerSid = currentSid,
+                ConfigureAdditionalServices = services =>
+                {
+                    services.AddSingleton(csrfService);
+                    services.AddSingleton(roleResolver);
+                    services.AddSingleton<IManagementCommandDispatcher>(dispatcher);
+                }
+            };
+
+            await using WebApplication httpApp = ManagementHttpHost.Build(hostOptions);
+            await httpApp.StartAsync(CancellationToken.None);
+            try
+            {
+                string httpZipPath = Path.Combine(tempRoot, "http-fallback-audit.zip");
+                using var out3 = new StringWriter();
+                using var err3 = new StringWriter();
+                int exit3 = await Program.RunCliAsync(
+                    ["--portable", "--instance", instanceId, "--data-root", tempRoot, "admin", "audit", "export", httpZipPath],
+                    out3,
+                    err3,
+                    TextReader.Null);
+                Assert.Equal((int)CliExitCode.Success, exit3);
+                Assert.Equal(largeZip, await File.ReadAllBytesAsync(httpZipPath));
+            }
+            finally
+            {
+                await httpApp.StopAsync(CancellationToken.None);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    private static byte[] CreateSingleEntryZipBytes(string entryName, byte[] content)
+    {
+        using var ms = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            ZipArchiveEntry entry = zip.CreateEntry(entryName, CompressionLevel.NoCompression);
+            using Stream s = entry.Open();
+            s.Write(content, 0, content.Length);
+        }
+
+        return ms.ToArray();
+    }
+
+    private static int GetFreeLoopbackPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    private sealed class FixedRoleResolver(AuthIdentity identity) : IWindowsRoleResolver
+    {
+        public RoleResolutionResult Resolve(System.Security.Claims.ClaimsPrincipal? principal) =>
+            new(ResolvedManagementRole.Admin, identity);
+
+        public RoleResolutionResult ResolveCurrentWindowsIdentity() =>
+            new(ResolvedManagementRole.Admin, identity);
+    }
+
+    private sealed class StubBinaryExportDispatcher(
+        string instanceId,
+        string adminGroup,
+        int port,
+        CsrfTokenService csrfService) : IManagementCommandDispatcher
+    {
+        public bool ManagementEnabled { get; set; }
+
+        public byte[] ExportPayload { get; set; } = [];
+
+        public Task<ManagementCommandResponse> DispatchAsync(
+            ManagementCommandRequest request,
+            AuthIdentity caller,
+            CancellationToken cancellationToken)
+        {
+            Guid correlationId = Guid.NewGuid();
+            if (string.Equals(request.Operation, OperationIds.GetCsrf, StringComparison.Ordinal))
+            {
+                return Task.FromResult(new ManagementCommandResponse(
+                    200,
+                    new CsrfDto(csrfService.IssueToken(caller.ActorSid)),
+                    null,
+                    correlationId));
+            }
+
+            if (string.Equals(request.Operation, OperationIds.GetConfig, StringComparison.Ordinal))
+            {
+                var config = new ClientConfig
+                {
+                    SchemaVersion = 1,
+                    Revision = 1,
+                    InstanceId = instanceId,
+                    Management = new ManagementConfig(ManagementEnabled, "127.0.0.1", port, adminGroup, adminGroup),
+                    Limits = new LimitsConfig(),
+                    Logging = new LoggingConfig(),
+                    Features = new FeaturesConfig(SupportBundle: true, AuditExport: true),
+                    LocalTrustAccepted = true,
+                    Profiles = [],
+                    Mappings = []
+                };
+                return Task.FromResult(new ManagementCommandResponse(200, config, null, correlationId));
+            }
+
+            if (string.Equals(request.Operation, OperationIds.ExportAudit, StringComparison.Ordinal) ||
+                string.Equals(request.Operation, OperationIds.ExportSupport, StringComparison.Ordinal))
+            {
+                return Task.FromResult(new ManagementCommandResponse(
+                    200,
+                    Body: null,
+                    Etag: null,
+                    CorrelationId: correlationId,
+                    BinaryPayload: ExportPayload,
+                    ContentType: "application/zip"));
+            }
+
+            return Task.FromResult(new ManagementCommandResponse(404, null, null, correlationId));
+        }
     }
 
     private static string FindRepoRoot()

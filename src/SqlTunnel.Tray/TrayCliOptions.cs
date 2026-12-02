@@ -11,21 +11,30 @@ public sealed record TrayCliOptions(
     int Port,
     bool PreferPipe,
     bool ShowVersion,
-    bool ShowHelp)
+    bool ShowHelp,
+    string BindAddress = TrayCliOptions.DefaultBindAddress)
 {
     public const string DefaultInstanceId = "default";
     public const int DefaultPort = 8788;
+    public const string DefaultBindAddress = "127.0.0.1";
 
     public static TrayCliOptions Default { get; } = new(
         DefaultInstanceId,
         DefaultPort,
         PreferPipe: false,
         ShowVersion: false,
-        ShowHelp: false);
+        ShowHelp: false,
+        BindAddress: DefaultBindAddress);
 
-    public Uri ManagementUiUri => new($"http://127.0.0.1:{Port}/", UriKind.Absolute);
+    private string FormattedHost =>
+        string.Equals(BindAddress, "::1", StringComparison.Ordinal) ||
+        string.Equals(BindAddress, "[::1]", StringComparison.Ordinal)
+            ? "[::1]"
+            : BindAddress;
 
-    public Uri ManagementApiBaseUri => new($"http://127.0.0.1:{Port}/api/v1/", UriKind.Absolute);
+    public Uri ManagementUiUri => new($"http://{FormattedHost}:{Port}/", UriKind.Absolute);
+
+    public Uri ManagementApiBaseUri => new($"http://{FormattedHost}:{Port}/api/v1/", UriKind.Absolute);
 
     public string PipeName => NamedPipeFraming.ValidateAndBuildPipeName(TunnelRole.Client, InstanceId);
 }
@@ -54,6 +63,7 @@ public static class TrayCliParser
 
         string instanceId = TrayCliOptions.DefaultInstanceId;
         int port = TrayCliOptions.DefaultPort;
+        string bindAddress = TrayCliOptions.DefaultBindAddress;
         bool preferPipe = false;
         bool showVersion = false;
         bool showHelp = false;
@@ -124,6 +134,24 @@ public static class TrayCliParser
                 continue;
             }
 
+            if (TryReadOptionValue(args, ref i, "--bind", out string? rawBind, out string? bindError))
+            {
+                if (bindError is not null)
+                {
+                    return TrayCliParseResult.Failure(bindError);
+                }
+
+                string? normalizedBind = NormalizeLoopbackBindAddress(rawBind);
+                if (normalizedBind is null)
+                {
+                    return TrayCliParseResult.Failure(
+                        $"Invalid --bind value '{rawBind}'. Bind address must be strictly '127.0.0.1' or '::1'.");
+                }
+
+                bindAddress = normalizedBind;
+                continue;
+            }
+
             return TrayCliParseResult.Failure($"Unknown or unsupported option '{arg}'. Use --help for usage.");
         }
 
@@ -132,7 +160,25 @@ public static class TrayCliParser
             port,
             preferPipe,
             showVersion,
-            showHelp));
+            showHelp,
+            bindAddress));
+    }
+
+    internal static string? NormalizeLoopbackBindAddress(string? rawBindAddress)
+    {
+        string? trimmed = rawBindAddress?.Trim();
+        if (string.Equals(trimmed, "127.0.0.1", StringComparison.Ordinal))
+        {
+            return "127.0.0.1";
+        }
+
+        if (string.Equals(trimmed, "::1", StringComparison.Ordinal) ||
+            string.Equals(trimmed, "[::1]", StringComparison.Ordinal))
+        {
+            return "::1";
+        }
+
+        return null;
     }
 
     public static string GetVersionString()
@@ -162,7 +208,8 @@ public static class TrayCliParser
 
         Options:
           --instance <id>   Client instance ID (default: default)
-          --port <port>     Local Client Management HTTP port on 127.0.0.1 (default: 8788)
+          --port <port>     Local Client Management HTTP port (default: 8788)
+          --bind <addr>     Local Client Management bind address: 127.0.0.1 or ::1 (default: 127.0.0.1)
           --pipe            Prefer local named pipe (SqlTunnel-Client-<instance>) over HTTP
           --version         Print version and exit
           --help, -h        Show this help text and exit

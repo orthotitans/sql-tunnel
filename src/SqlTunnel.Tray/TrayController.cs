@@ -9,6 +9,7 @@ public enum TrayHealthState
 {
     Offline,
     Degraded,
+    Draining,
     Connected
 }
 
@@ -34,6 +35,7 @@ public sealed record TrayStateSnapshot(
             string stateLabel = HealthState switch
             {
                 TrayHealthState.Connected => "Connected",
+                TrayHealthState.Draining => "Draining",
                 TrayHealthState.Degraded => "Degraded",
                 _ => "Offline"
             };
@@ -64,6 +66,9 @@ public sealed record TrayStateSnapshot(
                 TrayHealthState.Connected => string.Create(
                     CultureInfo.InvariantCulture,
                     $"SQL Tunnel: Connected ({ActiveSessions} active)"),
+                TrayHealthState.Draining => string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"SQL Tunnel: Draining ({ActiveSessions} active)"),
                 TrayHealthState.Degraded => string.Create(
                     CultureInfo.InvariantCulture,
                     $"SQL Tunnel: Degraded ({ActiveSessions} active)"),
@@ -146,7 +151,7 @@ public sealed class TrayController : IDisposable
                 IReadOnlyList<RouteSummaryDto> routes = await _api.ListRoutesAsync(cancellationToken);
                 DateTimeOffset observedAt = _clock.UtcNow;
 
-                TrayHealthState health = ComputeHealthState(status, routes);
+                TrayHealthState health = ComputeHealthState(status, routes, observedAt);
                 _consecutiveFailures = 0;
 
                 next = new TrayStateSnapshot(
@@ -257,7 +262,10 @@ public sealed class TrayController : IDisposable
         return _ssmsLauncher.Launch(route);
     }
 
-    public static TrayHealthState ComputeHealthState(StatusDto status, IReadOnlyList<RouteSummaryDto> routes)
+    public static TrayHealthState ComputeHealthState(
+        StatusDto status,
+        IReadOnlyList<RouteSummaryDto> routes,
+        DateTimeOffset? observedAtUtc = null)
     {
         ArgumentNullException.ThrowIfNull(status);
         ArgumentNullException.ThrowIfNull(routes);
@@ -276,6 +284,10 @@ public sealed class TrayController : IDisposable
             return TrayHealthState.Degraded;
         }
 
+        DateTimeOffset effectiveNow = observedAtUtc
+            ?? (status.ObservedAt != default ? status.ObservedAt : DateTimeOffset.UtcNow);
+        bool anyDraining = false;
+
         foreach (RouteSummaryDto route in routes)
         {
             if (!route.Enabled)
@@ -288,9 +300,22 @@ public sealed class TrayController : IDisposable
             {
                 return TrayHealthState.Degraded;
             }
+
+            if (IsRouteActivelyDraining(route, effectiveNow))
+            {
+                anyDraining = true;
+            }
         }
 
-        return TrayHealthState.Connected;
+        return anyDraining ? TrayHealthState.Draining : TrayHealthState.Connected;
+    }
+
+    internal static bool IsRouteActivelyDraining(RouteSummaryDto route, DateTimeOffset observedAtUtc)
+    {
+        ArgumentNullException.ThrowIfNull(route);
+        return route.Enabled &&
+               route.Draining == true &&
+               (!route.DrainUntil.HasValue || route.DrainUntil.Value > observedAtUtc);
     }
 
     public void Dispose()

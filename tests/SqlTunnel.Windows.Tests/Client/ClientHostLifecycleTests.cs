@@ -1,5 +1,6 @@
 namespace SqlTunnel.Windows.Tests.Client;
 
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -14,6 +15,7 @@ using SqlTunnel.Client.Cli;
 using SqlTunnel.Client.Hosting;
 using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Configuration.Models;
+using SqlTunnel.Core.Configuration.Validation;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Core.Observability;
@@ -22,8 +24,10 @@ using SqlTunnel.Core.Security;
 using SqlTunnel.Management.Contracts;
 using SqlTunnel.Management.Pipe;
 using SqlTunnel.TestFixtures;
+using SqlTunnel.Transport.Relay;
 using SqlTunnel.Transport.Tls;
 using Xunit;
+using GatewayHosting = SqlTunnel.Gateway.Hosting;
 
 public sealed class ClientHostLifecycleTests
 {
@@ -600,6 +604,486 @@ public sealed class ClientHostLifecycleTests
         monitor.SetEnabled(false);
         monitor.SetEnabled(true);
         await monitor.SetEnabledAsync(false);
+    }
+
+    [Fact]
+    public void CertificateExpiryMonitor_DisposeAndDisposeAsync_StopTimersWithoutDeadlock()
+    {
+        var clock = new SystemClock();
+        var policyStore = new PolicyEngine();
+        var inventory = new WindowsCertificateInventory(new CountingCertStoreReader([]), clock);
+        using var logStore = new StructuredLogEventStore(new StructuredLogEventStoreOptions(), clock);
+        var eventLog = new WindowsEventLogSink(WindowsEventLogSink.DefaultEventSource, isPortable: true);
+
+        using var syncMonitor = new CertificateExpiryMonitor(
+            policyStore,
+            inventory,
+            logStore,
+            eventLog,
+            clock,
+            checkInterval: TimeSpan.FromMilliseconds(15));
+
+        syncMonitor.SetEnabled(true);
+        syncMonitor.Dispose();
+        syncMonitor.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => syncMonitor.SetEnabled(true));
+    }
+
+    [Fact]
+    public async Task DefaultProductionOptions_WiresActiveServerCertificateValidator_AndPreservesOverride()
+    {
+        string tempRoot = CreateTempDir();
+        try
+        {
+            string instanceId = $"sec001-wire-{Guid.NewGuid():N}"[..24];
+            ClientPaths paths = CreatePortablePaths(instanceId, tempRoot, explicitConfigPath: null);
+
+            await using var defaultController = new ClientLifecycleController(paths);
+            Assert.NotNull(defaultController.ForwardingOptions.ActiveServerCertificateValidator);
+
+            await using var customIntervalController = new ClientLifecycleController(
+                paths,
+                new ClientHostOptions
+                {
+                    ForwardingOptionsOverride = new ClientForwardingOptions
+                    {
+                        CredentialRevalidationInterval = TimeSpan.FromSeconds(7)
+                    }
+                });
+            Assert.Equal(TimeSpan.FromSeconds(7), customIntervalController.ForwardingOptions.CredentialRevalidationInterval);
+            Assert.NotNull(customIntervalController.ForwardingOptions.ActiveServerCertificateValidator);
+        }
+        finally
+        {
+            TryDeleteDir(tempRoot);
+        }
+    }
+
+    [Fact]
+    public async Task ActiveForwardingSession_ServerCertificateRevoked_TerminatesActiveSessionViaDefaultValidator()
+    {
+        string tempRoot = CreateTempDir();
+        using var pki = new FakePkiFixture();
+        using var echoListener = new TcpListener(IPAddress.Loopback, 0);
+        echoListener.Start();
+        int targetPort = ((IPEndPoint)echoListener.LocalEndpoint).Port;
+
+        using var echoCts = new CancellationTokenSource();
+        Task echoTask = Task.Run(async () =>
+        {
+            while (!echoCts.IsCancellationRequested)
+            {
+                TcpClient? targetClient = null;
+                try
+                {
+                    targetClient = await echoListener.AcceptTcpClientAsync(echoCts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        using TcpClient c = targetClient;
+                        await using NetworkStream ns = c.GetStream();
+                        byte[] buf = new byte[1024];
+                        while (!echoCts.IsCancellationRequested)
+                        {
+                            int n = await ns.ReadAsync(buf, echoCts.Token);
+                            if (n == 0)
+                            {
+                                break;
+                            }
+
+                            await ns.WriteAsync(buf.AsMemory(0, n), echoCts.Token);
+                            await ns.FlushAsync(echoCts.Token);
+                        }
+                    }, echoCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    targetClient?.Dispose();
+                    break;
+                }
+                catch (SocketException)
+                {
+                    targetClient?.Dispose();
+                    break;
+                }
+            }
+        });
+
+        ServiceProvider? gwProvider = null;
+        try
+        {
+            string gwInstance = $"gw-sec1-{Guid.NewGuid():N}"[..24];
+            string clientInstance = $"cl-sec1-{Guid.NewGuid():N}"[..24];
+            int gwPort = GetFreeLoopbackPort();
+            int gwMgmtPort = GetFreeLoopbackPort();
+            int clientMgmtPort = GetFreeLoopbackPort();
+            int sqlLocalPort = GetFreeLoopbackPort();
+            string currentSid = WindowsIdentity.GetCurrent().User!.Value;
+
+            string gwDataRoot = Path.Combine(tempRoot, "gw-data");
+            string gwConfigPath = Path.Combine(tempRoot, "gw.json");
+            var gwConfig = new GatewayConfig
+            {
+                SchemaVersion = 1,
+                Revision = 1,
+                InstanceId = gwInstance,
+                Management = new ManagementConfig(false, "127.0.0.1", gwMgmtPort, currentSid, currentSid),
+                Limits = new LimitsConfig(),
+                Logging = new LoggingConfig(),
+                Features = FeaturesConfig.DefaultP0,
+                Listener = new ListenerConfig(
+                    "127.0.0.1",
+                    gwPort,
+                    TransportKind.TcpTls,
+                    ["127.0.0.1/32"],
+                    new CertificateRef(CertificateStoreLocation.LocalMachine, pki.GatewayServerFingerprintSha256),
+                    new TrustConfig([pki.RootCaFingerprintSha256], RevocationModeSetting.Online)),
+                Routes =
+                [
+                    new RouteConfig("sql-a", "SQL Echo", RouteEnvironment.Dev, "127.0.0.1", targetPort, ["127.0.0.1/32"], true, false)
+                ],
+                Identities =
+                [
+                    new IdentityConfig("workstation-01", true, [pki.ClientAuthFingerprintSha256], ["sql-a"])
+                ],
+                ProbeIntervalSeconds = 60
+            };
+            await File.WriteAllBytesAsync(gwConfigPath, JsonSerializer.SerializeToUtf8Bytes<TunnelConfig>(gwConfig, TunnelJsonOptions.Indented));
+
+            var gwServices = new ServiceCollection();
+            gwServices.AddSingleton<IConfigValidator, LoopbackRouteGatewayValidator>();
+            GatewayHosting.GatewayServiceCollectionExtensions.AddSqlTunnelGateway(gwServices, new GatewayHosting.GatewayHostOptions
+            {
+                Paths = GatewayHosting.GatewayPaths.Resolve(gwConfigPath, gwDataRoot, consoleMode: true),
+                AllowLoopbackTargets = true,
+                AllowLoopbackGatewayBind = true,
+                StopDrainTimeoutOverride = TimeSpan.FromSeconds(1)
+            });
+            gwServices.AddSingleton<ICertificateStoreReader>(new CountingCertStoreReader([pki.GatewayServerCert]));
+            gwServices.AddSingleton<ITrustedRootProvider>(new InMemoryRootProvider([pki.RootCa]));
+            gwServices.AddSingleton<ICertificateRevocationChecker>(new GoodRevocationChecker());
+            gwServices.AddSingleton<GatewayHosting.IGatewayEventLogSink, NullGatewayEventLogSink>();
+
+            gwProvider = gwServices.BuildServiceProvider();
+            GatewayHosting.GatewayLifecycleController gwController = gwProvider.GetRequiredService<GatewayHosting.GatewayLifecycleController>();
+            await gwController.StartAsync(CancellationToken.None);
+
+            var switchableServerRevChecker = new SwitchableClientRevocationChecker();
+            string clDataRoot = Path.Combine(tempRoot, "cl-data");
+            string clConfigPath = Path.Combine(tempRoot, "cl.json");
+            var clConfig = new ClientConfig
+            {
+                SchemaVersion = 1,
+                Revision = 1,
+                InstanceId = clientInstance,
+                Management = new ManagementConfig(false, "127.0.0.1", clientMgmtPort, currentSid, currentSid),
+                Limits = new LimitsConfig(StopDrainSeconds: 1),
+                Logging = new LoggingConfig(),
+                Features = FeaturesConfig.DefaultP0,
+                LocalTrustAccepted = true,
+                Profiles =
+                [
+                    new ProfileConfig(
+                        "gw-1",
+                        "Gateway 1",
+                        "127.0.0.1",
+                        gwPort,
+                        TransportKind.TcpTls,
+                        "gateway.internal.example",
+                        new CertificateRef(CertificateStoreLocation.CurrentUser, pki.ClientAuthFingerprintSha256),
+                        new TrustConfig([pki.RootCaFingerprintSha256], RevocationModeSetting.Online))
+                ],
+                Mappings =
+                [
+                    new MappingConfig("sql-a", "SQL Echo", RouteEnvironment.Dev, "gw-1", "sql-a", "127.0.0.1", sqlLocalPort, Enabled: true)
+                ]
+            };
+            await File.WriteAllBytesAsync(clConfigPath, JsonSerializer.SerializeToUtf8Bytes<TunnelConfig>(clConfig, TunnelJsonOptions.Indented));
+
+            ClientPaths clPaths = CreatePortablePaths(clientInstance, clDataRoot, clConfigPath);
+            await using var clController = new ClientLifecycleController(
+                clPaths,
+                new ClientHostOptions
+                {
+                    EnableHttpManagement = false,
+                    CertificateStoreReaderOverride = new CountingCertStoreReader([pki.ClientAuthCert]),
+                    TrustedRootProviderOverride = new InMemoryRootProvider([pki.RootCa]),
+                    RevocationCheckerOverride = switchableServerRevChecker,
+                    ForwardingOptionsOverride = new ClientForwardingOptions
+                    {
+                        CredentialRevalidationInterval = TimeSpan.FromMilliseconds(50)
+                    }
+                });
+
+            await clController.StartAsync(CancellationToken.None);
+
+            // Establish live TCP->TLS->Gateway->Echo forwarding session and confirm traffic flows.
+            using var sqlClient = new TcpClient(AddressFamily.InterNetwork);
+            await sqlClient.ConnectAsync(IPAddress.Loopback, sqlLocalPort);
+            await using NetworkStream stream = sqlClient.GetStream();
+            byte[] ping = "PING"u8.ToArray();
+            await stream.WriteAsync(ping);
+            await stream.FlushAsync();
+
+            byte[] pong = new byte[4];
+            int total = 0;
+            while (total < 4)
+            {
+                int n = await stream.ReadAsync(pong.AsMemory(total, 4 - total));
+                Assert.True(n > 0);
+                total += n;
+            }
+            Assert.Equal("PING", System.Text.Encoding.ASCII.GetString(pong));
+
+            // Revoke gateway server certificate and confirm default ActiveServerCertificateValidator closes session.
+            switchableServerRevChecker.NextResult = new RevocationCheckResult(RevocationCheckOutcome.Revoked, "Server cert revoked.");
+
+            using var readTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            bool closed = false;
+            try
+            {
+                byte[] drainBuf = new byte[64];
+                int n = await stream.ReadAsync(drainBuf, readTimeoutCts.Token);
+                closed = n == 0;
+            }
+            catch (Exception ex) when (ex is IOException or SocketException)
+            {
+                closed = true;
+            }
+
+            Assert.True(closed, "Active forwarding session must terminate promptly once server certificate fails live revalidation.");
+
+            await clController.StopAsync(CancellationToken.None);
+            await gwController.StopAsync(CancellationToken.None);
+        }
+        finally
+        {
+            await echoCts.CancelAsync();
+            echoListener.Stop();
+            try
+            {
+                await echoTask;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            if (gwProvider is not null)
+            {
+                await gwProvider.DisposeAsync();
+            }
+
+            TryDeleteDir(tempRoot);
+        }
+    }
+
+    [Fact]
+    public async Task LivePutConfigOverHttp_ChangesManagementPortAndDisablesHttp_WithoutSelfCancellation_AndSupportsPipeExports()
+    {
+        string tempRoot = CreateTempDir();
+        try
+        {
+            string instanceId = $"cl-reload-{Guid.NewGuid():N}"[..24];
+            int mgmtPort1 = GetFreeLoopbackPort();
+            int mgmtPort2 = GetFreeLoopbackPort();
+            Assert.NotEqual(mgmtPort1, mgmtPort2);
+            int sqlLocalPort = GetFreeLoopbackPort();
+
+            ClientConfig initialConfig = CreateClientConfig(
+                instanceId,
+                mgmtPort1,
+                sqlLocalPort,
+                localTrustAccepted: true) with
+            {
+                Features = new FeaturesConfig(SupportBundle: true, AuditExport: true)
+            };
+
+            string configPath = Path.Combine(tempRoot, "seed.json");
+            await File.WriteAllBytesAsync(configPath, JsonSerializer.SerializeToUtf8Bytes<TunnelConfig>(initialConfig, TunnelJsonOptions.Indented));
+
+            ClientPaths paths = CreatePortablePaths(instanceId, tempRoot, configPath);
+            await using var controller = new ClientLifecycleController(paths);
+            await controller.StartAsync(CancellationToken.None);
+
+            // 1. Live PUT /api/v1/config over HTTP changing management port (must NOT self-cancel).
+            string origin1 = $"http://127.0.0.1:{mgmtPort1}";
+            using (var handler1 = new HttpClientHandler { UseDefaultCredentials = true })
+            using (var http1 = new HttpClient(handler1) { BaseAddress = new Uri(origin1) })
+            {
+                using HttpResponseMessage csrfResp = await http1.GetAsync("/api/v1/csrf");
+                Assert.Equal(HttpStatusCode.OK, csrfResp.StatusCode);
+                CsrfDto? csrf = await JsonSerializer.DeserializeAsync<CsrfDto>(
+                    await csrfResp.Content.ReadAsStreamAsync(),
+                    TunnelJsonOptions.Default);
+                Assert.NotNull(csrf);
+
+                ClientConfig movedPortConfig = initialConfig with
+                {
+                    Management = initialConfig.Management with { Port = mgmtPort2 }
+                };
+
+                using var putReq = new HttpRequestMessage(HttpMethod.Put, "/api/v1/config")
+                {
+                    Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes<TunnelConfig>(movedPortConfig, TunnelJsonOptions.Default))
+                };
+                putReq.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+                putReq.Headers.TryAddWithoutValidation("Origin", origin1);
+                putReq.Headers.TryAddWithoutValidation("X-CSRF-Token", csrf.Token);
+                putReq.Headers.TryAddWithoutValidation("If-Match", "\"1\"");
+
+                using HttpResponseMessage putResp = await http1.SendAsync(putReq);
+                Assert.Equal(HttpStatusCode.OK, putResp.StatusCode);
+            }
+
+            // Wait for background HTTP management transition to bind mgmtPort2.
+            string origin2 = $"http://127.0.0.1:{mgmtPort2}";
+            await WaitUntilAsync(async () =>
+            {
+                try
+                {
+                    using var handler2 = new HttpClientHandler { UseDefaultCredentials = true };
+                    using var http2 = new HttpClient(handler2) { BaseAddress = new Uri(origin2) };
+                    using HttpResponseMessage statusResp = await http2.GetAsync("/api/v1/status");
+                    if (statusResp.StatusCode == HttpStatusCode.OK)
+                    {
+                        StatusDto? dto = JsonSerializer.Deserialize<StatusDto>(
+                            await statusResp.Content.ReadAsStringAsync(),
+                            TunnelJsonOptions.Default);
+                        return dto is { Revision: 2 };
+                    }
+                }
+                catch (HttpRequestException)
+                {
+                }
+
+                return false;
+            }, TimeSpan.FromSeconds(10));
+
+            Assert.Equal(origin2, controller.ManagementHttpBaseUri);
+
+            // 2. Live PUT /api/v1/config over HTTP disabling HTTP management entirely (Enabled = false).
+            using (var handler2 = new HttpClientHandler { UseDefaultCredentials = true })
+            using (var http2 = new HttpClient(handler2) { BaseAddress = new Uri(origin2) })
+            {
+                using HttpResponseMessage csrfResp = await http2.GetAsync("/api/v1/csrf");
+                Assert.Equal(HttpStatusCode.OK, csrfResp.StatusCode);
+                CsrfDto? csrf = await JsonSerializer.DeserializeAsync<CsrfDto>(
+                    await csrfResp.Content.ReadAsStreamAsync(),
+                    TunnelJsonOptions.Default);
+                Assert.NotNull(csrf);
+
+                ClientConfig disabledHttpConfig = initialConfig with
+                {
+                    Revision = 2,
+                    Management = initialConfig.Management with { Enabled = false, Port = mgmtPort2 }
+                };
+
+                using var putReq = new HttpRequestMessage(HttpMethod.Put, "/api/v1/config")
+                {
+                    Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes<TunnelConfig>(disabledHttpConfig, TunnelJsonOptions.Default))
+                };
+                putReq.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+                putReq.Headers.TryAddWithoutValidation("Origin", origin2);
+                putReq.Headers.TryAddWithoutValidation("X-CSRF-Token", csrf.Token);
+                putReq.Headers.TryAddWithoutValidation("If-Match", "\"2\"");
+
+                using HttpResponseMessage putResp = await http2.SendAsync(putReq);
+                Assert.Equal(HttpStatusCode.OK, putResp.StatusCode);
+            }
+
+            await WaitUntilAsync(() => Task.FromResult(controller.ManagementHttpBaseUri is null), TimeSpan.FromSeconds(10));
+            await AssertTcpConnectRefusedAsync(IPAddress.Loopback, mgmtPort2);
+
+            // 3. Pipe remains operational with HTTP disabled, and both admin support/audit export succeed via PipeBinaryExportDispatcher.
+            string supportZip = Path.Combine(tempRoot, "support-pipe-only.zip");
+            string auditZip = Path.Combine(tempRoot, "audit-pipe-only.zip");
+
+            using var out1 = new StringWriter();
+            using var err1 = new StringWriter();
+            int supportExit = await Program.RunCliAsync(
+                ["--portable", "--instance", instanceId, "--data-root", tempRoot, "admin", "support", "export", supportZip],
+                out1,
+                err1,
+                TextReader.Null);
+            Assert.Equal((int)CliExitCode.Success, supportExit);
+            Assert.True(File.Exists(supportZip));
+            using (var zip = ZipFile.OpenRead(supportZip))
+            {
+                Assert.NotEmpty(zip.Entries);
+            }
+
+            using var out2 = new StringWriter();
+            using var err2 = new StringWriter();
+            int auditExit = await Program.RunCliAsync(
+                ["--portable", "--instance", instanceId, "--data-root", tempRoot, "admin", "audit", "export", auditZip],
+                out2,
+                err2,
+                TextReader.Null);
+            Assert.Equal((int)CliExitCode.Success, auditExit);
+            Assert.True(File.Exists(auditZip));
+            using (var zip = ZipFile.OpenRead(auditZip))
+            {
+                Assert.Contains(zip.Entries, e => e.Name == "manifest.json");
+            }
+
+            await controller.StopAsync(CancellationToken.None);
+        }
+        finally
+        {
+            TryDeleteDir(tempRoot);
+        }
+    }
+
+    private sealed class InMemoryRootProvider(IReadOnlyList<X509Certificate2> roots) : ITrustedRootProvider
+    {
+        public IReadOnlyList<X509Certificate2> ResolveTrustedRoots(IReadOnlyList<string> trustedRootFingerprintsSha256) =>
+            roots.Select(static r => X509CertificateLoader.LoadCertificate(r.RawData)).ToArray();
+    }
+
+    private sealed class GoodRevocationChecker : ICertificateRevocationChecker
+    {
+        public RevocationCheckResult CheckRevocation(
+            X509Certificate2 leafCertificate,
+            IReadOnlyList<X509Certificate2> chainCertificates,
+            TrustConfig trustConfig) =>
+            new(RevocationCheckOutcome.Good);
+    }
+
+    private sealed class SwitchableClientRevocationChecker : ICertificateRevocationChecker
+    {
+        public RevocationCheckResult NextResult { get; set; } = new(RevocationCheckOutcome.Good);
+
+        public RevocationCheckResult CheckRevocation(
+            X509Certificate2 leafCertificate,
+            IReadOnlyList<X509Certificate2> chainCertificates,
+            TrustConfig trustConfig) =>
+            NextResult;
+    }
+
+    private sealed class NullGatewayEventLogSink : GatewayHosting.IGatewayEventLogSink
+    {
+        public void WriteInformation(int eventId, string message) { }
+        public void WriteWarning(int eventId, string message) { }
+        public void WriteError(int eventId, string message) { }
+        public void WriteFatal(StartupFailureReport report) { }
+    }
+
+    private sealed class LoopbackRouteGatewayValidator : IConfigValidator
+    {
+        public ConfigValidationResult Validate(
+            TunnelConfig candidate,
+            TunnelRole expectedRole,
+            ConfigValidationContext? context = null) =>
+            ConfigValidationResult.Valid();
+
+        public ConfigValidationResult ValidateJson(
+            ReadOnlySpan<byte> utf8Json,
+            TunnelRole expectedRole,
+            out TunnelConfig? parsedConfig,
+            ConfigValidationContext? context = null)
+        {
+            parsedConfig = JsonSerializer.Deserialize<GatewayConfig>(utf8Json, TunnelJsonOptions.Default);
+            return ConfigValidationResult.Valid();
+        }
     }
 
     private sealed class CountingCertStoreReader(IReadOnlyList<X509Certificate2> certs) : ICertificateStoreReader

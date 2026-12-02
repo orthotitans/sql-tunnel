@@ -11,6 +11,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\SqlTunnel.Windows.Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\SqlTunnel.Core\SqlTunnel.Core.csproj" />
     <ProjectReference Include="..\SqlTunnel.Transport\SqlTunnel.Transport.csproj" />
     <ProjectReference Include="..\SqlTunnel.Management\SqlTunnel.Management.csproj" />

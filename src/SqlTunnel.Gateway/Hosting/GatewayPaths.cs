@@ -20,7 +20,7 @@ public static class GatewayCapabilities
         MarsQualified: false,
         Tray: false,
         SupportBundle: true,
-        OfflineUpgrade: false,
+        OfflineUpgrade: true,
         AuditExport: true,
         SecondaryGateway: false);
 }

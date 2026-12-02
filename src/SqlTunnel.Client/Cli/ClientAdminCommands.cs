@@ -661,46 +661,38 @@ public static class ClientAdminCommands
 
         string outputZipPath = Path.GetFullPath(args[2]);
 
-        // Verify service is reachable and feature/authorization checks pass first via status + config.
-        NamedPipeResponseDto statusResponse = await pipeClient.SendAsync(
-            new NamedPipeRequestDto(NamedPipeConstants.ProtocolVersion, OperationIds.GetStatus),
+        // Attempt bounded export over the protected named pipe first (supports management.enabled=false).
+        NamedPipeResponseDto pipeResponse = await pipeClient.SendAsync(
+            new NamedPipeRequestDto(NamedPipeConstants.ProtocolVersion, operationId),
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        if (statusResponse.Status != 200 || statusResponse.Body is null)
+        if (pipeResponse.Status == 200)
         {
-            return HandleProblemResponse(statusResponse, cli.JsonOutput, stdout, stderr);
+            if (!TryExtractPipeZipArchive(pipeResponse.Body, out byte[]? pipeZipBytes, out string? extractError) ||
+                pipeZipBytes is null)
+            {
+                WriteError(cli.JsonOutput, ErrorCode.InternalError, extractError ?? "Export response did not include archive payload.", pipeResponse.CorrelationId, stderr);
+                return (int)CliExitCode.InternalFailure;
+            }
+
+            return await WriteZipAndReportAsync(outputZipPath, pipeZipBytes, cli.JsonOutput, stdout, stderr, cancellationToken).ConfigureAwait(false);
         }
 
-        StatusDto? statusDto = statusResponse.Body.Value.Deserialize<StatusDto>(TunnelJsonOptions.Default);
-        if (statusDto is null)
+        TunnelProblem? pipeProblem = pipeResponse.Body?.Deserialize<TunnelProblem>(TunnelJsonOptions.Default);
+        if (!IsPipeBinarySizeLimitProblem(pipeResponse.Status, pipeProblem))
         {
-            WriteError(cli.JsonOutput, ErrorCode.InternalError, "Invalid status response from pipe.", statusResponse.CorrelationId, stderr);
-            return (int)CliExitCode.InternalFailure;
+            return HandleProblemResponse(pipeResponse, cli.JsonOutput, stdout, stderr);
         }
 
-        bool featureEnabled = operationId == OperationIds.ExportAudit
-            ? statusDto.Features.AuditExport
-            : statusDto.Features.SupportBundle;
-
-        if (!featureEnabled)
-        {
-            WriteError(
-                cli.JsonOutput,
-                ErrorCode.FeatureDisabled,
-                $"Feature '{(operationId == OperationIds.ExportAudit ? "auditExport" : "supportBundle")}' is disabled.",
-                statusResponse.CorrelationId,
-                stderr);
-            return (int)CliExitCode.Conflict;
-        }
-
+        // Archive exceeded the 1 MiB named-pipe envelope limit; fall back to local management HTTP only if enabled.
         (string bindAddress, int port, bool httpEnabled) = await ResolveManagementHttpEndpointAsync(pipeClient, paths, cancellationToken).ConfigureAwait(false);
         if (!httpEnabled)
         {
             WriteError(
                 cli.JsonOutput,
                 ErrorCode.InternalError,
-                "Large ZIP export requires local management HTTP endpoint to be enabled.",
-                null,
+                "Export archive exceeds the 1 MiB named-pipe limit and the local management HTTP endpoint is disabled.",
+                pipeResponse.CorrelationId,
                 stderr);
             return (int)CliExitCode.InternalFailure;
         }
@@ -771,6 +763,76 @@ public static class ClientAdminCommands
             WriteError(cli.JsonOutput, ErrorCode.InvalidRequest, ex.Message, null, stderr);
             return (int)CliExitCode.UsageOrValidation;
         }
+
+        return await WriteZipAndReportAsync(outputZipPath, zipBytes, cli.JsonOutput, stdout, stderr, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool IsPipeBinarySizeLimitProblem(int status, TunnelProblem? problem) =>
+        status == 500 &&
+        problem is { Code: ErrorCode.InternalError } &&
+        (problem.Detail.Contains("exceeds 1 MiB named-pipe response limit", StringComparison.OrdinalIgnoreCase) ||
+         problem.Detail.Contains("exceeded maximum pipe response size", StringComparison.OrdinalIgnoreCase));
+
+    private static bool TryExtractPipeZipArchive(
+        JsonElement? body,
+        out byte[]? zipBytes,
+        out string? errorMessage)
+    {
+        zipBytes = null;
+        errorMessage = null;
+
+        if (!body.HasValue || body.Value.ValueKind != JsonValueKind.Object)
+        {
+            errorMessage = "Export response did not include an archive envelope.";
+            return false;
+        }
+
+        if (!body.Value.TryGetProperty("archiveBase64", out JsonElement b64El) ||
+            b64El.ValueKind != JsonValueKind.String)
+        {
+            errorMessage = "Export response did not include archiveBase64 payload.";
+            return false;
+        }
+
+        string? rawBase64 = b64El.GetString();
+        if (string.IsNullOrEmpty(rawBase64))
+        {
+            errorMessage = "Export response archiveBase64 payload was empty.";
+            return false;
+        }
+
+        byte[] decoded;
+        try
+        {
+            decoded = Convert.FromBase64String(rawBase64);
+        }
+        catch (FormatException)
+        {
+            errorMessage = "Export response archive encoding was invalid.";
+            return false;
+        }
+
+        if (body.Value.TryGetProperty("byteLength", out JsonElement lenEl) &&
+            lenEl.ValueKind == JsonValueKind.Number &&
+            lenEl.TryGetInt32(out int declaredLength) &&
+            declaredLength != decoded.Length)
+        {
+            errorMessage = $"Export response byteLength ({declaredLength}) did not match decoded length ({decoded.Length}).";
+            return false;
+        }
+
+        zipBytes = decoded;
+        return true;
+    }
+
+    private static async Task<int> WriteZipAndReportAsync(
+        string outputZipPath,
+        byte[] zipBytes,
+        bool jsonOutput,
+        TextWriter stdout,
+        TextWriter stderr,
+        CancellationToken cancellationToken)
+    {
         try
         {
             string? dir = Path.GetDirectoryName(outputZipPath);
@@ -783,11 +845,11 @@ public static class ClientAdminCommands
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            WriteError(cli.JsonOutput, ErrorCode.AccessDenied, $"Failed writing ZIP export '{outputZipPath}': {ex.Message}", null, stderr);
+            WriteError(jsonOutput, ErrorCode.AccessDenied, $"Failed writing ZIP export '{outputZipPath}': {ex.Message}", null, stderr);
             return (int)CliExitCode.AccessDenied;
         }
 
-        if (cli.JsonOutput)
+        if (jsonOutput)
         {
             stdout.WriteLine(JsonSerializer.Serialize(new { path = outputZipPath, bytes = zipBytes.Length }, TunnelJsonOptions.Indented));
         }
