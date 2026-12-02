@@ -1,6 +1,6 @@
 # SQL Tunnel Gateway v2 — Independent 9-Domain & Post-Review Remediation Qualification Record
 
-- **Qualified Code Baseline Commit**: `c95b271` (`fix/v2-remediation`, remediating Phase 1 review of `master` @ `79013a35`; prior Wave 5 baseline `6914f02`)
+- **Qualified Code Baseline Commit**: `192bc1a` (`fix/v2-remediation`, `.NET` baseline `c95b271` + Web SPA modal sync `192bc1a`, remediating Phase 1 review of `master` @ `79013a35`; prior Wave 5 baseline `6914f02`)
 - **Pre-Remediation Audit Commit**: `6606aa0` (Wave 5); `79013a35` (Phase 1 Repository Review)
 - **Review Date**: 2026-12-01 (Prior Wave 5: 2026-11-24)
 - **Execution Environment**: `Windows win-x64` (`Microsoft Windows 10.0.26340`, 16 vCPU x64), `.NET SDK 10.0.404` (`.NET Runtime 10.0.15`), `Microsoft.Data.SqlClient 7.1.2`, `Node.js v24.19.0`, `React 19.1.0`, `TypeScript 5.8.3`, `Vitest 3.2.7`, `Playwright` (`Chromium`), `@fission-ai/openspec@2.1.1`
