@@ -234,7 +234,10 @@ export function RouteFormModal({
   const [draft, setDraft] = useState<DraftState>(() =>
     buildInitialDraft(config, mode, initialGatewayRoute, initialClientMapping),
   );
-  const [initialSnapshot, setInitialSnapshot] = useState<string>('');
+  const [initialSnapshot, setInitialSnapshot] = useState<string>(() =>
+    JSON.stringify(buildInitialDraft(config, mode, initialGatewayRoute, initialClientMapping)),
+  );
+  const [lastSyncKey, setLastSyncKey] = useState<string>('');
   const [touched, setTouched] = useState<Record<string, boolean>>({});
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -248,9 +251,35 @@ export function RouteFormModal({
   const protectedConfirmRef = useRef<HTMLInputElement | null>(null);
   const lastFocusedBeforeDiscardRef = useRef<HTMLElement | null>(null);
   const wasConfirmDiscardRef = useRef(false);
-  const wasOpenRef = useRef(false);
 
-  const isDirty = useMemo(() => JSON.stringify(draft) !== initialSnapshot, [draft, initialSnapshot]);
+  const targetItemId =
+    mode === 'edit'
+      ? config.role === 'gateway'
+        ? (initialGatewayRoute?.id ?? '')
+        : (initialClientMapping?.id ?? '')
+      : 'create';
+  const syncKey = open ? `${mode}:${config.role}:${targetItemId}` : '';
+
+  // Synchronize draft + baseline snapshot during render on modal open/target change so
+  // isDirty is guaranteed false before DOM commit and useFocusTrap Escape listeners attach.
+  if (syncKey !== lastSyncKey) {
+    setLastSyncKey(syncKey);
+    if (open) {
+      const next = buildInitialDraft(config, mode, initialGatewayRoute, initialClientMapping);
+      setDraft(next);
+      setInitialSnapshot(JSON.stringify(next));
+    }
+    setTouched((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    setSubmitAttempted(false);
+    setConfirmDiscard(false);
+    setNeedsProtectedTyping(false);
+    setTypedConfirmId('');
+  }
+
+  const isDirty = useMemo(
+    () => open && initialSnapshot.length > 0 && JSON.stringify(draft) !== initialSnapshot,
+    [open, draft, initialSnapshot],
+  );
   const clientErrors = useMemo(() => validateDraft(draft, config, mode), [draft, config, mode]);
   const hasErrors = Object.keys(clientErrors).length > 0;
 
@@ -290,32 +319,13 @@ export function RouteFormModal({
 
   useEffect(() => {
     if (!open) {
-      if (wasOpenRef.current) {
-        wasOpenRef.current = false;
-        setConfirmDiscard(false);
-        setNeedsProtectedTyping(false);
-        setTypedConfirmId('');
-        setTouched((prev) => (Object.keys(prev).length === 0 ? prev : {}));
-        setSubmitAttempted(false);
-      }
       wasConfirmDiscardRef.current = false;
       lastFocusedBeforeDiscardRef.current = null;
       return;
     }
-    wasOpenRef.current = true;
-    const next = buildInitialDraft(config, mode, initialGatewayRoute, initialClientMapping);
-    setDraft(next);
-    setInitialSnapshot(JSON.stringify(next));
-    setTouched({});
-    setSubmitAttempted(false);
-    setConfirmDiscard(false);
-    setNeedsProtectedTyping(false);
-    setTypedConfirmId('');
     wasConfirmDiscardRef.current = false;
     lastFocusedBeforeDiscardRef.current = null;
-    // Intentionally reset only when modal opens or target item changes; keep draft across config 412 refresh!
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, mode, initialGatewayRoute?.id, initialClientMapping?.id]);
+  }, [syncKey, open]);
 
   useEffect(() => {
     if (!open) {
