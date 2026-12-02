@@ -5,6 +5,15 @@ on:
     branches: [master, main]
   pull_request:
     branches: [master, main]
+  schedule:
+    - cron: "0 6 * * 0"
+  workflow_dispatch:
+    inputs:
+      run_full_perf:
+        description: "Run full-scale 1 GiB throughput and 10,000-cycle churn performance gates"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   windows-build-and-test:
@@ -31,6 +40,9 @@ jobs:
 
       - name: Restore .NET dependencies
         run: dotnet restore SqlTunnel.sln --locked-mode
+
+      - name: Verify formatting (.editorconfig)
+        run: dotnet format SqlTunnel.sln --verify-no-changes --no-restore
 
       - name: Build solution
         run: dotnet build SqlTunnel.sln --no-restore -c Release
@@ -87,3 +99,54 @@ jobs:
           [xml]$props = Get-Content Directory.Build.props -Raw
           $ver = ($props.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ } | Select-Object -First 1).Trim()
           ./scripts/verify/Verify-SqlTunnelRelease.ps1 -ReleaseDir "artifacts/release/$ver" -ReportOutPath artifacts/verify-report.json
+
+      - name: Upload verification and performance reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-qualification-reports
+          path: |
+            artifacts/verify-report.json
+            artifacts/perf-results.json
+          if-no-files-found: ignore
+
+  full-scale-performance:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_full_perf)
+    needs: windows-build-and-test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Restore and build Release
+        run: |
+          dotnet restore SqlTunnel.sln --locked-mode
+          dotnet build SqlTunnel.sln --no-restore -c Release
+
+      - name: Run full 1 GiB throughput & SQL streaming gates
+        shell: pwsh
+        env:
+          SQLTUNNEL_FULL_1GIB: "1"
+        run: |
+          dotnet test tests/SqlTunnel.Performance.Tests/SqlTunnel.Performance.Tests.csproj --no-build -c Release --filter "FullyQualifiedName~ThroughputComparison"
+          dotnet test tests/SqlTunnel.Sql.Tests/SqlTunnel.Sql.Tests.csproj --no-build -c Release --filter "FullyQualifiedName~Fwd06"
+
+      - name: Run full 10,000-cycle churn & leak gate
+        shell: pwsh
+        env:
+          SQLTUNNEL_FULL_CHURN: "1"
+        run: |
+          dotnet test tests/SqlTunnel.Performance.Tests/SqlTunnel.Performance.Tests.csproj --no-build -c Release --filter "FullyQualifiedName~ChurnLeakTests"
+
+      - name: Upload full-scale performance telemetry
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-perf-results
+          path: artifacts/perf-results.json
+          if-no-files-found: ignore

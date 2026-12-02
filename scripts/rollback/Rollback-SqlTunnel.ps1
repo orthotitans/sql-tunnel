@@ -115,6 +115,86 @@ function Resolve-ActiveValidationConfigPath {
     return $null
 }
 
+function Invoke-AtomicDirectorySwap {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$TargetDir,
+        [Parameter(Mandatory = $true)][string]$RequiredFileName,
+        [Parameter(Mandatory = $true)][string]$Stamp,
+        [scriptblock]$PreCommitHook
+    )
+
+    $targetNormalized = $TargetDir.TrimEnd('\', '/')
+    $parentDir = [System.IO.Path]::GetDirectoryName($targetNormalized)
+    if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+        $null = New-Item -ItemType Directory -Path $parentDir -Force
+    }
+
+    $uniqueSuffix = "$Stamp.$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $stagingDir = "$targetNormalized.restore-staging.$uniqueSuffix"
+    $oldDir = "$targetNormalized.pre-rollback.$uniqueSuffix"
+
+    $swappedOld = $false
+    $swappedNew = $false
+
+    try {
+        $null = New-Item -ItemType Directory -Path $stagingDir -Force
+        Copy-Item -Path (Join-Path $SourceDir '*') -Destination $stagingDir -Recurse -Force
+        if (-not (Test-Path -LiteralPath (Join-Path $stagingDir $RequiredFileName))) {
+            throw "Staged rollback executable missing: $RequiredFileName"
+        }
+
+        if (Test-Path -LiteralPath $targetNormalized) {
+            [System.IO.Directory]::Move($targetNormalized, $oldDir)
+            $swappedOld = $true
+        }
+
+        if ($PreCommitHook) {
+            & $PreCommitHook $stagingDir $targetNormalized $oldDir
+        }
+
+        [System.IO.Directory]::Move($stagingDir, $targetNormalized)
+        $swappedNew = $true
+
+        if (-not (Test-Path -LiteralPath (Join-Path $targetNormalized $RequiredFileName))) {
+            throw "Restored target executable missing: $RequiredFileName"
+        }
+    }
+    catch {
+        $swapErr = $_.Exception.Message
+        if ($swappedOld -and (Test-Path -LiteralPath $oldDir)) {
+            try {
+                if ($swappedNew -and (Test-Path -LiteralPath $targetNormalized)) {
+                    $failedDir = "$targetNormalized.failed.$uniqueSuffix"
+                    [System.IO.Directory]::Move($targetNormalized, $failedDir)
+                    Remove-Item -LiteralPath $failedDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                if (-not (Test-Path -LiteralPath $targetNormalized)) {
+                    [System.IO.Directory]::Move($oldDir, $targetNormalized)
+                }
+            }
+            catch {
+                throw "CRITICAL: Rollback binary swap failed ($swapErr) and failed to restore '$oldDir' back to '$targetNormalized': $($_.Exception.Message)"
+            }
+        }
+        throw "Rollback binary swap error: $swapErr"
+    }
+    finally {
+        if (Test-Path -LiteralPath $stagingDir) {
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($swappedOld -and (Test-Path -LiteralPath $oldDir)) {
+        try {
+            Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction Stop
+        }
+        catch {
+            Write-Warning "Rolled-back directory is live, but could not remove superseded directory '$oldDir': $($_.Exception.Message)"
+        }
+    }
+}
+
 function Set-RestrictedDataAndInstallAcls {
     $rx = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
     $modify = [System.Security.AccessControl.FileSystemRights]::Modify
@@ -239,15 +319,10 @@ if ($svc -and $svc.Status -ne 'Stopped') {
     }
 }
 
-# 2. Restore binaries
-if ($PSCmdlet.ShouldProcess($InstallRoot, "Restore binaries from $BackupBinDir")) {
-    if (Test-Path -LiteralPath $InstallRoot) {
-        Get-ChildItem -LiteralPath $InstallRoot -Force | Remove-Item -Recurse -Force
-    }
-    else {
-        $null = New-Item -ItemType Directory -Path $InstallRoot -Force
-    }
-    Copy-Item -Path (Join-Path $BackupBinDir '*') -Destination $InstallRoot -Recurse -Force
+# 2. Restore binaries via non-destructive atomic sibling swap
+$rbStamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+if ($PSCmdlet.ShouldProcess($InstallRoot, "Stage and atomically restore binaries from $BackupBinDir")) {
+    Invoke-AtomicDirectorySwap -SourceDir $BackupBinDir -TargetDir $InstallRoot -RequiredFileName $ExeName -Stamp $rbStamp
 }
 
 # 3. Restore compatible configuration (preserving logs and audit trail)
