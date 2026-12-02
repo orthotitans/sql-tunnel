@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiProblemError, SqlTunnelApiClient } from '../../api/client';
 import type {
   CertificateSummary,
@@ -9,6 +9,7 @@ import type {
   Status,
 } from '../../api/generated';
 import { ConfirmModal, ErrorBanner, StatusBadge } from '../../shared';
+import { formatSsmsEndpoint } from '../routes/connectionStrings';
 import {
   createDefaultClientConfig,
   createDefaultGatewayConfig,
@@ -19,6 +20,13 @@ import {
   type FieldErrorMap,
   type WizardStepIndex,
 } from './wizardSchema';
+
+function formatHostPort(host: string, port: number): string {
+  const trimmed = host.trim();
+  const bare = trimmed.replace(/^\[|\]$/g, '');
+  const hostLiteral = bare.includes(':') ? `[${bare}]` : trimmed;
+  return `${hostLiteral}:${port}`;
+}
 
 export interface SetupWizardViewProps {
   role: 'gateway' | 'client';
@@ -37,6 +45,7 @@ export function SetupWizardView({
 }: SetupWizardViewProps) {
   const client = useMemo(() => providedClient ?? new SqlTunnelApiClient(), [providedClient]);
   const canMutate = status ? status.canMutate : true;
+  const statusRevision = status?.revision ?? null;
   const steps = useMemo(() => getWizardSteps(role), [role]);
 
   const [step, setStep] = useState<WizardStepIndex>(0);
@@ -45,6 +54,7 @@ export function SetupWizardView({
       ? createDefaultGatewayConfig(status?.features)
       : createDefaultClientConfig(status?.features),
   );
+  const [numericText, setNumericText] = useState<Record<string, string>>({});
   const [etag, setEtag] = useState<string>('"1"');
   const [certificates, setCertificates] = useState<readonly CertificateSummary[]>([]);
   const [loadingInit, setLoadingInit] = useState<boolean>(true);
@@ -66,6 +76,27 @@ export function SetupWizardView({
   const [submitError, setSubmitError] = useState<unknown>(null);
   const [appliedConfig, setAppliedConfig] = useState<Config | null>(null);
   const [cancelModalOpen, setCancelModalOpen] = useState<boolean>(false);
+
+  const statusFeaturesRef = useRef(status?.features);
+  statusFeaturesRef.current = status?.features;
+  const dirtyRef = useRef<boolean>(false);
+  const appliedConfigRef = useRef<Config | null>(null);
+  const initializedRef = useRef<{
+    client: SqlTunnelApiClient;
+    role: 'gateway' | 'client';
+    canMutate: boolean;
+    revision: number | null;
+  } | null>(null);
+
+  const setDirtyFlag = useCallback((next: boolean) => {
+    dirtyRef.current = next;
+    setDirty(next);
+  }, []);
+
+  const setAppliedState = useCallback((next: Config | null) => {
+    appliedConfigRef.current = next;
+    setAppliedConfig(next);
+  }, []);
 
   const syncTextBuffersFromConfig = useCallback((cfg: Config) => {
     if (cfg.role === 'gateway') {
@@ -112,7 +143,12 @@ export function SetupWizardView({
         const certs = await certPromise;
         if (signal?.aborted) return;
 
+        const fallbackFeatures = statusFeaturesRef.current;
         setCertificates(certs);
+        setNumericText({});
+        setFieldErrors({});
+        setValidationResult(null);
+        setSubmitError(null);
 
         if (loadedConfig && loadedConfig.role === role) {
           const normalized =
@@ -122,22 +158,22 @@ export function SetupWizardView({
                   routes:
                     loadedConfig.routes.length > 0
                       ? loadedConfig.routes
-                      : createDefaultGatewayConfig(status?.features).routes,
+                      : createDefaultGatewayConfig(fallbackFeatures).routes,
                   identities:
                     loadedConfig.identities.length > 0
                       ? loadedConfig.identities
-                      : createDefaultGatewayConfig(status?.features).identities,
+                      : createDefaultGatewayConfig(fallbackFeatures).identities,
                 }
               : {
                   ...loadedConfig,
                   profiles:
                     loadedConfig.profiles.length > 0
                       ? loadedConfig.profiles
-                      : createDefaultClientConfig(status?.features).profiles,
+                      : createDefaultClientConfig(fallbackFeatures).profiles,
                   mappings:
                     loadedConfig.mappings.length > 0
                       ? loadedConfig.mappings
-                      : createDefaultClientConfig(status?.features).mappings,
+                      : createDefaultClientConfig(fallbackFeatures).mappings,
                 };
           setDraft(normalized);
           setEtag(loadedEtag);
@@ -145,13 +181,19 @@ export function SetupWizardView({
         } else {
           const fallback =
             role === 'gateway'
-              ? createDefaultGatewayConfig(status?.features)
-              : createDefaultClientConfig(status?.features);
+              ? createDefaultGatewayConfig(fallbackFeatures)
+              : createDefaultClientConfig(fallbackFeatures);
           setDraft(fallback);
           setEtag('"1"');
           syncTextBuffersFromConfig(fallback);
         }
-        setDirty(false);
+        initializedRef.current = {
+          client,
+          role,
+          canMutate,
+          revision: statusRevision,
+        };
+        setDirtyFlag(false);
       } catch (err) {
         if (!signal?.aborted) {
           setInitError(err);
@@ -162,24 +204,75 @@ export function SetupWizardView({
         }
       }
     },
-    [canMutate, client, role, status?.features, syncTextBuffersFromConfig],
+    [canMutate, client, role, setDirtyFlag, statusRevision, syncTextBuffersFromConfig],
   );
 
   useEffect(() => {
+    if (appliedConfigRef.current !== null || dirtyRef.current) {
+      return undefined;
+    }
+    const prevInit = initializedRef.current;
+    if (
+      prevInit &&
+      prevInit.client === client &&
+      prevInit.role === role &&
+      prevInit.canMutate === canMutate &&
+      prevInit.revision === statusRevision
+    ) {
+      return undefined;
+    }
     const controller = new AbortController();
     void loadInitialState(controller.signal);
     return () => controller.abort();
-  }, [loadInitialState]);
+  }, [canMutate, client, loadInitialState, role, statusRevision]);
 
-  const updateDraft = useCallback((updater: (prev: Config) => Config) => {
-    setDraft((prev) => updater(prev));
-    setDirty(true);
-    setValidationResult(null);
-    setSubmitError(null);
+  const clearFieldError = useCallback((fieldKey: string) => {
+    setFieldErrors((prev) => {
+      if (!(fieldKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[fieldKey];
+      return next;
+    });
   }, []);
 
+  const updateDraft = useCallback(
+    (updater: (prev: Config) => Config) => {
+      setDraft((prev) => updater(prev));
+      setDirtyFlag(true);
+      setValidationResult(null);
+      setSubmitError(null);
+    },
+    [setDirtyFlag],
+  );
+
+  const handleNumericFieldChange = useCallback(
+    (fieldKey: string, rawVal: string, applyParsed: (parsed: number) => void) => {
+      setNumericText((prev) => ({ ...prev, [fieldKey]: rawVal }));
+      clearFieldError(fieldKey);
+      setDirtyFlag(true);
+      setValidationResult(null);
+      setSubmitError(null);
+      const trimmed = rawVal.trim();
+      if (trimmed === '' || !/^-?\d+$/.test(trimmed)) {
+        return;
+      }
+      const parsed = Number.parseInt(trimmed, 10);
+      if (!Number.isNaN(parsed)) {
+        applyParsed(parsed);
+      }
+    },
+    [clearFieldError, setDirtyFlag],
+  );
+
+  const handleRetryInit = () => {
+    initializedRef.current = null;
+    setDirtyFlag(false);
+    setAppliedState(null);
+    void loadInitialState();
+  };
+
   const handleNext = () => {
-    const errors = validateWizardStep(step, draft, { gatewaySecurityReviewed });
+    const errors = validateWizardStep(step, draft, { gatewaySecurityReviewed, numericText });
     setFieldErrors(errors);
     if (Object.keys(errors).length > 0) {
       return;
@@ -202,8 +295,10 @@ export function SetupWizardView({
 
   const handleConfirmDiscard = () => {
     setCancelModalOpen(false);
-    setDirty(false);
-    setAppliedConfig(null);
+    setNumericText({});
+    setFieldErrors({});
+    setDirtyFlag(false);
+    setAppliedState(null);
     onNavigate?.('overview');
   };
 
@@ -218,7 +313,10 @@ export function SetupWizardView({
     setSubmitError(null);
     const allErrors: FieldErrorMap = {};
     for (const idx of [0, 1, 2, 3, 4] as WizardStepIndex[]) {
-      Object.assign(allErrors, validateWizardStep(idx, draft, { gatewaySecurityReviewed }));
+      Object.assign(
+        allErrors,
+        validateWizardStep(idx, draft, { gatewaySecurityReviewed, numericText }),
+      );
     }
     setFieldErrors(allErrors);
     if (Object.keys(allErrors).length > 0) {
@@ -260,12 +358,13 @@ export function SetupWizardView({
       const { config: saved, etag: nextEtag } = await client.putConfig(candidate, etag, {
         confirmProduction: requiresProdConfirm ? confirmProduction : undefined,
       });
-      setAppliedConfig(saved);
+      setAppliedState(saved);
       setDraft(saved);
+      setNumericText({});
       if (nextEtag) {
         setEtag(nextEtag);
       }
-      setDirty(false);
+      setDirtyFlag(false);
       onCompleted?.(saved);
     } catch (err) {
       setSubmitError(err);
@@ -302,6 +401,14 @@ export function SetupWizardView({
       submitError.problem.code === 'REVISION_MISMATCH' ||
       submitError.problem.code === 'CONFLICT');
 
+  const getErrorProps = (fieldKey: string, errorId: string) => {
+    const hasError = Boolean(fieldErrors[fieldKey]);
+    return {
+      'aria-invalid': hasError,
+      'aria-describedby': hasError ? errorId : undefined,
+    } as const;
+  };
+
   return (
     <section aria-label="Setup Wizard" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
       <div className="panel">
@@ -323,25 +430,23 @@ export function SetupWizardView({
           </div>
         </div>
 
-        <nav aria-label="Setup steps">
-          <ol className="wizard-steps">
-            {steps.map((s) => {
-              const isActive = step === s.index;
-              const isDone = appliedConfig !== null || step > s.index;
-              return (
-                <li
-                  key={s.index}
-                  className={`wizard-step ${isDone && !isActive ? 'wizard-step--complete' : ''}`.trim()}
-                  aria-current={isActive ? 'step' : undefined}
-                >
-                  <span className="tabular">{s.index + 1}.</span>
-                  <span>{s.shortTitle}</span>
-                  {isDone && !isActive && <span className="sr-only">(completed)</span>}
-                </li>
-              );
-            })}
-          </ol>
-        </nav>
+        <ol className="wizard-steps" aria-label="Setup progress">
+          {steps.map((s) => {
+            const isActive = step === s.index;
+            const isDone = appliedConfig !== null || step > s.index;
+            return (
+              <li
+                key={s.index}
+                className={`wizard-step ${isDone && !isActive ? 'wizard-step--complete' : ''}`.trim()}
+                aria-current={isActive ? 'step' : undefined}
+              >
+                <span className="tabular">{s.index + 1}.</span>
+                <span>{s.shortTitle}</span>
+                {isDone && !isActive && <span className="sr-only">(completed)</span>}
+              </li>
+            );
+          })}
+        </ol>
       </div>
 
       {!canMutate && (
@@ -359,7 +464,7 @@ export function SetupWizardView({
       )}
 
       {initError !== null && (
-        <ErrorBanner error={initError} onRetry={() => void loadInitialState()} />
+        <ErrorBanner error={initError} onRetry={handleRetryInit} />
       )}
 
       {loadingInit ? (
@@ -388,7 +493,7 @@ export function SetupWizardView({
               <ul style={{ margin: 0, paddingLeft: '1.25rem' }}>
                 {appliedConfig.mappings.map((m) => (
                   <li key={m.id} className="mono" style={{ fontSize: 'var(--text-sm)' }}>
-                    {m.label}: tcp:{m.bindAddress},{m.localPort}
+                    {m.label}: {formatSsmsEndpoint(m.bindAddress, m.localPort)}
                   </li>
                 ))}
               </ul>
@@ -433,13 +538,16 @@ export function SetupWizardView({
                   id="wizard-instance-id"
                   className="input mono"
                   value={draft.instanceId}
-                  aria-invalid={Boolean(fieldErrors.instanceId)}
-                  onChange={(e) =>
-                    updateDraft((prev) => ({ ...prev, instanceId: e.target.value }))
-                  }
+                  {...getErrorProps('instanceId', 'wizard-instance-id-error')}
+                  onChange={(e) => {
+                    clearFieldError('instanceId');
+                    updateDraft((prev) => ({ ...prev, instanceId: e.target.value }));
+                  }}
                 />
                 {fieldErrors.instanceId && (
-                  <span className="field__error">{fieldErrors.instanceId}</span>
+                  <span id="wizard-instance-id-error" className="field__error">
+                    {fieldErrors.instanceId}
+                  </span>
                 )}
               </div>
 
@@ -477,20 +585,24 @@ export function SetupWizardView({
                   min={1}
                   max={65535}
                   className="input mono"
-                  value={draft.management.port}
-                  aria-invalid={Boolean(fieldErrors['management.port'])}
+                  value={numericText['management.port'] ?? String(draft.management.port)}
+                  {...getErrorProps('management.port', 'wizard-mgmt-port-error')}
                   onChange={(e) =>
-                    updateDraft((prev) => ({
-                      ...prev,
-                      management: {
-                        ...prev.management,
-                        port: Number(e.target.value),
-                      },
-                    }))
+                    handleNumericFieldChange('management.port', e.target.value, (port) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        management: {
+                          ...prev.management,
+                          port,
+                        },
+                      })),
+                    )
                   }
                 />
                 {fieldErrors['management.port'] && (
-                  <span className="field__error">{fieldErrors['management.port']}</span>
+                  <span id="wizard-mgmt-port-error" className="field__error">
+                    {fieldErrors['management.port']}
+                  </span>
                 )}
               </div>
 
@@ -502,16 +614,19 @@ export function SetupWizardView({
                   id="wizard-admin-group"
                   className="input"
                   value={draft.management.adminGroup}
-                  aria-invalid={Boolean(fieldErrors['management.adminGroup'])}
-                  onChange={(e) =>
+                  {...getErrorProps('management.adminGroup', 'wizard-admin-group-error')}
+                  onChange={(e) => {
+                    clearFieldError('management.adminGroup');
                     updateDraft((prev) => ({
                       ...prev,
                       management: { ...prev.management, adminGroup: e.target.value },
-                    }))
-                  }
+                    }));
+                  }}
                 />
                 {fieldErrors['management.adminGroup'] && (
-                  <span className="field__error">{fieldErrors['management.adminGroup']}</span>
+                  <span id="wizard-admin-group-error" className="field__error">
+                    {fieldErrors['management.adminGroup']}
+                  </span>
                 )}
               </div>
 
@@ -523,16 +638,19 @@ export function SetupWizardView({
                   id="wizard-operator-group"
                   className="input"
                   value={draft.management.operatorGroup}
-                  aria-invalid={Boolean(fieldErrors['management.operatorGroup'])}
-                  onChange={(e) =>
+                  {...getErrorProps('management.operatorGroup', 'wizard-operator-group-error')}
+                  onChange={(e) => {
+                    clearFieldError('management.operatorGroup');
                     updateDraft((prev) => ({
                       ...prev,
                       management: { ...prev.management, operatorGroup: e.target.value },
-                    }))
-                  }
+                    }));
+                  }}
                 />
                 {fieldErrors['management.operatorGroup'] && (
-                  <span className="field__error">{fieldErrors['management.operatorGroup']}</span>
+                  <span id="wizard-operator-group-error" className="field__error">
+                    {fieldErrors['management.operatorGroup']}
+                  </span>
                 )}
               </div>
             </div>
@@ -549,11 +667,11 @@ export function SetupWizardView({
                     <table className="data-table">
                       <thead>
                         <tr>
-                          <th>Subject</th>
-                          <th>Store</th>
-                          <th>Fingerprint</th>
-                          <th>Eligibility</th>
-                          <th>Select</th>
+                          <th scope="col">Subject</th>
+                          <th scope="col">Store</th>
+                          <th scope="col">Fingerprint</th>
+                          <th scope="col">Eligibility</th>
+                          <th scope="col">Select</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -665,9 +783,10 @@ export function SetupWizardView({
                     className="input mono"
                     placeholder="64-character hex SHA-256 fingerprint"
                     value={currentCertificate?.fingerprintSha256 ?? ''}
-                    aria-invalid={Boolean(fieldErrors['certificate.fingerprintSha256'])}
+                    {...getErrorProps('certificate.fingerprintSha256', 'wizard-cert-fp-error')}
                     onChange={(e) => {
                       const fp = e.target.value;
+                      clearFieldError('certificate.fingerprintSha256');
                       updateDraft((prev) => {
                         if (prev.role === 'gateway') {
                           return {
@@ -690,7 +809,7 @@ export function SetupWizardView({
                     }}
                   />
                   {fieldErrors['certificate.fingerprintSha256'] && (
-                    <span className="field__error">
+                    <span id="wizard-cert-fp-error" className="field__error">
                       {fieldErrors['certificate.fingerprintSha256']}
                     </span>
                   )}
@@ -706,10 +825,11 @@ export function SetupWizardView({
                     rows={3}
                     placeholder="One or more 64-character hex fingerprints (comma or newline separated)"
                     value={trustedRootsText}
-                    aria-invalid={Boolean(fieldErrors['trust.trustedRootFingerprints'])}
+                    {...getErrorProps('trust.trustedRootFingerprints', 'wizard-trusted-roots-error')}
                     onChange={(e) => {
                       const text = e.target.value;
                       setTrustedRootsText(text);
+                      clearFieldError('trust.trustedRootFingerprints');
                       const roots = parseCsvOrLines(text);
                       updateDraft((prev) => {
                         if (prev.role === 'gateway') {
@@ -733,7 +853,7 @@ export function SetupWizardView({
                     }}
                   />
                   {fieldErrors['trust.trustedRootFingerprints'] && (
-                    <span className="field__error">
+                    <span id="wizard-trusted-roots-error" className="field__error">
                       {fieldErrors['trust.trustedRootFingerprints']}
                     </span>
                   )}
@@ -767,17 +887,20 @@ export function SetupWizardView({
                   id="wizard-gw-bind"
                   className="input mono"
                   value={(draft as GatewayConfig).listener.bindAddress}
-                  aria-invalid={Boolean(fieldErrors['listener.bindAddress'])}
-                  onChange={(e) =>
+                  {...getErrorProps('listener.bindAddress', 'wizard-gw-bind-error')}
+                  onChange={(e) => {
+                    clearFieldError('listener.bindAddress');
                     updateDraft((prev) =>
                       prev.role === 'gateway'
                         ? { ...prev, listener: { ...prev.listener, bindAddress: e.target.value } }
                         : prev,
-                    )
-                  }
+                    );
+                  }}
                 />
                 {fieldErrors['listener.bindAddress'] && (
-                  <span className="field__error">{fieldErrors['listener.bindAddress']}</span>
+                  <span id="wizard-gw-bind-error" className="field__error">
+                    {fieldErrors['listener.bindAddress']}
+                  </span>
                 )}
               </div>
 
@@ -791,18 +914,22 @@ export function SetupWizardView({
                   min={1}
                   max={65535}
                   className="input mono"
-                  value={draft.listener.port}
-                  aria-invalid={Boolean(fieldErrors['listener.port'])}
+                  value={numericText['listener.port'] ?? String(draft.listener.port)}
+                  {...getErrorProps('listener.port', 'wizard-gw-port-error')}
                   onChange={(e) =>
-                    updateDraft((prev) =>
-                      prev.role === 'gateway'
-                        ? { ...prev, listener: { ...prev.listener, port: Number(e.target.value) } }
-                        : prev,
+                    handleNumericFieldChange('listener.port', e.target.value, (port) =>
+                      updateDraft((prev) =>
+                        prev.role === 'gateway'
+                          ? { ...prev, listener: { ...prev.listener, port } }
+                          : prev,
+                      ),
                     )
                   }
                 />
                 {fieldErrors['listener.port'] && (
-                  <span className="field__error">{fieldErrors['listener.port']}</span>
+                  <span id="wizard-gw-port-error" className="field__error">
+                    {fieldErrors['listener.port']}
+                  </span>
                 )}
               </div>
 
@@ -843,9 +970,10 @@ export function SetupWizardView({
                   id="wizard-gw-cidrs"
                   className="input mono"
                   value={sourceCidrsText}
-                  aria-invalid={Boolean(fieldErrors['listener.allowedSourceCidrs'])}
+                  {...getErrorProps('listener.allowedSourceCidrs', 'wizard-gw-cidrs-error')}
                   onChange={(e) => {
                     setSourceCidrsText(e.target.value);
+                    clearFieldError('listener.allowedSourceCidrs');
                     const cidrs = parseCsvOrLines(e.target.value);
                     updateDraft((prev) =>
                       prev.role === 'gateway'
@@ -855,7 +983,9 @@ export function SetupWizardView({
                   }}
                 />
                 {fieldErrors['listener.allowedSourceCidrs'] && (
-                  <span className="field__error">{fieldErrors['listener.allowedSourceCidrs']}</span>
+                  <span id="wizard-gw-cidrs-error" className="field__error">
+                    {fieldErrors['listener.allowedSourceCidrs']}
+                  </span>
                 )}
               </div>
 
@@ -869,18 +999,23 @@ export function SetupWizardView({
                   min={60}
                   max={3600}
                   className="input mono"
-                  value={draft.probeIntervalSeconds}
-                  aria-invalid={Boolean(fieldErrors.probeIntervalSeconds)}
+                  value={numericText.probeIntervalSeconds ?? String(draft.probeIntervalSeconds)}
+                  {...getErrorProps('probeIntervalSeconds', 'wizard-gw-probe-interval-error')}
                   onChange={(e) =>
-                    updateDraft((prev) =>
-                      prev.role === 'gateway'
-                        ? { ...prev, probeIntervalSeconds: Number(e.target.value) }
-                        : prev,
+                    handleNumericFieldChange(
+                      'probeIntervalSeconds',
+                      e.target.value,
+                      (probeIntervalSeconds) =>
+                        updateDraft((prev) =>
+                          prev.role === 'gateway' ? { ...prev, probeIntervalSeconds } : prev,
+                        ),
                     )
                   }
                 />
                 {fieldErrors.probeIntervalSeconds && (
-                  <span className="field__error">{fieldErrors.probeIntervalSeconds}</span>
+                  <span id="wizard-gw-probe-interval-error" className="field__error">
+                    {fieldErrors.probeIntervalSeconds}
+                  </span>
                 )}
               </div>
             </div>
@@ -896,9 +1031,10 @@ export function SetupWizardView({
                   id="wizard-profile-id"
                   className="input mono"
                   value={draft.profiles[0]?.id ?? ''}
-                  aria-invalid={Boolean(fieldErrors['profile.id'])}
+                  {...getErrorProps('profile.id', 'wizard-profile-id-error')}
                   onChange={(e) => {
                     const id = e.target.value;
+                    clearFieldError('profile.id');
                     updateDraft((prev) => {
                       if (prev.role !== 'client') return prev;
                       const first = prev.profiles[0]!;
@@ -914,7 +1050,9 @@ export function SetupWizardView({
                   }}
                 />
                 {fieldErrors['profile.id'] && (
-                  <span className="field__error">{fieldErrors['profile.id']}</span>
+                  <span id="wizard-profile-id-error" className="field__error">
+                    {fieldErrors['profile.id']}
+                  </span>
                 )}
               </div>
 
@@ -926,8 +1064,9 @@ export function SetupWizardView({
                   id="wizard-profile-label"
                   className="input"
                   value={draft.profiles[0]?.label ?? ''}
-                  aria-invalid={Boolean(fieldErrors['profile.label'])}
-                  onChange={(e) =>
+                  {...getErrorProps('profile.label', 'wizard-profile-label-error')}
+                  onChange={(e) => {
+                    clearFieldError('profile.label');
                     updateDraft((prev) => {
                       if (prev.role !== 'client') return prev;
                       const first = prev.profiles[0]!;
@@ -935,11 +1074,13 @@ export function SetupWizardView({
                         ...prev,
                         profiles: [{ ...first, label: e.target.value }, ...prev.profiles.slice(1)],
                       };
-                    })
-                  }
+                    });
+                  }}
                 />
                 {fieldErrors['profile.label'] && (
-                  <span className="field__error">{fieldErrors['profile.label']}</span>
+                  <span id="wizard-profile-label-error" className="field__error">
+                    {fieldErrors['profile.label']}
+                  </span>
                 )}
               </div>
 
@@ -951,8 +1092,9 @@ export function SetupWizardView({
                   id="wizard-profile-host"
                   className="input mono"
                   value={draft.profiles[0]?.host ?? ''}
-                  aria-invalid={Boolean(fieldErrors['profile.host'])}
-                  onChange={(e) =>
+                  {...getErrorProps('profile.host', 'wizard-profile-host-error')}
+                  onChange={(e) => {
+                    clearFieldError('profile.host');
                     updateDraft((prev) => {
                       if (prev.role !== 'client') return prev;
                       const first = prev.profiles[0]!;
@@ -960,11 +1102,13 @@ export function SetupWizardView({
                         ...prev,
                         profiles: [{ ...first, host: e.target.value }, ...prev.profiles.slice(1)],
                       };
-                    })
-                  }
+                    });
+                  }}
                 />
                 {fieldErrors['profile.host'] && (
-                  <span className="field__error">{fieldErrors['profile.host']}</span>
+                  <span id="wizard-profile-host-error" className="field__error">
+                    {fieldErrors['profile.host']}
+                  </span>
                 )}
               </div>
 
@@ -978,24 +1122,28 @@ export function SetupWizardView({
                   min={1}
                   max={65535}
                   className="input mono"
-                  value={draft.profiles[0]?.port ?? 7443}
-                  aria-invalid={Boolean(fieldErrors['profile.port'])}
+                  value={numericText['profile.port'] ?? String(draft.profiles[0]?.port ?? 7443)}
+                  {...getErrorProps('profile.port', 'wizard-profile-port-error')}
                   onChange={(e) =>
-                    updateDraft((prev) => {
-                      if (prev.role !== 'client') return prev;
-                      const first = prev.profiles[0]!;
-                      return {
-                        ...prev,
-                        profiles: [
-                          { ...first, port: Number(e.target.value) },
-                          ...prev.profiles.slice(1),
-                        ],
-                      };
-                    })
+                    handleNumericFieldChange('profile.port', e.target.value, (port) =>
+                      updateDraft((prev) => {
+                        if (prev.role !== 'client') return prev;
+                        const first = prev.profiles[0]!;
+                        return {
+                          ...prev,
+                          profiles: [
+                            { ...first, port },
+                            ...prev.profiles.slice(1),
+                          ],
+                        };
+                      }),
+                    )
                   }
                 />
                 {fieldErrors['profile.port'] && (
-                  <span className="field__error">{fieldErrors['profile.port']}</span>
+                  <span id="wizard-profile-port-error" className="field__error">
+                    {fieldErrors['profile.port']}
+                  </span>
                 )}
               </div>
 
@@ -1007,8 +1155,9 @@ export function SetupWizardView({
                   id="wizard-profile-sni"
                   className="input mono"
                   value={draft.profiles[0]?.expectedServerName ?? ''}
-                  aria-invalid={Boolean(fieldErrors['profile.expectedServerName'])}
-                  onChange={(e) =>
+                  {...getErrorProps('profile.expectedServerName', 'wizard-profile-sni-error')}
+                  onChange={(e) => {
+                    clearFieldError('profile.expectedServerName');
                     updateDraft((prev) => {
                       if (prev.role !== 'client') return prev;
                       const first = prev.profiles[0]!;
@@ -1019,11 +1168,13 @@ export function SetupWizardView({
                           ...prev.profiles.slice(1),
                         ],
                       };
-                    })
-                  }
+                    });
+                  }}
                 />
                 {fieldErrors['profile.expectedServerName'] && (
-                  <span className="field__error">{fieldErrors['profile.expectedServerName']}</span>
+                  <span id="wizard-profile-sni-error" className="field__error">
+                    {fieldErrors['profile.expectedServerName']}
+                  </span>
                 )}
               </div>
 
@@ -1069,9 +1220,10 @@ export function SetupWizardView({
                     id="wizard-route-id"
                     className="input mono"
                     value={draft.routes[0]?.id ?? ''}
-                    aria-invalid={Boolean(fieldErrors['route.id'])}
+                    {...getErrorProps('route.id', 'wizard-route-id-error')}
                     onChange={(e) => {
                       const nextId = e.target.value;
+                      clearFieldError('route.id');
                       updateDraft((prev) => {
                         if (prev.role !== 'gateway') return prev;
                         const first = prev.routes[0]!;
@@ -1087,7 +1239,9 @@ export function SetupWizardView({
                     }}
                   />
                   {fieldErrors['route.id'] && (
-                    <span className="field__error">{fieldErrors['route.id']}</span>
+                    <span id="wizard-route-id-error" className="field__error">
+                      {fieldErrors['route.id']}
+                    </span>
                   )}
                 </div>
 
@@ -1099,8 +1253,9 @@ export function SetupWizardView({
                     id="wizard-route-label"
                     className="input"
                     value={draft.routes[0]?.label ?? ''}
-                    aria-invalid={Boolean(fieldErrors['route.label'])}
-                    onChange={(e) =>
+                    {...getErrorProps('route.label', 'wizard-route-label-error')}
+                    onChange={(e) => {
+                      clearFieldError('route.label');
                       updateDraft((prev) => {
                         if (prev.role !== 'gateway') return prev;
                         const first = prev.routes[0]!;
@@ -1108,11 +1263,13 @@ export function SetupWizardView({
                           ...prev,
                           routes: [{ ...first, label: e.target.value }, ...prev.routes.slice(1)],
                         };
-                      })
-                    }
+                      });
+                    }}
                   />
                   {fieldErrors['route.label'] && (
-                    <span className="field__error">{fieldErrors['route.label']}</span>
+                    <span id="wizard-route-label-error" className="field__error">
+                      {fieldErrors['route.label']}
+                    </span>
                   )}
                 </div>
 
@@ -1155,8 +1312,9 @@ export function SetupWizardView({
                     id="wizard-route-host"
                     className="input mono"
                     value={draft.routes[0]?.host ?? ''}
-                    aria-invalid={Boolean(fieldErrors['route.host'])}
-                    onChange={(e) =>
+                    {...getErrorProps('route.host', 'wizard-route-host-error')}
+                    onChange={(e) => {
+                      clearFieldError('route.host');
                       updateDraft((prev) => {
                         if (prev.role !== 'gateway') return prev;
                         const first = prev.routes[0]!;
@@ -1164,11 +1322,13 @@ export function SetupWizardView({
                           ...prev,
                           routes: [{ ...first, host: e.target.value }, ...prev.routes.slice(1)],
                         };
-                      })
-                    }
+                      });
+                    }}
                   />
                   {fieldErrors['route.host'] && (
-                    <span className="field__error">{fieldErrors['route.host']}</span>
+                    <span id="wizard-route-host-error" className="field__error">
+                      {fieldErrors['route.host']}
+                    </span>
                   )}
                 </div>
 
@@ -1182,24 +1342,28 @@ export function SetupWizardView({
                     min={1}
                     max={65535}
                     className="input mono"
-                    value={draft.routes[0]?.port ?? 1433}
-                    aria-invalid={Boolean(fieldErrors['route.port'])}
+                    value={numericText['route.port'] ?? String(draft.routes[0]?.port ?? 1433)}
+                    {...getErrorProps('route.port', 'wizard-route-port-error')}
                     onChange={(e) =>
-                      updateDraft((prev) => {
-                        if (prev.role !== 'gateway') return prev;
-                        const first = prev.routes[0]!;
-                        return {
-                          ...prev,
-                          routes: [
-                            { ...first, port: Number(e.target.value) },
-                            ...prev.routes.slice(1),
-                          ],
-                        };
-                      })
+                      handleNumericFieldChange('route.port', e.target.value, (port) =>
+                        updateDraft((prev) => {
+                          if (prev.role !== 'gateway') return prev;
+                          const first = prev.routes[0]!;
+                          return {
+                            ...prev,
+                            routes: [
+                              { ...first, port },
+                              ...prev.routes.slice(1),
+                            ],
+                          };
+                        }),
+                      )
                     }
                   />
                   {fieldErrors['route.port'] && (
-                    <span className="field__error">{fieldErrors['route.port']}</span>
+                    <span id="wizard-route-port-error" className="field__error">
+                      {fieldErrors['route.port']}
+                    </span>
                   )}
                 </div>
 
@@ -1211,9 +1375,10 @@ export function SetupWizardView({
                     id="wizard-route-cidrs"
                     className="input mono"
                     value={routeCidrsText}
-                    aria-invalid={Boolean(fieldErrors['route.allowedCidrs'])}
+                    {...getErrorProps('route.allowedCidrs', 'wizard-route-cidrs-error')}
                     onChange={(e) => {
                       setRouteCidrsText(e.target.value);
+                      clearFieldError('route.allowedCidrs');
                       const cidrs = parseCsvOrLines(e.target.value);
                       updateDraft((prev) => {
                         if (prev.role !== 'gateway') return prev;
@@ -1226,7 +1391,9 @@ export function SetupWizardView({
                     }}
                   />
                   {fieldErrors['route.allowedCidrs'] && (
-                    <span className="field__error">{fieldErrors['route.allowedCidrs']}</span>
+                    <span id="wizard-route-cidrs-error" className="field__error">
+                      {fieldErrors['route.allowedCidrs']}
+                    </span>
                   )}
                 </div>
 
@@ -1238,8 +1405,9 @@ export function SetupWizardView({
                     id="wizard-identity-id"
                     className="input mono"
                     value={draft.identities[0]?.id ?? ''}
-                    aria-invalid={Boolean(fieldErrors['identity.id'])}
-                    onChange={(e) =>
+                    {...getErrorProps('identity.id', 'wizard-identity-id-error')}
+                    onChange={(e) => {
+                      clearFieldError('identity.id');
                       updateDraft((prev) => {
                         if (prev.role !== 'gateway') return prev;
                         const first = prev.identities[0]!;
@@ -1247,11 +1415,13 @@ export function SetupWizardView({
                           ...prev,
                           identities: [{ ...first, id: e.target.value }, ...prev.identities.slice(1)],
                         };
-                      })
-                    }
+                      });
+                    }}
                   />
                   {fieldErrors['identity.id'] && (
-                    <span className="field__error">{fieldErrors['identity.id']}</span>
+                    <span id="wizard-identity-id-error" className="field__error">
+                      {fieldErrors['identity.id']}
+                    </span>
                   )}
                 </div>
 
@@ -1265,9 +1435,10 @@ export function SetupWizardView({
                     rows={2}
                     placeholder="64-character hex SHA-256 fingerprint(s)"
                     value={identityFingerprintsText}
-                    aria-invalid={Boolean(fieldErrors['identity.fingerprints'])}
+                    {...getErrorProps('identity.fingerprints', 'wizard-identity-fps-error')}
                     onChange={(e) => {
                       setIdentityFingerprintsText(e.target.value);
+                      clearFieldError('identity.fingerprints');
                       const fps = parseCsvOrLines(e.target.value);
                       updateDraft((prev) => {
                         if (prev.role !== 'gateway') return prev;
@@ -1280,7 +1451,9 @@ export function SetupWizardView({
                     }}
                   />
                   {fieldErrors['identity.fingerprints'] && (
-                    <span className="field__error">{fieldErrors['identity.fingerprints']}</span>
+                    <span id="wizard-identity-fps-error" className="field__error">
+                      {fieldErrors['identity.fingerprints']}
+                    </span>
                   )}
                 </div>
               </div>
@@ -1297,8 +1470,9 @@ export function SetupWizardView({
                   id="wizard-mapping-id"
                   className="input mono"
                   value={draft.mappings[0]?.id ?? ''}
-                  aria-invalid={Boolean(fieldErrors['mapping.id'])}
-                  onChange={(e) =>
+                  {...getErrorProps('mapping.id', 'wizard-mapping-id-error')}
+                  onChange={(e) => {
+                    clearFieldError('mapping.id');
                     updateDraft((prev) => {
                       if (prev.role !== 'client') return prev;
                       const first = prev.mappings[0]!;
@@ -1306,11 +1480,13 @@ export function SetupWizardView({
                         ...prev,
                         mappings: [{ ...first, id: e.target.value }, ...prev.mappings.slice(1)],
                       };
-                    })
-                  }
+                    });
+                  }}
                 />
                 {fieldErrors['mapping.id'] && (
-                  <span className="field__error">{fieldErrors['mapping.id']}</span>
+                  <span id="wizard-mapping-id-error" className="field__error">
+                    {fieldErrors['mapping.id']}
+                  </span>
                 )}
               </div>
 
@@ -1322,8 +1498,9 @@ export function SetupWizardView({
                   id="wizard-mapping-label"
                   className="input"
                   value={draft.mappings[0]?.label ?? ''}
-                  aria-invalid={Boolean(fieldErrors['mapping.label'])}
-                  onChange={(e) =>
+                  {...getErrorProps('mapping.label', 'wizard-mapping-label-error')}
+                  onChange={(e) => {
+                    clearFieldError('mapping.label');
                     updateDraft((prev) => {
                       if (prev.role !== 'client') return prev;
                       const first = prev.mappings[0]!;
@@ -1331,11 +1508,13 @@ export function SetupWizardView({
                         ...prev,
                         mappings: [{ ...first, label: e.target.value }, ...prev.mappings.slice(1)],
                       };
-                    })
-                  }
+                    });
+                  }}
                 />
                 {fieldErrors['mapping.label'] && (
-                  <span className="field__error">{fieldErrors['mapping.label']}</span>
+                  <span id="wizard-mapping-label-error" className="field__error">
+                    {fieldErrors['mapping.label']}
+                  </span>
                 )}
               </div>
 
@@ -1380,8 +1559,9 @@ export function SetupWizardView({
                   id="wizard-mapping-route-id"
                   className="input mono"
                   value={draft.mappings[0]?.routeId ?? ''}
-                  aria-invalid={Boolean(fieldErrors['mapping.routeId'])}
-                  onChange={(e) =>
+                  {...getErrorProps('mapping.routeId', 'wizard-mapping-route-id-error')}
+                  onChange={(e) => {
+                    clearFieldError('mapping.routeId');
                     updateDraft((prev) => {
                       if (prev.role !== 'client') return prev;
                       const first = prev.mappings[0]!;
@@ -1389,11 +1569,13 @@ export function SetupWizardView({
                         ...prev,
                         mappings: [{ ...first, routeId: e.target.value }, ...prev.mappings.slice(1)],
                       };
-                    })
-                  }
+                    });
+                  }}
                 />
                 {fieldErrors['mapping.routeId'] && (
-                  <span className="field__error">{fieldErrors['mapping.routeId']}</span>
+                  <span id="wizard-mapping-route-id-error" className="field__error">
+                    {fieldErrors['mapping.routeId']}
+                  </span>
                 )}
               </div>
 
@@ -1434,24 +1616,28 @@ export function SetupWizardView({
                   min={1}
                   max={65535}
                   className="input mono"
-                  value={draft.mappings[0]?.localPort ?? 14331}
-                  aria-invalid={Boolean(fieldErrors['mapping.localPort'])}
+                  value={numericText['mapping.localPort'] ?? String(draft.mappings[0]?.localPort ?? 14331)}
+                  {...getErrorProps('mapping.localPort', 'wizard-mapping-port-error')}
                   onChange={(e) =>
-                    updateDraft((prev) => {
-                      if (prev.role !== 'client') return prev;
-                      const first = prev.mappings[0]!;
-                      return {
-                        ...prev,
-                        mappings: [
-                          { ...first, localPort: Number(e.target.value) },
-                          ...prev.mappings.slice(1),
-                        ],
-                      };
-                    })
+                    handleNumericFieldChange('mapping.localPort', e.target.value, (localPort) =>
+                      updateDraft((prev) => {
+                        if (prev.role !== 'client') return prev;
+                        const first = prev.mappings[0]!;
+                        return {
+                          ...prev,
+                          mappings: [
+                            { ...first, localPort },
+                            ...prev.mappings.slice(1),
+                          ],
+                        };
+                      }),
+                    )
                   }
                 />
                 {fieldErrors['mapping.localPort'] && (
-                  <span className="field__error">{fieldErrors['mapping.localPort']}</span>
+                  <span id="wizard-mapping-port-error" className="field__error">
+                    {fieldErrors['mapping.localPort']}
+                  </span>
                 )}
               </div>
 
@@ -1515,7 +1701,12 @@ export function SetupWizardView({
                   </div>
                   <p style={{ fontSize: 'var(--text-sm)' }}>
                     Enabled local mappings bind exclusively to loopback (
-                    <span className="mono">{draft.mappings[0]?.bindAddress ?? '127.0.0.1'}:{draft.mappings[0]?.localPort ?? 14331}</span>
+                    <span className="mono">
+                      {formatHostPort(
+                        draft.mappings[0]?.bindAddress ?? '127.0.0.1',
+                        draft.mappings[0]?.localPort ?? 14331,
+                      )}
+                    </span>
                     ). On a shared or multi-user Windows host, any local process running on the machine can reach an open loopback port. Do not enable this configuration on untrusted shared machines without formal risk acceptance.
                   </p>
                 </div>
@@ -1523,16 +1714,13 @@ export function SetupWizardView({
 
               <label className="checkbox-row">
                 <input
+                  id="wizard-local-trust-accepted"
                   type="checkbox"
                   checked={(draft as ClientConfig).localTrustAccepted}
-                  aria-invalid={Boolean(fieldErrors.localTrustAccepted)}
+                  {...getErrorProps('localTrustAccepted', 'wizard-local-trust-accepted-error')}
                   onChange={(e) => {
                     const checked = e.target.checked;
-                    setFieldErrors((prev) => {
-                      const next = { ...prev };
-                      delete next.localTrustAccepted;
-                      return next;
-                    });
+                    clearFieldError('localTrustAccepted');
                     updateDraft((prev) =>
                       prev.role === 'client' ? { ...prev, localTrustAccepted: checked } : prev,
                     );
@@ -1543,7 +1731,7 @@ export function SetupWizardView({
                 </span>
               </label>
               {fieldErrors.localTrustAccepted && (
-                <span className="field__error" role="alert">
+                <span id="wizard-local-trust-accepted-error" className="field__error" role="alert">
                   {fieldErrors.localTrustAccepted}
                 </span>
               )}
@@ -1577,16 +1765,13 @@ export function SetupWizardView({
 
               <label className="checkbox-row">
                 <input
+                  id="wizard-gateway-security-reviewed"
                   type="checkbox"
                   checked={gatewaySecurityReviewed}
-                  aria-invalid={Boolean(fieldErrors.gatewaySecurityReviewed)}
+                  {...getErrorProps('gatewaySecurityReviewed', 'wizard-gateway-security-reviewed-error')}
                   onChange={(e) => {
                     setGatewaySecurityReviewed(e.target.checked);
-                    setFieldErrors((prev) => {
-                      const next = { ...prev };
-                      delete next.gatewaySecurityReviewed;
-                      return next;
-                    });
+                    clearFieldError('gatewaySecurityReviewed');
                   }}
                 />
                 <span>
@@ -1594,7 +1779,7 @@ export function SetupWizardView({
                 </span>
               </label>
               {fieldErrors.gatewaySecurityReviewed && (
-                <span className="field__error" role="alert">
+                <span id="wizard-gateway-security-reviewed-error" className="field__error" role="alert">
                   {fieldErrors.gatewaySecurityReviewed}
                 </span>
               )}
@@ -1625,7 +1810,7 @@ export function SetupWizardView({
                   <div>
                     <dt style={{ color: 'var(--text-muted)' }}>Management Endpoint</dt>
                     <dd className="mono" style={{ margin: 0 }}>
-                      {draft.management.bindAddress}:{draft.management.port}
+                      {formatHostPort(draft.management.bindAddress, draft.management.port)}
                     </dd>
                   </div>
                   <div>
@@ -1638,14 +1823,18 @@ export function SetupWizardView({
                     <div>
                       <dt style={{ color: 'var(--text-muted)' }}>Gateway Listener & Route</dt>
                       <dd className="mono" style={{ margin: 0 }}>
-                        {draft.listener.bindAddress}:{draft.listener.port} → {draft.routes[0]?.id} ({draft.routes[0]?.host}:{draft.routes[0]?.port})
+                        {formatHostPort(draft.listener.bindAddress, draft.listener.port)} → {draft.routes[0]?.id} ({formatHostPort(draft.routes[0]?.host ?? '', draft.routes[0]?.port ?? 1433)})
                       </dd>
                     </div>
                   ) : (
                     <div>
                       <dt style={{ color: 'var(--text-muted)' }}>Profile & Local Mapping</dt>
                       <dd className="mono" style={{ margin: 0 }}>
-                        {draft.profiles[0]?.host}:{draft.profiles[0]?.port} · tcp:{draft.mappings[0]?.bindAddress},{draft.mappings[0]?.localPort}
+                        {formatHostPort(draft.profiles[0]?.host ?? '', draft.profiles[0]?.port ?? 7443)} ·{' '}
+                        {formatSsmsEndpoint(
+                          draft.mappings[0]?.bindAddress ?? '127.0.0.1',
+                          draft.mappings[0]?.localPort ?? 14331,
+                        )}
                       </dd>
                     </div>
                   )}
@@ -1656,15 +1845,13 @@ export function SetupWizardView({
                 <div>
                   <label className="checkbox-row">
                     <input
+                      id="wizard-confirm-production"
                       type="checkbox"
                       checked={confirmProduction}
+                      {...getErrorProps('confirmProduction', 'wizard-confirm-production-error')}
                       onChange={(e) => {
                         setConfirmProduction(e.target.checked);
-                        setFieldErrors((prev) => {
-                          const next = { ...prev };
-                          delete next.confirmProduction;
-                          return next;
-                        });
+                        clearFieldError('confirmProduction');
                       }}
                     />
                     <span>
@@ -1672,7 +1859,9 @@ export function SetupWizardView({
                     </span>
                   </label>
                   {fieldErrors.confirmProduction && (
-                    <span className="field__error">{fieldErrors.confirmProduction}</span>
+                    <span id="wizard-confirm-production-error" className="field__error" role="alert">
+                      {fieldErrors.confirmProduction}
+                    </span>
                   )}
                 </div>
               )}
