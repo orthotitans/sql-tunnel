@@ -12,6 +12,11 @@ export interface UseAdaptivePollingOptions<T> {
   errorIntervalMs?: number;
   immediate?: boolean;
   resetKey?: string | number;
+  /**
+   * When true, pauses scheduled background polls while `document.visibilityState === 'hidden'`
+   * and resumes cleanly when the tab becomes visible again.
+   */
+  pauseWhenHidden?: boolean;
 }
 
 export interface UseAdaptivePollingResult<T> {
@@ -56,10 +61,13 @@ export function useAdaptivePolling<T>({
   errorIntervalMs = POLL_INTERVAL_ERROR_MS,
   immediate = true,
   resetKey,
+  pauseWhenHidden = false,
 }: UseAdaptivePollingOptions<T>): UseAdaptivePollingResult<T> {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<unknown>(null);
-  const [loading, setLoading] = useState<boolean>(enabled && immediate);
+  const [loading, setLoading] = useState<boolean>(
+    enabled && immediate && !(pauseWhenHidden && isHiddenTab()),
+  );
   const [isStale, setIsStale] = useState<boolean>(false);
   const [isOffline, setIsOffline] = useState<boolean>(false);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null);
@@ -70,8 +78,10 @@ export function useAdaptivePolling<T>({
 
   const mountedRef = useRef(true);
   const inFlightRef = useRef<AbortController | null>(null);
+  const inFlightPromiseRef = useRef<Promise<void> | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasErrorRef = useRef(false);
+  const lastFetchAtRef = useRef<number | null>(null);
 
   const computeInterval = useCallback(
     (hasError: boolean): number => {
@@ -95,63 +105,84 @@ export function useAdaptivePolling<T>({
   }, []);
 
   const scheduleNext = useCallback(
-    (hasError: boolean, runFn: () => Promise<void>) => {
+    (hasError: boolean, runFn: () => Promise<void>, delayOverrideMs?: number) => {
       clearTimer();
       if (!mountedRef.current || !enabled) {
         return;
       }
-      const delay = computeInterval(hasError);
-      setCurrentIntervalMs(delay);
+      if (pauseWhenHidden && isHiddenTab()) {
+        return;
+      }
+      const baseDelay = computeInterval(hasError);
+      const delay = delayOverrideMs !== undefined ? Math.max(0, delayOverrideMs) : baseDelay;
+      setCurrentIntervalMs(baseDelay);
       timerRef.current = setTimeout(() => {
         void runFn();
       }, delay);
     },
-    [clearTimer, computeInterval, enabled],
+    [clearTimer, computeInterval, enabled, pauseWhenHidden],
   );
 
-  const runFetch = useCallback(async () => {
-    if (!mountedRef.current || !enabled) {
-      return;
-    }
-    if (inFlightRef.current) {
-      return;
-    }
+  const runFetch = useCallback(
+    (options: { force?: boolean } = {}): Promise<void> => {
+      if (!mountedRef.current || !enabled) {
+        return Promise.resolve();
+      }
+      if (!options.force && pauseWhenHidden && isHiddenTab()) {
+        setLoading(false);
+        return Promise.resolve();
+      }
+      if (inFlightPromiseRef.current) {
+        return inFlightPromiseRef.current;
+      }
 
-    clearTimer();
-    const controller = new AbortController();
-    inFlightRef.current = controller;
+      clearTimer();
+      const controller = new AbortController();
+      inFlightRef.current = controller;
 
-    try {
-      const result = await fetcherRef.current(controller.signal);
-      if (!mountedRef.current || controller.signal.aborted) {
-        return;
-      }
-      hasErrorRef.current = false;
-      setData(result);
-      setError(null);
-      setLoading(false);
-      setIsStale(false);
-      setIsOffline(false);
-      setConsecutiveErrors(0);
-      setLastUpdatedAt(new Date());
-      scheduleNext(false, runFetch);
-    } catch (err) {
-      if (!mountedRef.current || controller.signal.aborted) {
-        return;
-      }
-      hasErrorRef.current = true;
-      setError(err);
-      setLoading(false);
-      setIsStale(true);
-      setIsOffline(isLikelyOfflineError(err));
-      setConsecutiveErrors((prev) => prev + 1);
-      scheduleNext(true, runFetch);
-    } finally {
-      if (inFlightRef.current === controller) {
-        inFlightRef.current = null;
-      }
-    }
-  }, [clearTimer, enabled, scheduleNext]);
+      const promise = (async () => {
+        try {
+          const result = await fetcherRef.current(controller.signal);
+          if (!mountedRef.current || controller.signal.aborted) {
+            return;
+          }
+          lastFetchAtRef.current = Date.now();
+          hasErrorRef.current = false;
+          setData(result);
+          setError(null);
+          setLoading(false);
+          setIsStale(false);
+          setIsOffline(false);
+          setConsecutiveErrors(0);
+          setLastUpdatedAt(new Date());
+          scheduleNext(false, () => runFetch());
+        } catch (err) {
+          if (!mountedRef.current || controller.signal.aborted) {
+            return;
+          }
+          lastFetchAtRef.current = Date.now();
+          hasErrorRef.current = true;
+          setError(err);
+          setLoading(false);
+          setIsStale(true);
+          setIsOffline(isLikelyOfflineError(err));
+          setConsecutiveErrors((prev) => prev + 1);
+          scheduleNext(true, () => runFetch());
+        } finally {
+          if (inFlightRef.current === controller) {
+            inFlightRef.current = null;
+            inFlightPromiseRef.current = null;
+          }
+        }
+      })();
+
+      inFlightPromiseRef.current = promise;
+      return promise;
+    },
+    [clearTimer, enabled, pauseWhenHidden, scheduleNext],
+  );
+
+  const refresh = useCallback(() => runFetch({ force: true }), [runFetch]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -159,6 +190,7 @@ export function useAdaptivePolling<T>({
       clearTimer();
       inFlightRef.current?.abort();
       inFlightRef.current = null;
+      inFlightPromiseRef.current = null;
       setLoading(false);
       return () => {
         mountedRef.current = false;
@@ -166,9 +198,13 @@ export function useAdaptivePolling<T>({
     }
 
     if (immediate) {
-      void runFetch();
+      if (pauseWhenHidden && isHiddenTab()) {
+        setLoading(false);
+      } else {
+        void runFetch();
+      }
     } else {
-      scheduleNext(hasErrorRef.current, runFetch);
+      scheduleNext(hasErrorRef.current, () => runFetch());
     }
 
     return () => {
@@ -176,23 +212,54 @@ export function useAdaptivePolling<T>({
       clearTimer();
       inFlightRef.current?.abort();
       inFlightRef.current = null;
+      inFlightPromiseRef.current = null;
     };
-  }, [enabled, immediate, resetKey, runFetch, scheduleNext, clearTimer]);
+  }, [enabled, immediate, pauseWhenHidden, resetKey, runFetch, scheduleNext, clearTimer]);
 
   useEffect(() => {
     if (!enabled || typeof document === 'undefined') {
       return undefined;
     }
     const handleVisibilityChange = () => {
+      if (!mountedRef.current) {
+        return;
+      }
+      if (pauseWhenHidden) {
+        if (isHiddenTab()) {
+          clearTimer();
+          return;
+        }
+        if (inFlightRef.current) {
+          return;
+        }
+        const intervalMs = computeInterval(hasErrorRef.current);
+        const lastFetchAt = lastFetchAtRef.current;
+        if (lastFetchAt === null) {
+          void runFetch();
+          return;
+        }
+        const elapsed = Date.now() - lastFetchAt;
+        if (elapsed >= intervalMs) {
+          void runFetch();
+        } else {
+          scheduleNext(hasErrorRef.current, () => runFetch(), intervalMs - elapsed);
+        }
+        return;
+      }
+
+      if (inFlightRef.current) {
+        return;
+      }
+      scheduleNext(hasErrorRef.current, () => runFetch());
+    };
+    const handleOnline = () => {
       if (!mountedRef.current || inFlightRef.current) {
         return;
       }
-      scheduleNext(hasErrorRef.current, runFetch);
-    };
-    const handleOnline = () => {
-      if (mountedRef.current && !inFlightRef.current) {
-        void runFetch();
+      if (pauseWhenHidden && isHiddenTab()) {
+        return;
       }
+      void runFetch();
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -201,7 +268,7 @@ export function useAdaptivePolling<T>({
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
     };
-  }, [enabled, runFetch, scheduleNext]);
+  }, [clearTimer, computeInterval, enabled, pauseWhenHidden, runFetch, scheduleNext]);
 
   return {
     data,
@@ -212,6 +279,6 @@ export function useAdaptivePolling<T>({
     lastUpdatedAt,
     consecutiveErrors,
     currentIntervalMs,
-    refresh: runFetch,
+    refresh,
   };
 }

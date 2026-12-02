@@ -89,6 +89,12 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
   const [etag, setEtag] = useState<string | null>(null);
   const [adminAccessDenied, setAdminAccessDenied] = useState(false);
 
+  const configRef = useRef<Config | null>(null);
+  const etagRef = useRef<string | null>(null);
+  const adminAccessDeniedRef = useRef(false);
+  const lastConfigStatusRevisionRef = useRef<number | null | undefined>(undefined);
+  const forceConfigRefreshRef = useRef(false);
+
   const [refreshing, setRefreshing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [staleSince, setStaleSince] = useState<string | null>(null);
@@ -140,6 +146,9 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
   const productionProtection = Boolean(features?.productionProtection);
   const connectionStringsEnabled = status?.features.connectionStrings === true;
 
+  const statusCanMutate = status?.canMutate;
+  const statusRevision = status?.revision;
+
   const fetchRoutesSnapshot = useCallback(
     async (signal: AbortSignal) => {
       const collected: RouteSummary[] = [];
@@ -153,31 +162,58 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
         cursor = res.nextCursor;
       }
 
-      let nextConfig: Config | null = null;
-      let nextEtag: string | null = null;
-      let nextDenied = false;
+      const forceConfigRefresh = forceConfigRefreshRef.current;
+      forceConfigRefreshRef.current = false;
 
-      if (status?.canMutate !== false) {
-        try {
-          const cfgRes = await api.getConfig(signal);
-          nextConfig = cfgRes.config;
-          nextEtag = cfgRes.etag ?? `"${cfgRes.config.revision}"`;
-        } catch (cfgErr) {
-          if (cfgErr instanceof ApiProblemError && cfgErr.httpStatus === 403) {
-            nextDenied = true;
-          } else if (
-            cfgErr instanceof ApiProblemError &&
-            (cfgErr.httpStatus === 404 || cfgErr.problem.code === 'NOT_FOUND')
-          ) {
-            nextConfig = null;
-            nextEtag = null;
-          } else if ((cfgErr as Error).name !== 'AbortError') {
-            throw cfgErr;
+      let nextConfig = configRef.current;
+      let nextEtag = etagRef.current;
+      let nextDenied = adminAccessDeniedRef.current;
+      const currentRevision = statusRevision ?? null;
+
+      if (statusCanMutate === false) {
+        nextConfig = null;
+        nextEtag = null;
+        lastConfigStatusRevisionRef.current = undefined;
+      } else if (!nextDenied) {
+        const hasNeverFetched = lastConfigStatusRevisionRef.current === undefined;
+        const revisionChanged =
+          currentRevision !== null &&
+          lastConfigStatusRevisionRef.current !== currentRevision &&
+          configRef.current?.revision !== currentRevision;
+        const missingAtNullStatus =
+          nextConfig === null && lastConfigStatusRevisionRef.current !== currentRevision;
+
+        if (forceConfigRefresh || hasNeverFetched || revisionChanged || missingAtNullStatus) {
+          try {
+            const cfgRes = await api.getConfig(signal);
+            nextConfig = cfgRes.config;
+            nextEtag = cfgRes.etag ?? `"${cfgRes.config.revision}"`;
+            lastConfigStatusRevisionRef.current = currentRevision ?? cfgRes.config.revision;
+          } catch (cfgErr) {
+            if (cfgErr instanceof ApiProblemError && cfgErr.httpStatus === 403) {
+              nextDenied = true;
+              nextConfig = null;
+              nextEtag = null;
+            } else if (
+              cfgErr instanceof ApiProblemError &&
+              (cfgErr.httpStatus === 404 || cfgErr.problem.code === 'NOT_FOUND')
+            ) {
+              nextConfig = null;
+              nextEtag = null;
+              lastConfigStatusRevisionRef.current = currentRevision;
+            } else if ((cfgErr as Error).name !== 'AbortError') {
+              throw cfgErr;
+            }
           }
+        } else if (currentRevision !== null && configRef.current?.revision === currentRevision) {
+          lastConfigStatusRevisionRef.current = currentRevision;
         }
       }
 
       if (!signal.aborted) {
+        configRef.current = nextConfig;
+        etagRef.current = nextEtag;
+        adminAccessDeniedRef.current = nextDenied;
         setRoutes(collected);
         setConfig(nextConfig);
         setEtag(nextEtag);
@@ -187,12 +223,13 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
 
       return { routes: collected, config: nextConfig };
     },
-    [api, status?.canMutate],
+    [api, statusCanMutate, statusRevision],
   );
 
   const poll = useAdaptivePolling({
     fetcher: fetchRoutesSnapshot,
     enabled: true,
+    pauseWhenHidden: true,
   });
 
   const hasSnapshot = poll.data !== null;
@@ -212,10 +249,12 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
     async (_signal?: AbortSignal, options: { silent?: boolean } = {}) => {
       if (!options.silent) {
         setRefreshing(true);
+        forceConfigRefreshRef.current = true;
       }
       try {
         await poll.refresh();
       } finally {
+        forceConfigRefreshRef.current = false;
         setRefreshing(false);
       }
     },
@@ -318,8 +357,11 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
       const committed = await api.putConfig(effectiveCandidate, ifMatch, {
         confirmProduction: options.confirmProduction,
       });
+      const nextEtag = committed.etag ?? `"${committed.config.revision}"`;
+      configRef.current = committed.config;
+      etagRef.current = nextEtag;
       setConfig(committed.config);
-      setEtag(committed.etag ?? `"${committed.config.revision}"`);
+      setEtag(nextEtag);
       return { ok: true };
     } catch (err) {
       if (err instanceof ApiProblemError) {
@@ -382,8 +424,12 @@ export function RoutesMappingsView({ role, status, onNavigate, client }: RoutesM
     setFormSubmitting(true);
     try {
       const cfgRes = await api.getConfig();
+      const nextEtag = cfgRes.etag ?? `"${cfgRes.config.revision}"`;
+      configRef.current = cfgRes.config;
+      etagRef.current = nextEtag;
+      lastConfigStatusRevisionRef.current = status?.revision ?? cfgRes.config.revision;
       setConfig(cfgRes.config);
-      setEtag(cfgRes.etag ?? `"${cfgRes.config.revision}"`);
+      setEtag(nextEtag);
       setFormConflict412(false);
       setFormServerError(null);
       setAnnouncement(`Refreshed configuration to revision ${cfgRes.config.revision}.`);

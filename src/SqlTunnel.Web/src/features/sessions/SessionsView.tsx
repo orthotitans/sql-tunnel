@@ -66,7 +66,13 @@ export function SessionsView({ role, status, onNavigate, client }: SessionsViewP
   const [terminating, setTerminating] = useState(false);
   const [terminateError, setTerminateError] = useState<string | null>(null);
 
+  const cachedConfigRevisionRef = useRef<number | null | undefined>(undefined);
+  const maxSessionsRef = useRef<number | null>(null);
+  const adminAccessDeniedRef = useRef(false);
+
   const canTerminate = Boolean((status?.canMutate ?? true) && !adminAccessDenied);
+  const statusCanMutate = status?.canMutate;
+  const statusRevision = status?.revision;
 
   const fetchSessionsSnapshot = useCallback(
     async (signal: AbortSignal) => {
@@ -76,40 +82,52 @@ export function SessionsView({ role, status, onNavigate, client }: SessionsViewP
         signal,
       });
 
-      let nextMaxSessions = maxSessions;
-      let nextDenied = adminAccessDenied;
+      let nextMaxSessions = maxSessionsRef.current;
+      let nextDenied = adminAccessDeniedRef.current;
+      const currentRevision = statusRevision ?? null;
 
-      if (status?.canMutate !== false && maxSessions === null && !adminAccessDenied) {
-        try {
-          const cfgRes = await api.getConfig(signal);
-          nextMaxSessions = cfgRes.config.limits.maxSessions;
-        } catch (cfgErr) {
-          if (cfgErr instanceof ApiProblemError && cfgErr.httpStatus === 403) {
-            nextDenied = true;
+      if (statusCanMutate !== false && !nextDenied) {
+        const needsConfig =
+          cachedConfigRevisionRef.current === undefined ||
+          (currentRevision !== null && cachedConfigRevisionRef.current !== currentRevision);
+
+        if (needsConfig) {
+          try {
+            const cfgRes = await api.getConfig(signal);
+            nextMaxSessions = cfgRes.config.limits.maxSessions;
+            cachedConfigRevisionRef.current = currentRevision ?? cfgRes.config.revision ?? null;
+          } catch (cfgErr) {
+            if (cfgErr instanceof ApiProblemError && cfgErr.httpStatus === 403) {
+              nextDenied = true;
+            } else if (
+              cfgErr instanceof ApiProblemError &&
+              (cfgErr.httpStatus === 404 || cfgErr.problem.code === 'NOT_FOUND')
+            ) {
+              cachedConfigRevisionRef.current = currentRevision;
+            }
           }
         }
       }
 
       if (!signal.aborted) {
+        maxSessionsRef.current = nextMaxSessions;
+        adminAccessDeniedRef.current = nextDenied;
         setSessions(page.items);
         setNextCursor(page.nextCursor);
-        if (nextMaxSessions !== maxSessions) {
-          setMaxSessions(nextMaxSessions);
-        }
-        if (nextDenied !== adminAccessDenied) {
-          setAdminAccessDenied(nextDenied);
-        }
+        setMaxSessions(nextMaxSessions);
+        setAdminAccessDenied(nextDenied);
       }
 
       return page;
     },
-    [api, currentCursor, pageSize, status?.canMutate, maxSessions, adminAccessDenied],
+    [api, currentCursor, pageSize, statusCanMutate, statusRevision],
   );
 
   const poll = useAdaptivePolling({
     fetcher: fetchSessionsSnapshot,
     enabled: true,
     resetKey: `${currentCursor ?? ''}:${pageSize}`,
+    pauseWhenHidden: true,
   });
 
   const hasSnapshot = poll.data !== null;
@@ -189,6 +207,7 @@ export function SessionsView({ role, status, onNavigate, client }: SessionsViewP
       await loadSessions(undefined, { silent: true });
     } catch (err) {
       if (err instanceof ApiProblemError && err.httpStatus === 403) {
+        adminAccessDeniedRef.current = true;
         setAdminAccessDenied(true);
         setTerminateTarget(null);
         setPermissionAlert(
