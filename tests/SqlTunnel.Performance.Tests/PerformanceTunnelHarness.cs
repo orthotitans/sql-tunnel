@@ -515,7 +515,7 @@ internal sealed class PerformanceTunnelHarness : IAsyncDisposable
                         Certificate: typed,
                         Role: CertificateValidationRole.Client,
                         Trust: _trustConfig,
-                        IntermediateCertificates: ExtractIntermediates(chain),
+                        IntermediateCertificates: TunnelCertificateValidator.ExtractIntermediateCertificates(typed, chain),
                         TrustedRootCertificatesOverride: [_pki.RootCa]));
                     return result.IsValid;
                 }
@@ -637,22 +637,6 @@ internal sealed class PerformanceTunnelHarness : IAsyncDisposable
             remoteEndpoint);
 
         return (clientDuplex, gatewayDuplex);
-    }
-
-    private static List<X509Certificate2>? ExtractIntermediates(X509Chain? chain)
-    {
-        if (chain is null || chain.ChainElements.Count <= 2)
-        {
-            return null;
-        }
-
-        var intermediates = new List<X509Certificate2>(chain.ChainElements.Count - 2);
-        for (int i = 1; i < chain.ChainElements.Count - 1; i++)
-        {
-            intermediates.Add(chain.ChainElements[i].Certificate);
-        }
-
-        return intermediates;
     }
 
     private void TrackTask(ConcurrentDictionary<long, Task> registry, Func<Task> work)
