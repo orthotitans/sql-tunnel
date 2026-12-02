@@ -8,9 +8,11 @@ using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SqlTunnel.Core.Abstractions;
+using SqlTunnel.Core.Configuration.ImportExport;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
+using SqlTunnel.Core.Persistence;
 using SqlTunnel.Management.Auth;
 using SqlTunnel.Management.Contracts;
 using SqlTunnel.Management.Hosting;
@@ -35,6 +37,7 @@ public sealed partial class ManagementCommandDispatcher : IManagementCommandDisp
     private readonly ConfigValidationContext? _validationContext;
     private readonly ILogger<ManagementCommandDispatcher> _logger;
     private readonly ManagementCursorPaginator _paginator;
+    private readonly ProfileImportExportService _importExportService;
     private readonly SemaphoreSlim _configWriteLock = new(1, 1);
     private readonly ConcurrentDictionary<string, RouteProbeGate> _probeGates = new(StringComparer.Ordinal);
 
@@ -53,7 +56,8 @@ public sealed partial class ManagementCommandDispatcher : IManagementCommandDisp
         ICsrfTokenIssuer csrfTokenIssuer,
         ConfigValidationContext? validationContext = null,
         ILogger<ManagementCommandDispatcher>? logger = null,
-        byte[]? cursorHmacKey = null)
+        byte[]? cursorHmacKey = null,
+        ProfileImportExportService? importExportService = null)
     {
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
@@ -70,6 +74,7 @@ public sealed partial class ManagementCommandDispatcher : IManagementCommandDisp
         _validationContext = validationContext;
         _logger = logger ?? NullLogger<ManagementCommandDispatcher>.Instance;
         _paginator = new ManagementCursorPaginator(_clock, cursorHmacKey);
+        _importExportService = importExportService ?? new ProfileImportExportService(_configValidator, _certificateInventory);
     }
 
     public async Task<ManagementCommandResponse> DispatchAsync(
@@ -733,37 +738,90 @@ public sealed partial class ManagementCommandDispatcher : IManagementCommandDisp
             return ProblemResponse(ErrorCode.InvalidRequest, correlationId, bodyError);
         }
 
+        TunnelConfig? currentConfig = GetCurrentConfig();
+        long currentRevision = Math.Max(1, GetCurrentRevision(currentConfig));
         TunnelRole expectedRole = _lifecycleController.GetStatus().Role;
-        ConfigValidationResult validation = _configValidator.ValidateJson(
-            jsonBytes!,
-            expectedRole,
-            out TunnelConfig? candidate,
-            GetValidationContext());
+        ConfigValidationContext validationContext = GetValidationContext();
 
-        TunnelConfig? normalizedCandidate = null;
-        if (validation.IsValid && candidate is not null)
+        ImportPreviewDto dto;
+        ErrorCode? auditErrorCode;
+        string targetInstanceId;
+        long? targetRevision;
+
+        if (expectedRole == TunnelRole.Client)
         {
-            long currentRevision = Math.Max(1, GetCurrentRevision(GetCurrentConfig()));
-            normalizedCandidate = candidate with { Revision = currentRevision };
-        }
+            ConfigValidationContext previewContext = validationContext with { RequireLocalTrustAccepted = false };
+            ImportPreview preview = await _importExportService.PreviewImportAsync(
+                jsonBytes!,
+                currentConfig as ClientConfig,
+                previewContext,
+                cancellationToken: cancellationToken);
 
-        var dto = new ImportPreviewDto(
-            validation.IsValid && normalizedCandidate is not null,
-            validation.IsValid
+            ClientConfig? normalizedCandidate = preview.Valid && preview.Candidate is not null
+                ? preview.Candidate with { Revision = currentRevision }
+                : null;
+
+            bool isValid = preview.Valid && normalizedCandidate is not null;
+            IReadOnlyList<FieldValidationError> fieldErrors = isValid
                 ? []
-                : validation.FieldErrors.Count > 0
-                    ? validation.FieldErrors
-                    : [new FieldValidationError("config", "Import candidate failed validation.")],
-            normalizedCandidate);
+                : preview.FieldErrors.Count > 0
+                    ? preview.FieldErrors
+                    : [new FieldValidationError("config", "Import candidate failed validation.")];
+
+            IReadOnlyList<ImportConflictDto> conflicts = preview.Conflicts
+                .Select(static c => new ImportConflictDto(c.Field, c.Code, c.Message))
+                .ToArray();
+
+            dto = new ImportPreviewDto(
+                isValid,
+                fieldErrors,
+                normalizedCandidate,
+                preview.Warnings,
+                conflicts,
+                preview.AddedProfileIds,
+                preview.UpdatedProfileIds,
+                preview.AddedMappingIds,
+                preview.UpdatedMappingIds);
+
+            auditErrorCode = isValid ? null : ErrorCode.InvalidConfig;
+            targetInstanceId = normalizedCandidate?.InstanceId ?? "candidate";
+            targetRevision = normalizedCandidate?.Revision;
+        }
+        else
+        {
+            ConfigValidationResult validation = _configValidator.ValidateJson(
+                jsonBytes!,
+                expectedRole,
+                out TunnelConfig? candidate,
+                validationContext);
+
+            TunnelConfig? normalizedCandidate = validation.IsValid && candidate is not null
+                ? candidate with { Revision = currentRevision }
+                : null;
+
+            bool isValid = validation.IsValid && normalizedCandidate is not null;
+            dto = new ImportPreviewDto(
+                isValid,
+                isValid
+                    ? []
+                    : validation.FieldErrors.Count > 0
+                        ? validation.FieldErrors
+                        : [new FieldValidationError("config", "Import candidate failed validation.")],
+                normalizedCandidate);
+
+            auditErrorCode = isValid ? null : validation.ErrorCode ?? ErrorCode.InvalidConfig;
+            targetInstanceId = normalizedCandidate?.InstanceId ?? "candidate";
+            targetRevision = normalizedCandidate?.Revision;
+        }
 
         await TryRecordAuditAsync(
             correlationId,
             caller.ActorSid,
             OperationIds.PreviewImport,
-            normalizedCandidate?.InstanceId ?? "candidate",
+            targetInstanceId,
             dto.Valid ? "valid" : "invalid",
-            normalizedCandidate?.Revision,
-            dto.Valid ? null : validation.ErrorCode ?? ErrorCode.InvalidConfig,
+            targetRevision,
+            auditErrorCode,
             null,
             failClosedOnUnhealthy: false,
             cancellationToken);
@@ -782,19 +840,32 @@ public sealed partial class ManagementCommandDispatcher : IManagementCommandDisp
             return ProblemResponse(ErrorCode.InternalError, correlationId, "Configuration is not loaded.");
         }
 
+        TunnelConfig exportedConfig = config;
+        if (config is ClientConfig clientConfig)
+        {
+            try
+            {
+                exportedConfig = _importExportService.SanitizeForExport(clientConfig, GetValidationContext());
+            }
+            catch (InvalidOperationException ex)
+            {
+                return ProblemResponse(ErrorCode.InvalidConfig, correlationId, ex.Message);
+            }
+        }
+
         await TryRecordAuditAsync(
             correlationId,
             caller.ActorSid,
             OperationIds.ExportProfiles,
-            config.InstanceId,
+            exportedConfig.InstanceId,
             "completed",
-            GetCurrentRevision(config),
+            GetCurrentRevision(exportedConfig),
             null,
             null,
             failClosedOnUnhealthy: false,
             cancellationToken);
 
-        return JsonResponse(200, config, correlationId);
+        return JsonResponse(200, exportedConfig, correlationId);
     }
 
     private async Task<ManagementCommandResponse> HandleExportSupportAsync(
@@ -1254,51 +1325,8 @@ public sealed partial class ManagementCommandDispatcher : IManagementCommandDisp
         }
     }
 
-    private static bool TouchesProtectedRoute(TunnelConfig current, TunnelConfig candidate)
-    {
-        if (current is not GatewayConfig currentGw || candidate is not GatewayConfig candidateGw)
-        {
-            return false;
-        }
-
-        Dictionary<string, RouteConfig> currentProtected = currentGw.Routes
-            .Where(static r => r.Protected)
-            .ToDictionary(static r => r.Id, StringComparer.Ordinal);
-        Dictionary<string, RouteConfig> candidateProtected = candidateGw.Routes
-            .Where(static r => r.Protected)
-            .ToDictionary(static r => r.Id, StringComparer.Ordinal);
-
-        if (currentProtected.Count != candidateProtected.Count)
-        {
-            return true;
-        }
-
-        foreach (KeyValuePair<string, RouteConfig> kvp in currentProtected)
-        {
-            if (!candidateProtected.TryGetValue(kvp.Key, out RouteConfig? updated))
-            {
-                return true;
-            }
-
-            if (!RoutesEqual(kvp.Value, updated))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool RoutesEqual(RouteConfig a, RouteConfig b) =>
-        string.Equals(a.Id, b.Id, StringComparison.Ordinal) &&
-        string.Equals(a.Label, b.Label, StringComparison.Ordinal) &&
-        a.Environment == b.Environment &&
-        string.Equals(a.Host, b.Host, StringComparison.Ordinal) &&
-        a.Port == b.Port &&
-        a.Enabled == b.Enabled &&
-        a.Protected == b.Protected &&
-        a.Quota == b.Quota &&
-        a.AllowedCidrs.SequenceEqual(b.AllowedCidrs, StringComparer.Ordinal);
+    private static bool TouchesProtectedRoute(TunnelConfig current, TunnelConfig candidate) =>
+        AtomicFileConfigStore.RequiresProductionConfirmation(current, candidate);
 
     private static bool TryParsePaginationParams(
         IReadOnlyDictionary<string, string>? parameters,

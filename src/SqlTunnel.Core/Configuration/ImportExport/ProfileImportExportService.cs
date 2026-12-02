@@ -156,6 +156,11 @@ public sealed class ProfileImportExportService
         return JsonSerializer.Serialize<TunnelConfig>(normalized, options);
     }
 
+    /// <summary>
+    /// Synchronously validates and previews a client profile JSON payload without async certificate-store lookups.
+    /// Prefer <see cref="PreviewImportAsync(ReadOnlyMemory{byte}, ClientConfig?, ConfigValidationContext?, IReadOnlySet{string}?, IReadOnlySet{string}?, CancellationToken)"/>
+    /// when validating against an <see cref="ICertificateInventory"/>.
+    /// </summary>
     public ImportPreview PreviewImport(
         ReadOnlySpan<byte> utf8Json,
         ClientConfig? currentConfig,
@@ -163,16 +168,29 @@ public sealed class ProfileImportExportService
         IReadOnlySet<string>? approvedGatewayHosts = null,
         IReadOnlySet<string>? approvedTrustedRootFingerprints = null)
     {
-        return PreviewImportCoreAsync(
-                utf8Json.ToArray(),
-                currentConfig,
-                validationContext,
-                approvedGatewayHosts,
-                approvedTrustedRootFingerprints,
-                checkCertificates: false,
-                CancellationToken.None)
-            .GetAwaiter()
-            .GetResult();
+        ConfigValidationResult validation = _validator.ValidateJson(
+            utf8Json,
+            TunnelRole.Client,
+            out TunnelConfig? parsed,
+            validationContext);
+
+        (ClientConfig? candidate, List<FieldValidationError> fieldErrors, List<ImportConflict> conflicts, List<string> warnings) =
+            InitializePreviewState(parsed as ClientConfig, validation);
+
+        if (candidate is null)
+        {
+            return CreateEmptyInvalidPreview(fieldErrors, conflicts, warnings);
+        }
+
+        return CompletePreview(
+            candidate,
+            currentConfig,
+            validationContext,
+            approvedGatewayHosts,
+            approvedTrustedRootFingerprints,
+            fieldErrors,
+            conflicts,
+            warnings);
     }
 
     public Task<ImportPreview> PreviewImportAsync(
@@ -253,6 +271,39 @@ public sealed class ProfileImportExportService
         bool checkCertificates,
         CancellationToken cancellationToken)
     {
+        (ClientConfig? candidate, List<FieldValidationError> fieldErrors, List<ImportConflict> conflicts, List<string> warnings) =
+            InitializePreviewState(rawCandidate, validation);
+
+        if (candidate is null)
+        {
+            return CreateEmptyInvalidPreview(fieldErrors, conflicts, warnings);
+        }
+
+        if (checkCertificates && _certificateInventory is not null)
+        {
+            await ValidateProfileCertificatesAsync(candidate, fieldErrors, conflicts, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        return CompletePreview(
+            candidate,
+            currentConfig,
+            validationContext,
+            approvedGatewayHosts,
+            approvedTrustedRootFingerprints,
+            fieldErrors,
+            conflicts,
+            warnings);
+    }
+
+    private static (
+        ClientConfig? Candidate,
+        List<FieldValidationError> FieldErrors,
+        List<ImportConflict> Conflicts,
+        List<string> Warnings) InitializePreviewState(
+            ClientConfig? rawCandidate,
+            ConfigValidationResult validation)
+    {
         var fieldErrors = new List<FieldValidationError>(validation.FieldErrors);
         var conflicts = new List<ImportConflict>();
         var warnings = new List<string>();
@@ -262,19 +313,20 @@ public sealed class ProfileImportExportService
             conflicts.Add(new ImportConflict(err.Field, "VALIDATION_ERROR", err.Message));
         }
 
-        if (rawCandidate is null)
-        {
-            return CreateEmptyInvalidPreview(fieldErrors, conflicts, warnings);
-        }
+        ClientConfig? candidate = rawCandidate is null ? null : NormalizeCandidate(rawCandidate);
+        return (candidate, fieldErrors, conflicts, warnings);
+    }
 
-        ClientConfig candidate = NormalizeCandidate(rawCandidate);
-
-        if (checkCertificates && _certificateInventory is not null)
-        {
-            await ValidateProfileCertificatesAsync(candidate, fieldErrors, conflicts, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
+    private static ImportPreview CompletePreview(
+        ClientConfig candidate,
+        ClientConfig? currentConfig,
+        ConfigValidationContext? validationContext,
+        IReadOnlySet<string>? approvedGatewayHosts,
+        IReadOnlySet<string>? approvedTrustedRootFingerprints,
+        List<FieldValidationError> fieldErrors,
+        List<ImportConflict> conflicts,
+        List<string> warnings)
+    {
         ValidateApprovedReferences(
             candidate,
             approvedGatewayHosts,

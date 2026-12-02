@@ -487,6 +487,82 @@ public sealed class ManagementSecurityMiddlewareTests
     }
 
     [Fact]
+    public async Task InvokeAsync_PerActorRateLimiter_LimitsActorAWithoutBlockingActorB()
+    {
+        FakeClock clock = new();
+        (ManagementSecurityMiddleware middleware, CsrfTokenService csrf, Counter nextCount) = CreateMiddleware(clock);
+        string actorASid = AdminSid;
+        string actorBSid = "S-1-5-21-1000-2000-3000-1003";
+        string tokenA = csrf.IssueToken(actorASid);
+        string tokenB = csrf.IssueToken(actorBSid);
+
+        for (int i = 0; i < 10; i++)
+        {
+            DefaultHttpContext okContextA = CreateContext(
+                HttpMethods.Post,
+                remoteIp: IPAddress.Loopback,
+                host: "127.0.0.1:8787",
+                actorSid: actorASid,
+                origin: "http://127.0.0.1:8787",
+                csrfToken: tokenA);
+
+            await middleware.InvokeAsync(okContextA);
+            Assert.Equal(200, okContextA.Response.StatusCode);
+        }
+
+        // Actor A's 11th write is rate-limited with 429
+        DefaultHttpContext blockedA = CreateContext(
+            HttpMethods.Post,
+            remoteIp: IPAddress.Loopback,
+            host: "127.0.0.1:8787",
+            actorSid: actorASid,
+            origin: "http://127.0.0.1:8787",
+            csrfToken: tokenA);
+        await middleware.InvokeAsync(blockedA);
+        Assert.Equal(429, blockedA.Response.StatusCode);
+        TunnelProblem problemA = await ReadProblemAsync(blockedA);
+        Assert.Equal(ErrorCode.RateLimited, problemA.Code);
+
+        // Actor B still has an independent quota of 10 writes
+        for (int i = 0; i < 10; i++)
+        {
+            DefaultHttpContext okContextB = CreateContext(
+                HttpMethods.Post,
+                remoteIp: IPAddress.Loopback,
+                host: "127.0.0.1:8787",
+                actorSid: actorBSid,
+                origin: "http://127.0.0.1:8787",
+                csrfToken: tokenB);
+
+            await middleware.InvokeAsync(okContextB);
+            Assert.Equal(200, okContextB.Response.StatusCode);
+        }
+
+        Assert.Equal(20, nextCount.Value);
+    }
+
+    [Fact]
+    public void SlidingWindowWriteRateLimiter_PrunesExpiredActorsAndEnforcesMaxActorCap()
+    {
+        FakeClock clock = new();
+        SlidingWindowWriteRateLimiter limiter = new(clock, maxRequests: 2, window: TimeSpan.FromMinutes(1), maxActors: 3);
+
+        Assert.True(limiter.TryAcquire("S-1-5-21-1", out _));
+        Assert.True(limiter.TryAcquire("S-1-5-21-2", out _));
+        Assert.True(limiter.TryAcquire("S-1-5-21-3", out _));
+        Assert.Equal(3, limiter.TrackedActorCount);
+
+        // Adding a 4th actor while all 3 are still active evicts the oldest LRU actor to stay bounded at maxActors=3
+        Assert.True(limiter.TryAcquire("S-1-5-21-4", out _));
+        Assert.Equal(3, limiter.TrackedActorCount);
+
+        // Advance past window: expired actors are pruned on next acquisition
+        clock.Advance(TimeSpan.FromSeconds(61));
+        Assert.True(limiter.TryAcquire("S-1-5-21-5", out _));
+        Assert.Equal(1, limiter.TrackedActorCount);
+    }
+
+    [Fact]
     public async Task LiveKestrelLoopback_EnforcesCsrfOriginHostAndHeadersEndToEnd()
     {
         int port = FindFreeLoopbackPort();
@@ -712,9 +788,9 @@ public sealed class ManagementSecurityMiddlewareTests
             string? sid = principal?.FindFirstValue(ClaimTypes.PrimarySid);
             return sid switch
             {
-                AdminSid => new RoleResolutionResult(
+                AdminSid or "S-1-5-21-1000-2000-3000-1003" => new RoleResolutionResult(
                     ResolvedManagementRole.Admin,
-                    new AuthIdentity(AdminSid, @"DOMAIN\admin", ManagementRole.Admin, false)),
+                    new AuthIdentity(sid, $@"DOMAIN\{sid}", ManagementRole.Admin, false)),
                 OperatorSid => new RoleResolutionResult(
                     ResolvedManagementRole.Operator,
                     new AuthIdentity(OperatorSid, @"DOMAIN\operator", ManagementRole.Operator, false)),

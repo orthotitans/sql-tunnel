@@ -2,6 +2,7 @@ namespace SqlTunnel.Security.Tests.Identity;
 
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
+using SqlTunnel.Core.Observability;
 using SqlTunnel.Core.Security;
 using Xunit;
 
@@ -113,5 +114,23 @@ public sealed class SecretRedactorTests
         LogEventRecord sanitizedLog = SecretRedactor.Redact(log);
         Assert.DoesNotContain("dbo.Secrets", sanitizedLog.Message, StringComparison.Ordinal);
         Assert.Equal("prod-sql", sanitizedLog.RouteId);
+    }
+
+    [Theory]
+    [InlineData("Config json {\"db_password\": \"HiddenPass99\"}", "HiddenPass99")]
+    [InlineData("Auth error pwd='my-quoted-password' user=admin", "my-quoted-password")]
+    [InlineData("Conn failed Data Source=sql01;Initial Catalog=Master;Integrated Security=True;", "Initial Catalog=Master")]
+    [InlineData("Executed UPDATE dbo.Accounts SET Balance = 999 WHERE Id = 1", "Balance = 999")]
+    [InlineData("Executed EXEC sp_configure 'show advanced options', 1", "sp_configure")]
+    [InlineData("TDS payload 0x1201002f0000010000001a0006010020", "0x1201002f0000010000001a0006010020")]
+    [InlineData("Hex bytes 12 01 00 2F 00 00 01 00 0A 0B", "12 01 00 2F 00 00 01 00 0A 0B")]
+    public void Redact_SecretRedactorAndLogRedactorShareConsistentRules(string input, string forbiddenSubstring)
+    {
+        string secretRedacted = SecretRedactor.Redact(input);
+        string logRedacted = LogRedactor.Redact(input);
+
+        Assert.DoesNotContain(forbiddenSubstring, secretRedacted, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(forbiddenSubstring, logRedacted, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(secretRedacted, logRedacted);
     }
 }

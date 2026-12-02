@@ -2,7 +2,6 @@ namespace SqlTunnel.Core.Sessions;
 
 using System.Globalization;
 using System.Net;
-using System.Text;
 using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
@@ -376,10 +375,11 @@ public sealed class SessionRegistry : ISessionRegistry
 
     public PagedResult<SessionSnapshot> ListSessions(int limit = 50, string? cursor = null)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, 200);
-
-        (long Ticks, Guid Id)? after = DecodeCursor(cursor);
+        (bool HasKey, (long Ticks, Guid Id) Key) cursorState = OffsetCursorCodec.DecodeKeysetCursor<(long Ticks, Guid Id)>(
+            limit,
+            cursor,
+            TryParseCursorPayload,
+            "Invalid session pagination cursor.");
 
         List<SessionSnapshot> snapshots;
         lock (_sync)
@@ -397,33 +397,17 @@ public sealed class SessionRegistry : ISessionRegistry
             return timeCompare != 0 ? timeCompare : a.Id.CompareTo(b.Id);
         });
 
-        var page = new List<SessionSnapshot>(Math.Min(limit, snapshots.Count));
-        string? nextCursor = null;
-
-        foreach (SessionSnapshot snapshot in snapshots)
-        {
-            if (after.HasValue)
+        return OffsetCursorCodec.SliceAfterKey(
+            snapshots,
+            limit,
+            cursorState,
+            static (snapshot, after) =>
             {
-                long ticks = snapshot.StartedAt.UtcTicks;
-                if (ticks < after.Value.Ticks ||
-                    (ticks == after.Value.Ticks && snapshot.Id.CompareTo(after.Value.Id) <= 0))
-                {
-                    continue;
-                }
-            }
-
-            if (page.Count < limit)
-            {
-                page.Add(snapshot);
-            }
-            else
-            {
-                nextCursor = EncodeCursor(page[^1].StartedAt.UtcTicks, page[^1].Id);
-                break;
-            }
-        }
-
-        return new PagedResult<SessionSnapshot>(page, nextCursor);
+                int timeCompare = snapshot.StartedAt.UtcTicks.CompareTo(after.Ticks);
+                return timeCompare != 0 ? timeCompare : snapshot.Id.CompareTo(after.Id);
+            },
+            static snapshot => OffsetCursorCodec.EncodeUtf8Base64(
+                string.Create(CultureInfo.InvariantCulture, $"{snapshot.StartedAt.UtcTicks}:{snapshot.Id:N}")));
     }
 
     internal void RecordBytesUp(long bytes)
@@ -651,40 +635,23 @@ public sealed class SessionRegistry : ISessionRegistry
         return false;
     }
 
-    private static string EncodeCursor(long utcTicks, Guid id)
+    private static bool TryParseCursorPayload(string decoded, out (long Ticks, Guid Id) key)
     {
-        string raw = string.Create(CultureInfo.InvariantCulture, $"{utcTicks}:{id:N}");
-        return Convert.ToBase64String(Encoding.UTF8.GetBytes(raw));
-    }
-
-    private static (long Ticks, Guid Id)? DecodeCursor(string? cursor)
-    {
-        if (string.IsNullOrEmpty(cursor))
+        key = default;
+        int sep = decoded.IndexOf(':', StringComparison.Ordinal);
+        if (sep <= 0 || sep == decoded.Length - 1)
         {
-            return null;
+            return false;
         }
 
-        try
+        if (!long.TryParse(decoded.AsSpan(0, sep), NumberStyles.Integer, CultureInfo.InvariantCulture, out long ticks) ||
+            !Guid.TryParseExact(decoded.AsSpan(sep + 1), "N", out Guid id))
         {
-            string decoded = Encoding.UTF8.GetString(Convert.FromBase64String(cursor));
-            int sep = decoded.IndexOf(':', StringComparison.Ordinal);
-            if (sep <= 0 || sep == decoded.Length - 1)
-            {
-                throw new ArgumentException("Invalid session pagination cursor.", nameof(cursor));
-            }
-
-            if (!long.TryParse(decoded.AsSpan(0, sep), NumberStyles.Integer, CultureInfo.InvariantCulture, out long ticks) ||
-                !Guid.TryParseExact(decoded.AsSpan(sep + 1), "N", out Guid id))
-            {
-                throw new ArgumentException("Invalid session pagination cursor.", nameof(cursor));
-            }
-
-            return (ticks, id);
+            return false;
         }
-        catch (FormatException ex)
-        {
-            throw new ArgumentException("Invalid session pagination cursor.", nameof(cursor), ex);
-        }
+
+        key = (ticks, id);
+        return true;
     }
 
     private sealed class PendingLease(SessionRegistry registry) : IDisposable

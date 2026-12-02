@@ -292,5 +292,50 @@ public sealed class ManagementHostSecurityAndSpaTests
             await ManagementApiIntegrationTests.AssertProblemResponseAsync(resp, HttpStatusCode.TooManyRequests, ErrorCode.RateLimited);
             Assert.True(resp.Headers.Contains("Retry-After"));
         }
+
+        // 3. Different ActorSid (Actor B) still succeeds even after Actor A exhausted 10/min quota
+        const string actorBSid = "S-1-5-21-9003";
+        string actorBCsrf = await harness.FetchCsrfTokenAsync(actorBSid, AdminRole);
+        using (HttpRequestMessage actorBReq = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/config/validate", actorBSid, AdminRole, actorBCsrf,
+            new StringContent("{}", Encoding.UTF8, "application/json")))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(actorBReq);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task StaticAssets_SiblingPrefixTraversalAttempt_IsRejectedAndNeverReadsOutsideWwwRoot()
+    {
+        await using var harness = await ManagementTestHarness.CreateAsync();
+        string siblingSecretDir = harness.WwwRootPath + "-secret";
+        Directory.CreateDirectory(siblingSecretDir);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(siblingSecretDir, "leak.js"), "console.log('TOP_SECRET_LEAK');");
+            string siblingName = Path.GetFileName(siblingSecretDir);
+
+            foreach (string probePath in new[]
+            {
+                $"/../{siblingName}/leak.js",
+                $"/%2e%2e/{siblingName}/leak.js",
+                $"/..\\{siblingName}\\leak.js"
+            })
+            {
+                using HttpRequestMessage req = harness.CreateAuthorizedRequest(HttpMethod.Get, probePath, AdminSid, AdminRole);
+                using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+                Assert.NotEqual(HttpStatusCode.OK, resp.StatusCode);
+                string body = await resp.Content.ReadAsStringAsync();
+                Assert.DoesNotContain("TOP_SECRET_LEAK", body, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(siblingSecretDir))
+            {
+                Directory.Delete(siblingSecretDir, recursive: true);
+            }
+        }
     }
 }

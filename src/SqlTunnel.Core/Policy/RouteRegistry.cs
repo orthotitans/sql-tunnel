@@ -61,37 +61,19 @@ public sealed class RouteRegistry : IRouteRegistry
         return list;
     }
 
-    public PagedResult<RouteRuntimeStatus> ListRoutes(int limit = 50, string? cursor = null)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, 200);
-
-        string? afterId = DecodeCursor(cursor);
-        IReadOnlyList<RouteRuntimeStatus> all = GetAllRoutes();
-
-        var items = new List<RouteRuntimeStatus>(Math.Min(limit, all.Count));
-        string? nextCursor = null;
-
-        foreach (RouteRuntimeStatus route in all)
-        {
-            if (afterId is not null && string.CompareOrdinal(route.Id, afterId) <= 0)
+    public PagedResult<RouteRuntimeStatus> ListRoutes(int limit = 50, string? cursor = null) =>
+        OffsetCursorCodec.PaginateAfterKey(
+            GetAllRoutes(),
+            limit,
+            cursor,
+            static (string decoded, out string key) =>
             {
-                continue;
-            }
-
-            if (items.Count < limit)
-            {
-                items.Add(route);
-            }
-            else
-            {
-                nextCursor = EncodeCursor(items[^1].Id);
-                break;
-            }
-        }
-
-        return new PagedResult<RouteRuntimeStatus>(items, nextCursor);
-    }
+                key = decoded;
+                return true;
+            },
+            static (route, afterId) => string.CompareOrdinal(route.Id, afterId),
+            static route => OffsetCursorCodec.EncodeUtf8Base64(route.Id),
+            "Invalid route pagination cursor.");
 
     public void SyncFromConfig(TunnelConfig config)
     {
@@ -345,27 +327,6 @@ public sealed class RouteRegistry : IRouteRegistry
             SqlExpectedServerName: sqlExpectedServerName);
     }
 
-    private static string EncodeCursor(string id) =>
-        Convert.ToBase64String(Encoding.UTF8.GetBytes(id));
-
-    private static string? DecodeCursor(string? cursor)
-    {
-        if (string.IsNullOrEmpty(cursor))
-        {
-            return null;
-        }
-
-        try
-        {
-            byte[] bytes = Convert.FromBase64String(cursor);
-            return Encoding.UTF8.GetString(bytes);
-        }
-        catch (FormatException ex)
-        {
-            throw new ArgumentException("Invalid route pagination cursor.", nameof(cursor), ex);
-        }
-    }
-
     private sealed class RouteRuntimeEntry(string id)
     {
         public Lock Sync { get; } = new();
@@ -407,5 +368,98 @@ public sealed class RouteRegistry : IRouteRegistry
         public string? TargetHost { get; set; }
 
         public int? TargetPort { get; set; }
+    }
+}
+
+internal static class OffsetCursorCodec
+{
+    public const int MaxLimit = 200;
+
+    public delegate bool TryParseCursorPayload<TKey>(string decodedPayload, out TKey key);
+
+    public static void ValidateLimit(int limit)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, MaxLimit);
+    }
+
+    public static string EncodeUtf8Base64(string payload) =>
+        Convert.ToBase64String(Encoding.UTF8.GetBytes(payload));
+
+    public static (bool HasKey, TKey Key) DecodeKeysetCursor<TKey>(
+        int limit,
+        string? cursor,
+        TryParseCursorPayload<TKey> tryParse,
+        string invalidCursorMessage)
+    {
+        ValidateLimit(limit);
+
+        if (string.IsNullOrEmpty(cursor))
+        {
+            return (false, default!);
+        }
+
+        string decoded;
+        try
+        {
+            byte[] bytes = Convert.FromBase64String(cursor);
+            decoded = Encoding.UTF8.GetString(bytes);
+        }
+        catch (FormatException ex)
+        {
+            throw new ArgumentException(invalidCursorMessage, nameof(cursor), ex);
+        }
+
+        if (!tryParse(decoded, out TKey key))
+        {
+            throw new ArgumentException(invalidCursorMessage, nameof(cursor));
+        }
+
+        return (true, key);
+    }
+
+    public static PagedResult<TItem> SliceAfterKey<TItem, TKey>(
+        IReadOnlyList<TItem> sortedItems,
+        int limit,
+        (bool HasKey, TKey Key) cursorState,
+        Func<TItem, TKey, int> compareItemToKey,
+        Func<TItem, string> encodeItemCursor)
+    {
+        var page = new List<TItem>(Math.Min(limit, sortedItems.Count));
+        string? nextCursor = null;
+
+        for (int i = 0; i < sortedItems.Count; i++)
+        {
+            TItem item = sortedItems[i];
+            if (cursorState.HasKey && compareItemToKey(item, cursorState.Key) <= 0)
+            {
+                continue;
+            }
+
+            if (page.Count < limit)
+            {
+                page.Add(item);
+            }
+            else
+            {
+                nextCursor = encodeItemCursor(page[^1]);
+                break;
+            }
+        }
+
+        return new PagedResult<TItem>(page, nextCursor);
+    }
+
+    public static PagedResult<TItem> PaginateAfterKey<TItem, TKey>(
+        IReadOnlyList<TItem> sortedItems,
+        int limit,
+        string? cursor,
+        TryParseCursorPayload<TKey> tryParse,
+        Func<TItem, TKey, int> compareItemToKey,
+        Func<TItem, string> encodeItemCursor,
+        string invalidCursorMessage)
+    {
+        (bool HasKey, TKey Key) cursorState = DecodeKeysetCursor(limit, cursor, tryParse, invalidCursorMessage);
+        return SliceAfterKey(sortedItems, limit, cursorState, compareItemToKey, encodeItemCursor);
     }
 }

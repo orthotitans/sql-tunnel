@@ -95,47 +95,126 @@ public static class ManagementHttpContextExtensions
 
 public sealed class SlidingWindowWriteRateLimiter
 {
+    public const int DefaultMaxActors = 1024;
+
     private readonly IClock _clock;
     private readonly int _maxRequests;
     private readonly long _windowTicks;
-    private readonly Queue<long> _timestamps = new();
+    private readonly int _maxActors;
+    private readonly Dictionary<string, LinkedListNode<ActorWindow>> _actors;
+    private readonly LinkedList<ActorWindow> _lruList = new();
     private readonly Lock _gate = new();
+    private long _lastPruneTicks;
 
-    public SlidingWindowWriteRateLimiter(IClock clock, int maxRequests, TimeSpan window)
+    public SlidingWindowWriteRateLimiter(
+        IClock clock,
+        int maxRequests,
+        TimeSpan window,
+        int maxActors = DefaultMaxActors)
     {
         ArgumentNullException.ThrowIfNull(clock);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(maxRequests, 0);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(window, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(maxActors, 0);
 
         _clock = clock;
         _maxRequests = maxRequests;
         _windowTicks = window.Ticks;
+        _maxActors = maxActors;
+        _actors = new Dictionary<string, LinkedListNode<ActorWindow>>(Math.Min(maxActors, 64), StringComparer.Ordinal);
+        _lastPruneTicks = clock.UtcNow.UtcTicks;
     }
 
-    public bool TryAcquire(out int retryAfterSeconds)
+    public int TrackedActorCount
     {
+        get
+        {
+            lock (_gate)
+            {
+                return _actors.Count;
+            }
+        }
+    }
+
+    public bool TryAcquire(out int retryAfterSeconds) =>
+        TryAcquire("__global__", out retryAfterSeconds);
+
+    public bool TryAcquire(string actorSid, out int retryAfterSeconds)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(actorSid);
+
+        string normalizedSid = actorSid.Trim().ToUpperInvariant();
         long nowTicks = _clock.UtcNow.UtcTicks;
         long cutoffTicks = nowTicks - _windowTicks;
 
         lock (_gate)
         {
-            while (_timestamps.Count > 0 && _timestamps.Peek() <= cutoffTicks)
+            if (_actors.Count > 0 &&
+                (nowTicks - _lastPruneTicks >= _windowTicks || _actors.Count >= _maxActors))
             {
-                _timestamps.Dequeue();
+                PruneExpiredActorsLocked(cutoffTicks);
+                _lastPruneTicks = nowTicks;
             }
 
-            if (_timestamps.Count >= _maxRequests)
+            if (_actors.TryGetValue(normalizedSid, out LinkedListNode<ActorWindow>? existingNode))
             {
-                long oldestTicks = _timestamps.Peek();
-                long remainingTicks = Math.Max(TimeSpan.TicksPerSecond, (oldestTicks + _windowTicks) - nowTicks);
-                retryAfterSeconds = (int)Math.Ceiling((double)remainingTicks / TimeSpan.TicksPerSecond);
-                return false;
+                _lruList.Remove(existingNode);
+                _lruList.AddFirst(existingNode);
+
+                ActorWindow window = existingNode.Value;
+                window.LastActivityTicks = nowTicks;
+
+                while (window.Timestamps.Count > 0 && window.Timestamps.Peek() <= cutoffTicks)
+                {
+                    window.Timestamps.Dequeue();
+                }
+
+                if (window.Timestamps.Count >= _maxRequests)
+                {
+                    long oldestTicks = window.Timestamps.Peek();
+                    long remainingTicks = Math.Max(TimeSpan.TicksPerSecond, (oldestTicks + _windowTicks) - nowTicks);
+                    retryAfterSeconds = (int)Math.Ceiling((double)remainingTicks / TimeSpan.TicksPerSecond);
+                    return false;
+                }
+
+                window.Timestamps.Enqueue(nowTicks);
+                retryAfterSeconds = 0;
+                return true;
             }
 
-            _timestamps.Enqueue(nowTicks);
+            if (_actors.Count >= _maxActors && _lruList.Last is LinkedListNode<ActorWindow> lruNode)
+            {
+                _lruList.RemoveLast();
+                _actors.Remove(lruNode.Value.ActorSid);
+            }
+
+            var created = new ActorWindow(normalizedSid, nowTicks);
+            created.Timestamps.Enqueue(nowTicks);
+            var createdNode = new LinkedListNode<ActorWindow>(created);
+            _lruList.AddFirst(createdNode);
+            _actors.Add(normalizedSid, createdNode);
+
             retryAfterSeconds = 0;
             return true;
         }
+    }
+
+    private void PruneExpiredActorsLocked(long cutoffTicks)
+    {
+        while (_lruList.Last is LinkedListNode<ActorWindow> tail && tail.Value.LastActivityTicks <= cutoffTicks)
+        {
+            _lruList.RemoveLast();
+            _actors.Remove(tail.Value.ActorSid);
+        }
+    }
+
+    private sealed class ActorWindow(string actorSid, long lastActivityTicks)
+    {
+        public string ActorSid { get; } = actorSid;
+
+        public long LastActivityTicks { get; set; } = lastActivityTicks;
+
+        public Queue<long> Timestamps { get; } = new();
     }
 }
 
@@ -361,7 +440,7 @@ public sealed class ManagementSecurityMiddleware
                 return;
             }
 
-            if (!_writeRateLimiter.TryAcquire(out int retryAfterSeconds))
+            if (!_writeRateLimiter.TryAcquire(identity.ActorSid, out int retryAfterSeconds))
             {
                 context.Response.Headers["Retry-After"] = retryAfterSeconds.ToString(CultureInfo.InvariantCulture);
                 await WriteProblemAsync(

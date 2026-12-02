@@ -376,9 +376,16 @@ public static class ManagementEndpointMapper
         if (wwwroot is not null)
         {
             string fullRoot = Path.GetFullPath(wwwroot);
+            string fullRootWithSeparator = Path.EndsInDirectorySeparator(fullRoot)
+                ? fullRoot
+                : fullRoot + Path.DirectorySeparatorChar;
             string candidatePath = Path.GetFullPath(Path.Combine(fullRoot, relativePath.Replace('/', Path.DirectorySeparatorChar)));
 
-            if (candidatePath.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase) && File.Exists(candidatePath))
+            StringComparison pathComparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            if (candidatePath.StartsWith(fullRootWithSeparator, pathComparison) && File.Exists(candidatePath))
             {
                 await WritePhysicalFileAsync(ctx, candidatePath);
                 return;
