@@ -163,4 +163,50 @@ test.describe('6-Step Setup Wizard (MGT-08)', () => {
       await server.stop();
     }
   });
+
+  test('preserves draft across dirty Cancel modal Escape/Continue and exposes aria-invalid on Step 1 errors', async ({
+    page,
+  }) => {
+    const server = await startServer(createClientState({ initialized: false }));
+    const monitor = attachRuntimeMonitor(page);
+
+    try {
+      await page.goto(server.baseUrl);
+      await page.getByRole('button', { name: 'Launch Setup Wizard' }).click();
+      await expect(page.getByTestId('wizard-step-0')).toBeVisible();
+
+      const instanceInput = page.getByLabel('Instance ID');
+      await instanceInput.fill('INVALID!');
+      await page.getByRole('button', { name: 'Next' }).click();
+      await expect(instanceInput).toHaveAttribute('aria-invalid', 'true');
+      await expect(page.locator('.field__error')).toContainText('Instance ID');
+
+      await instanceInput.fill('workstation-draft');
+      await expect(page.getByText('Unsaved Draft')).toBeVisible();
+
+      // Cancel opens accessible ConfirmModal; Escape dismisses modal keeping draft intact
+      const cancelBtn = page.getByRole('button', { name: 'Cancel', exact: true });
+      await cancelBtn.click();
+      const confirmDialog = page.getByRole('dialog');
+      await expect(confirmDialog).toBeVisible();
+      await expect(confirmDialog).toHaveAttribute('aria-modal', 'true');
+      await expect(confirmDialog).toContainText('Discard setup draft?');
+
+      await page.keyboard.press('Escape');
+      await expect(confirmDialog).toBeHidden();
+      await expect(cancelBtn).toBeFocused();
+      await expect(instanceInput).toHaveValue('workstation-draft');
+
+      // Continue Setup button also keeps draft intact
+      await cancelBtn.click();
+      await expect(confirmDialog).toBeVisible();
+      await confirmDialog.getByRole('button', { name: 'Continue Setup' }).click();
+      await expect(confirmDialog).toBeHidden();
+      await expect(instanceInput).toHaveValue('workstation-draft');
+
+      expect(monitor.pageErrors).toEqual([]);
+    } finally {
+      await server.stop();
+    }
+  });
 });

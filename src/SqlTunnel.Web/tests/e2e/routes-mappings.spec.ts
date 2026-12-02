@@ -247,4 +247,107 @@ test.describe('Routes, Mappings, Protected Confirmations, Drain & Connection Str
       await server.stop();
     }
   });
+
+  test('supports IPv6 [::1] mapping copy, connection strings, validation errors, and dirty Escape confirmation', async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      const copied: string[] = [];
+      (window as unknown as { __copiedTexts: string[] }).__copiedTexts = copied;
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            copied.push(text);
+          },
+        },
+      });
+    });
+
+    const server = await startServer(createClientState());
+    const monitor = attachRuntimeMonitor(page);
+
+    try {
+      await page.goto(server.baseUrl);
+      await page.locator('button[data-nav-tab="routes"]').click();
+      await expect(page.getByRole('heading', { name: 'Local Mappings' })).toBeVisible();
+
+      const addBtn = page.getByRole('button', { name: 'Add Mapping' });
+
+      // 1. Clean Escape closes modal immediately and restores focus
+      await addBtn.click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(dialog).toBeHidden();
+      await expect(addBtn).toBeFocused();
+
+      // 2. Dirty Escape opens discard confirmation without discarding edits
+      await addBtn.click();
+      await expect(dialog).toBeVisible();
+      await dialog.getByLabel('Mapping ID').fill('INVALID ID!');
+      await dialog.getByLabel('Label').focus();
+      await expect(dialog.locator('.st-field-error')).toContainText('Use 1–64 lowercase');
+
+      await page.keyboard.press('Escape');
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByText('You have unsaved changes. Discard edits and close?')).toBeVisible();
+      await dialog.getByRole('button', { name: 'Keep Editing' }).click();
+      await expect(dialog.getByLabel('Mapping ID')).toHaveValue('INVALID ID!');
+
+      await page.keyboard.press('Escape');
+      await dialog.getByRole('button', { name: 'Discard Changes' }).click();
+      await expect(dialog).toBeHidden();
+      await expect(addBtn).toBeFocused();
+
+      // 3. Create IPv6 [::1] mapping and verify canonical bracketed SSMS copy + driver strings
+      await addBtn.click();
+      await dialog.getByLabel('Mapping ID').fill('sql-ipv6');
+      await dialog.getByLabel('Label').fill('SQL IPv6 Loopback');
+      await dialog.getByLabel('Remote Route ID').fill('sql-dev');
+      await dialog.getByLabel('Local Bind Address').selectOption('::1');
+      await dialog.getByLabel('Local Port').fill('14336');
+      await dialog.getByLabel('SQL Expected Server Name (optional)').fill('sql-ipv6.corp.internal');
+      await dialog.getByRole('button', { name: 'Create Mapping' }).click();
+      await expect(dialog).toBeHidden();
+
+      const ipv6Card = page.getByTestId('route-card-sql-ipv6');
+      await expect(ipv6Card).toBeVisible();
+      await expect(ipv6Card).toContainText('tcp:[::1],14336');
+
+      const copyCardBtn = ipv6Card.getByRole('button', { name: 'Copy tcp:[::1],14336' });
+      await copyCardBtn.click();
+      await expect(ipv6Card.getByRole('button', { name: 'Copied Endpoint' })).toBeVisible();
+
+      const connBtn = ipv6Card.getByRole('button', { name: /Connection Strings/i });
+      await connBtn.click();
+      const connDialog = page.getByRole('dialog');
+      await expect(connDialog).toBeVisible();
+
+      await expect(connDialog.getByTestId('conn-value-ssms-addr')).toHaveText('tcp:[::1],14336');
+      await expect(connDialog.getByTestId('conn-value-ssms-cmd')).toHaveText('ssms.exe -S [::1],14336');
+      await expect(connDialog.getByTestId('conn-value-ado')).toContainText('Server=[::1],14336;');
+      await expect(connDialog.getByTestId('conn-value-ado')).toContainText(
+        'Encrypt=True;TrustServerCertificate=False',
+      );
+      await expect(connDialog.getByTestId('conn-value-odbc')).toContainText('Server=tcp:[::1],14336;');
+      await expect(connDialog.getByTestId('conn-value-jdbc')).toContainText(
+        'jdbc:sqlserver://[::1]:14336;',
+      );
+
+      await connDialog.getByRole('button', { name: 'Copy SSMS Server Address' }).click();
+      const copied = await page.evaluate(
+        () => (window as unknown as { __copiedTexts: string[] }).__copiedTexts,
+      );
+      expect(copied).toEqual(['tcp:[::1],14336', 'tcp:[::1],14336']);
+
+      await page.keyboard.press('Escape');
+      await expect(connDialog).toBeHidden();
+      await expect(connBtn).toBeFocused();
+
+      monitor.assertClean();
+    } finally {
+      await server.stop();
+    }
+  });
 });

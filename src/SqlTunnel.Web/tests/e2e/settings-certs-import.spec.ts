@@ -127,4 +127,109 @@ test.describe('Settings, Certificates, Profile Import Preview & Theme Persistenc
       await server.stop();
     }
   });
+
+  test('verifies ImportPreview OpenAPI warnings, conflicts, and diff IDs on import-preview', async ({
+    page,
+  }) => {
+    const server = await startServer(createClientState());
+    const monitor = attachRuntimeMonitor(page);
+
+    try {
+      await page.goto(server.baseUrl);
+      await page.locator('button[data-nav-tab="settings"]').click();
+      await page.getByRole('tab', { name: 'Profile Import / Export' }).click();
+
+      await page.getByRole('button', { name: 'Export Profile' }).click();
+      const exportedPre = page.getByLabel('Exported sanitized profile JSON');
+      await expect(exportedPre).toBeVisible();
+      const candidate = JSON.parse(await exportedPre.innerText()) as {
+        profiles: Array<{ id: string; certificate: { fingerprintSha256: string } }>;
+        mappings: Array<{
+          id: string;
+          label: string;
+          environment: string;
+          profileId: string;
+          routeId: string;
+          bindAddress: string;
+          localPort: number;
+          enabled: boolean;
+        }>;
+        localTrustAccepted: boolean;
+        [key: string]: unknown;
+      };
+
+      // Omit dr-vm profile, move sql-dev to 14341, and add sql-analytics taking over 127.0.0.1:14331
+      candidate.profiles = candidate.profiles.filter((p) => p.id === 'cloud-vm');
+      candidate.mappings = [
+        {
+          ...candidate.mappings[0]!,
+          label: 'SQL Dev Updated Label',
+          localPort: 14341,
+        },
+        {
+          id: 'sql-analytics',
+          label: 'SQL Analytics Reassigned Port',
+          environment: 'dev',
+          profileId: 'cloud-vm',
+          routeId: 'sql-analytics',
+          bindAddress: '127.0.0.1',
+          localPort: 14331,
+          enabled: true,
+        },
+      ];
+
+      await page.getByLabel('Profile JSON Candidate').fill(JSON.stringify(candidate, null, 2));
+      const [previewRes] = await Promise.all([
+        page.waitForResponse(
+          (res) => res.url().endsWith('/api/v1/profiles/import-preview') && res.request().method() === 'POST',
+        ),
+        page.getByRole('button', { name: 'Preview Import' }).click(),
+      ]);
+
+      expect(previewRes.status()).toBe(200);
+      const previewJson = (await previewRes.json()) as {
+        valid: boolean;
+        warnings?: string[];
+        conflicts?: Array<{ field: string; code: string; message: string }>;
+        addedMappingIds?: string[];
+        updatedMappingIds?: string[];
+      };
+      expect(previewJson.valid).toBe(true);
+      expect(previewJson.addedMappingIds).toContain('sql-analytics');
+      expect(previewJson.updatedMappingIds).toContain('sql-dev');
+      expect(previewJson.warnings?.some((w) => w.includes("'dr-vm'"))).toBe(true);
+      expect(
+        previewJson.conflicts?.some(
+          (c) => c.code === 'ENDPOINT_REASSIGNMENT' && c.field === '/mappings/sql-analytics/localPort',
+        ),
+      ).toBe(true);
+
+      const diffSection = page.getByTestId('import-diff-section');
+      await expect(diffSection).toBeVisible();
+      await expect(diffSection).toContainText('SQL Dev Updated Label');
+
+      // Now submit an ineligible/expired certificate reference and verify INELIGIBLE_CERTIFICATE conflict + UI rejection
+      candidate.profiles[0]!.certificate.fingerprintSha256 = EXPIRED_CERT_FP;
+      await page.getByLabel('Profile JSON Candidate').fill(JSON.stringify(candidate, null, 2));
+      const [rejectedRes] = await Promise.all([
+        page.waitForResponse(
+          (res) => res.url().endsWith('/api/v1/profiles/import-preview') && res.request().method() === 'POST',
+        ),
+        page.getByRole('button', { name: 'Preview Import' }).click(),
+      ]);
+
+      expect(rejectedRes.status()).toBe(200);
+      const rejectedJson = (await rejectedRes.json()) as {
+        valid: boolean;
+        conflicts?: Array<{ field: string; code: string; message: string }>;
+      };
+      expect(rejectedJson.valid).toBe(false);
+      expect(rejectedJson.conflicts?.some((c) => c.code === 'INELIGIBLE_CERTIFICATE')).toBe(true);
+      await expect(page.getByRole('alert')).toContainText('[IMPORT REJECTED]');
+
+      monitor.assertClean();
+    } finally {
+      await server.stop();
+    }
+  });
 });

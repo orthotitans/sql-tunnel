@@ -42,6 +42,18 @@ export interface TestServerState {
   diagnosticOverrides?: Record<string, Diagnostic | { status: number; problem: Problem }>;
   /** Optional rate-limit simulation on POST /routes/:id/test. */
   rateLimitNextTest?: boolean;
+  /** Optional overrides for POST /profiles/import-preview extension fields. */
+  importPreviewOverrides?: Partial<
+    Pick<
+      ImportPreview,
+      | 'warnings'
+      | 'conflicts'
+      | 'addedProfileIds'
+      | 'updatedProfileIds'
+      | 'addedMappingIds'
+      | 'updatedMappingIds'
+    >
+  >;
 }
 
 const UUID_1 = '11111111-1111-4111-8111-111111111111';
@@ -293,6 +305,183 @@ function syncRoutesFromConfig(config: Config, prevRoutes: RouteSummary[]): Route
   });
 }
 
+const verifiedPreviewOrigins = new Set<string>();
+
+async function verifyPreviewIsSqlTunnel(previewOrigin: string): Promise<void> {
+  if (verifiedPreviewOrigins.has(previewOrigin)) {
+    return;
+  }
+  const targetUrl = new URL('/', previewOrigin);
+  const { statusCode, body } = await new Promise<{ statusCode: number; body: string }>(
+    (resolve, reject) => {
+      const req = http.get(targetUrl, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('end', () => {
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      });
+      req.setTimeout(5_000, () => {
+        req.destroy(new Error(`Timed out verifying preview server at ${previewOrigin}`));
+      });
+      req.on('error', reject);
+    },
+  );
+  if (statusCode !== 200 || !body.includes('SQL Tunnel')) {
+    throw new Error(
+      `Preview origin ${previewOrigin} is not serving SqlTunnel.Web (status=${statusCode}). Refusing to run E2E tests against an unrelated process.`,
+    );
+  }
+  verifiedPreviewOrigins.add(previewOrigin);
+}
+
+type ImportConflict = NonNullable<ImportPreview['conflicts']>[number];
+
+function computeImportPreview(body: unknown, state: TestServerState): ImportPreview {
+  const validation = validateCandidateConfig(body, state.status.role);
+  const fieldErrors = [...validation.fieldErrors];
+  const warnings: string[] = [];
+  const conflicts: ImportConflict[] = fieldErrors.map((fe) => ({
+    field: fe.field,
+    code: 'VALIDATION_ERROR',
+    message: fe.message,
+  }));
+
+  let addedProfileIds: string[] | undefined;
+  let updatedProfileIds: string[] | undefined;
+  let addedMappingIds: string[] | undefined;
+  let updatedMappingIds: string[] | undefined;
+  let candidateValid = validation.valid;
+  let normalizedCandidate = validation.normalized;
+
+  if (normalizedCandidate && normalizedCandidate.role === 'client') {
+    const currentClient = state.config?.role === 'client' ? state.config : null;
+
+    if (!normalizedCandidate.localTrustAccepted && normalizedCandidate.mappings.some((m) => m.enabled)) {
+      warnings.push(
+        'localTrustAccepted is false; explicit local trust acceptance is required before activating local listeners.',
+      );
+    }
+
+    if (currentClient) {
+      if (!currentClient.localTrustAccepted && normalizedCandidate.localTrustAccepted) {
+        warnings.push(
+          'Imported candidate sets localTrustAccepted=true; confirm local workstation trust policy before committing.',
+        );
+      }
+      if (JSON.stringify(currentClient.features) !== JSON.stringify(normalizedCandidate.features)) {
+        warnings.push(
+          'Imported candidate modifies enabled feature flags compared to current configuration.',
+        );
+      }
+      if (normalizedCandidate.revision !== currentClient.revision) {
+        warnings.push(
+          `Candidate revision (${normalizedCandidate.revision}) differs from current revision (${currentClient.revision}); commit must match current revision.`,
+        );
+      }
+
+      const prevProfiles = new Map(currentClient.profiles.map((p) => [p.id, p]));
+      const nextProfileIds = new Set<string>();
+      addedProfileIds = [];
+      updatedProfileIds = [];
+      for (const p of normalizedCandidate.profiles) {
+        nextProfileIds.add(p.id);
+        const prev = prevProfiles.get(p.id);
+        if (!prev) {
+          addedProfileIds.push(p.id);
+        } else if (JSON.stringify(prev) !== JSON.stringify(p)) {
+          updatedProfileIds.push(p.id);
+        }
+      }
+      for (const prevId of prevProfiles.keys()) {
+        if (!nextProfileIds.has(prevId)) {
+          warnings.push(
+            `Existing profile '${prevId}' is omitted from imported candidate and will be removed on commit.`,
+          );
+        }
+      }
+
+      const prevMappings = new Map(currentClient.mappings.map((m) => [m.id, m]));
+      const prevEndpointOwners = new Map(
+        currentClient.mappings.map((m) => [`${m.bindAddress}:${m.localPort}`, m.id]),
+      );
+      const nextMappingIds = new Set<string>();
+      addedMappingIds = [];
+      updatedMappingIds = [];
+      for (const m of normalizedCandidate.mappings) {
+        nextMappingIds.add(m.id);
+        const owner = prevEndpointOwners.get(`${m.bindAddress}:${m.localPort}`);
+        if (owner && owner !== m.id) {
+          const msg = `Incoming mapping '${m.id}' reuses local endpoint '${m.bindAddress}:${m.localPort}' currently assigned to '${owner}'.`;
+          conflicts.push({
+            field: `/mappings/${m.id}/localPort`,
+            code: 'ENDPOINT_REASSIGNMENT',
+            message: msg,
+          });
+          warnings.push(msg);
+        }
+        const prev = prevMappings.get(m.id);
+        if (!prev) {
+          addedMappingIds.push(m.id);
+        } else if (JSON.stringify(prev) !== JSON.stringify(m)) {
+          updatedMappingIds.push(m.id);
+        }
+      }
+      for (const prevId of prevMappings.keys()) {
+        if (!nextMappingIds.has(prevId)) {
+          warnings.push(
+            `Existing mapping '${prevId}' is omitted from imported candidate and will be removed on commit.`,
+          );
+        }
+      }
+    } else {
+      addedProfileIds = normalizedCandidate.profiles.map((p) => p.id);
+      addedMappingIds = normalizedCandidate.mappings.map((m) => m.id);
+    }
+
+    normalizedCandidate.profiles.forEach((p, idx) => {
+      const cert = state.certificates.find(
+        (c) =>
+          c.store === p.certificate.store &&
+          c.fingerprintSha256.toUpperCase() === p.certificate.fingerprintSha256.toUpperCase(),
+      );
+      if (cert && (!cert.eligible || !cert.hasAccessibleKey)) {
+        const ptr = `/profiles/${idx}/certificate/fingerprintSha256`;
+        const msg = `Certificate '${p.certificate.fingerprintSha256}' for profile '${p.id}' is ineligible or lacks an accessible private key.`;
+        fieldErrors.push({ field: ptr, message: msg });
+        conflicts.push({ field: ptr, code: 'INELIGIBLE_CERTIFICATE', message: msg });
+        candidateValid = false;
+      }
+    });
+    if (!candidateValid) {
+      normalizedCandidate = null;
+    }
+  }
+
+  const overrides = state.importPreviewOverrides;
+  const resolvedWarnings = overrides?.warnings ?? (warnings.length > 0 ? warnings : undefined);
+  const resolvedConflicts = overrides?.conflicts ?? (conflicts.length > 0 ? conflicts : undefined);
+  const resolvedAddedProfiles = overrides?.addedProfileIds ?? addedProfileIds;
+  const resolvedUpdatedProfiles = overrides?.updatedProfileIds ?? updatedProfileIds;
+  const resolvedAddedMappings = overrides?.addedMappingIds ?? addedMappingIds;
+  const resolvedUpdatedMappings = overrides?.updatedMappingIds ?? updatedMappingIds;
+
+  return {
+    valid: candidateValid,
+    fieldErrors,
+    candidate: normalizedCandidate,
+    ...(resolvedWarnings ? { warnings: resolvedWarnings } : {}),
+    ...(resolvedConflicts ? { conflicts: resolvedConflicts } : {}),
+    ...(resolvedAddedProfiles ? { addedProfileIds: resolvedAddedProfiles } : {}),
+    ...(resolvedUpdatedProfiles ? { updatedProfileIds: resolvedUpdatedProfiles } : {}),
+    ...(resolvedAddedMappings ? { addedMappingIds: resolvedAddedMappings } : {}),
+    ...(resolvedUpdatedMappings ? { updatedMappingIds: resolvedUpdatedMappings } : {}),
+  };
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
@@ -311,9 +500,19 @@ export class SqlTunnelTestServer {
   private seq = 1;
   private port = 0;
 
-  constructor(initialState: TestServerState, previewOrigin = 'http://127.0.0.1:4173') {
+  constructor(initialState: TestServerState, previewOrigin?: string) {
+    const resolvedOrigin =
+      previewOrigin?.trim() ||
+      process.env.SQLTUNNEL_WEB_URL?.trim() ||
+      process.env.SQLTUNNEL_PREVIEW_ORIGIN?.trim() ||
+      '';
+    if (!resolvedOrigin) {
+      throw new Error(
+        'SqlTunnelTestServer requires an explicit previewOrigin (or SQLTUNNEL_WEB_URL / SQLTUNNEL_PREVIEW_ORIGIN).',
+      );
+    }
     this.state = initialState;
-    this.previewOrigin = previewOrigin;
+    this.previewOrigin = resolvedOrigin;
   }
 
   public get baseUrl(): string {
@@ -321,6 +520,7 @@ export class SqlTunnelTestServer {
   }
 
   public async start(): Promise<string> {
+    await verifyPreviewIsSqlTunnel(this.previewOrigin);
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
@@ -957,12 +1157,7 @@ export class SqlTunnelTestServer {
         this.sendProblem(res, reqMeta, 409, 'FEATURE_DISABLED', 'Feature disabled', 'profileImportExport flag is off.');
         return;
       }
-      const validation = validateCandidateConfig(body, this.state.status.role);
-      const preview: ImportPreview = {
-        valid: validation.valid,
-        fieldErrors: validation.fieldErrors,
-        candidate: validation.normalized,
-      };
+      const preview = computeImportPreview(body, this.state);
       this.sendJson(res, reqMeta, 200, preview);
       return;
     }
