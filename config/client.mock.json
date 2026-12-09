@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 1,
+  "revision": 4,
+  "instanceId": "dba-workstation-04",
+  "management": {
+    "enabled": true,
+    "bindAddress": "127.0.0.1",
+    "port": 8788,
+    "adminGroup": "SqlTunnelAdmins",
+    "operatorGroup": "SqlTunnelOperators"
+  },
+  "limits": {
+    "maxSessions": 100,
+    "maxPending": 20,
+    "maxPerIdentity": 20,
+    "acceptBacklog": 128,
+    "handshakeSeconds": 5,
+    "requestSeconds": 3,
+    "targetConnectSeconds": 10,
+    "clientSetupSeconds": 20,
+    "gatewaySetupSeconds": 18,
+    "halfCloseDrainSeconds": 5,
+    "stopDrainSeconds": 10,
+    "keepAliveIdleSeconds": 60,
+    "keepAliveIntervalSeconds": 15,
+    "keepAliveProbes": 4
+  },
+  "logging": {
+    "diagnosticRetentionDays": 14,
+    "diagnosticFileMiB": 10,
+    "diagnosticFileCount": 10,
+    "auditRetentionDays": 90,
+    "auditMaxMiB": 1024
+  },
+  "features": {
+    "multipleGateways": true,
+    "webSocket": true,
+    "networkChangeMonitoring": true,
+    "ipv6": true,
+    "drain": true,
+    "routeQuota": true,
+    "productionProtection": true,
+    "certificateAlerts": true,
+    "profileImportExport": true,
+    "circuitBreaker": true,
+    "periodicProbes": true,
+    "connectionStrings": true,
+    "marsQualified": false,
+    "tray": true,
+    "supportBundle": true,
+    "offlineUpgrade": true,
+    "auditExport": true,
+    "secondaryGateway": false
+  },
+  "role": "client",
+  "localTrustAccepted": true,
+  "profiles": [
+    {
+      "id": "gw-east-01",
+      "label": "US-East Production Gateway",
+      "host": "gw-east-01.corp.internal",
+      "port": 7443,
+      "transport": "TcpTls",
+      "expectedServerName": "gw-east-01.corp.internal",
+      "certificate": {
+        "store": "LocalMachine",
+        "fingerprintSha256": "2C4E6F8A0B1D3E5F7A9C1E3F5B7D9F1A3C5E7A9B1D3F5A7C9E1B3D5F7A9C1E04"
+      },
+      "trust": {
+        "trustedRootFingerprints": [
+          "4F9C8E2A71B04D639E1F2A8C5D7B9E0134A6C8F012E4D6B89A0C2E4F6183A5C7"
+        ],
+        "revocationMode": "Online"
+      }
+    },
+    {
+      "id": "gw-west-dr",
+      "label": "US-West DR Gateway (WSS)",
+      "host": "gw-west-01.corp.internal",
+      "port": 7443,
+      "transport": "WebSocket",
+      "expectedServerName": "gw-west-01.corp.internal",
+      "certificate": {
+        "store": "LocalMachine",
+        "fingerprintSha256": "2C4E6F8A0B1D3E5F7A9C1E3F5B7D9F1A3C5E7A9B1D3F5A7C9E1B3D5F7A9C1E04"
+      },
+      "trust": {
+        "trustedRootFingerprints": [
+          "4F9C8E2A71B04D639E1F2A8C5D7B9E0134A6C8F012E4D6B89A0C2E4F6183A5C7"
+        ],
+        "revocationMode": "Online"
+      },
+      "webSocketPath": "/tunnel/v1"
+    }
+  ],
+  "mappings": [
+    {
+      "id": "sql-prod-01",
+      "label": "Core Ledger Primary (Prod)",
+      "environment": "prod",
+      "profileId": "gw-east-01",
+      "routeId": "sql-prod-01",
+      "bindAddress": "127.0.0.1",
+      "localPort": 14331,
+      "enabled": true,
+      "sqlExpectedServerName": "sql-prod-01.corp.internal",
+      "sqlServerSpn": "MSSQLSvc/sql-prod-01.corp.internal:1433"
+    },
+    {
+      "id": "sql-analytics-02",
+      "label": "Analytics Warehouse (Staging)",
+      "environment": "staging",
+      "profileId": "gw-east-01",
+      "routeId": "sql-analytics-02",
+      "bindAddress": "127.0.0.1",
+      "localPort": 14332,
+      "enabled": true,
+      "sqlExpectedServerName": "sql-analytics-02.corp.internal",
+      "sqlServerSpn": "MSSQLSvc/sql-analytics-02.corp.internal:1433"
+    },
+    {
+      "id": "sql-dev-sandbox",
+      "label": "Developer Sandbox SQL",
+      "environment": "dev",
+      "profileId": "gw-west-dr",
+      "routeId": "sql-dev-sandbox",
+      "bindAddress": "127.0.0.1",
+      "localPort": 14333,
+      "enabled": true,
+      "sqlExpectedServerName": "sql-dev-01.corp.internal"
+    }
+  ]
+}

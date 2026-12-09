@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Connect SSMS via SQL Tunnel · Picture Guide</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&family=Noto+Sans+KR:wght@400;500;600&family=Noto+Serif+KR:wght@400&family=Noto+Sans+TC:wght@400;500;600&family=Noto+Serif+TC:wght@400&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #f4f6f9;
+      --color-ink:     #0f172a;
+      --color-muted:   #334155;
+      --color-soft:    #475569;
+      --color-accent:  #0b57d0;
+      --color-link:    #1e7e34;
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1200px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+
+    svg { width: 100%; min-width: 960px; display: block; }
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Low-Bandwidth Picture Guide · SSMS 19 / 20 / 21</p>
+    <h1>Connect SSMS Through SQL Tunnel in Two Screens</h1>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 960 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="sqltunnel-ssms-title sqltunnel-ssms-desc">
+        <title id="sqltunnel-ssms-title">SSMS Two-Screen Connection Picture Guide</title>
+        <desc id="sqltunnel-ssms-desc">Visual blueprint of SQL Server Management Studio showing Step 1 Login fields (Server type Database Engine, Server name tcp:127.0.0.1,14331, SQL Server Authentication) and Step 2 Options Connection Properties (Encrypt checked, Trust server certificate unchecked, Host name in certificate set to sql-prod-01.corp.internal).</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#334155"/>
+          </marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#0b57d0"/>
+          </marker>
+        </defs>
+
+        <!-- Clean paper ground -->
+        <rect width="100%" height="100%" fill="#f4f6f9"/>
+
+        <!-- CONNECTING ARROW between Step 1 Options button (x=432, y=424) and Step 2 Panel left edge (x=528, y=124) -->
+        <path d="M 432,424 H 472 Q 480,424 480,416 V 132 Q 480,124 488,124 H 528"
+              fill="none" stroke="#0b57d0" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <rect x="444" y="256" width="72" height="14" rx="2" fill="#f4f6f9"/>
+        <text x="480" y="266" fill="#0b57d0" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">OPTIONS &gt;&gt;</text>
+
+        <!-- =================================================================
+             PANEL 1 (LEFT): Connect to Server — Login Tab
+             ================================================================= -->
+        <rect x="24" y="48" width="408" height="408" rx="8" fill="#ffffff" stroke="#b8c4d4" stroke-width="1"/>
+        <!-- Titlebar strip -->
+        <rect x="24" y="48" width="408" height="40" rx="8" fill="#edf1f5"/>
+        <rect x="24" y="76" width="408" height="12" fill="#edf1f5"/>
+        <line x1="24" y1="88" x2="432" y2="88" stroke="rgba(15,23,42,0.12)" stroke-width="1"/>
+        <rect x="40" y="60" width="52" height="16" rx="2" fill="none" stroke="rgba(11,87,208,0.45)" stroke-width="0.8"/>
+        <text x="66" y="71" fill="#0b57d0" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">STEP 1</text>
+        <text x="108" y="72" fill="#0f172a" font-size="13" font-weight="600" font-family="'Geist', sans-serif">SSMS · Connect to Server (Login)</text>
+
+        <!-- Field 1: Server type -->
+        <text x="44" y="120" fill="#334155" font-size="11" font-weight="600" font-family="'Geist', sans-serif">Server type</text>
+        <rect x="156" y="104" width="256" height="28" rx="4" fill="#f4f6f9" stroke="#b8c4d4" stroke-width="1"/>
+        <text x="168" y="122" fill="#0f172a" font-size="11" font-family="'Geist', sans-serif">Database Engine</text>
+
+        <!-- Field 2: Server name (FOCAL ACCENT) -->
+        <text x="44" y="172" fill="#0b57d0" font-size="11" font-weight="600" font-family="'Geist', sans-serif">Server name</text>
+        <rect x="156" y="152" width="256" height="32" rx="4" fill="rgba(11,87,208,0.08)" stroke="#0b57d0" stroke-width="1.4"/>
+        <text x="168" y="172" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist Mono', monospace">tcp:127.0.0.1,14331</text>
+        <text x="156" y="200" fill="#475569" font-size="8.5" font-family="'Geist Mono', monospace">From Mappings view · comma before port</text>
+
+        <!-- Field 3: Authentication -->
+        <text x="44" y="244" fill="#334155" font-size="11" font-weight="600" font-family="'Geist', sans-serif">Authentication</text>
+        <rect x="156" y="224" width="256" height="28" rx="4" fill="#f4f6f9" stroke="#b8c4d4" stroke-width="1"/>
+        <text x="168" y="242" fill="#0f172a" font-size="11" font-family="'Geist', sans-serif">SQL Server Authentication</text>
+        <text x="156" y="268" fill="#475569" font-size="8.5" font-family="'Geist Mono', monospace">Default (or Windows Auth w/ Kerberos SPN)</text>
+
+        <!-- Field 4: Login & Password -->
+        <text x="44" y="308" fill="#334155" font-size="11" font-weight="600" font-family="'Geist', sans-serif">Login</text>
+        <rect x="156" y="292" width="256" height="28" rx="4" fill="#ffffff" stroke="#b8c4d4" stroke-width="1"/>
+        <text x="168" y="310" fill="#475569" font-size="10" font-family="'Geist Mono', monospace">&lt;your SQL Server username&gt;</text>
+
+        <text x="44" y="348" fill="#334155" font-size="11" font-weight="600" font-family="'Geist', sans-serif">Password</text>
+        <rect x="156" y="332" width="256" height="28" rx="4" fill="#ffffff" stroke="#b8c4d4" stroke-width="1"/>
+        <text x="168" y="350" fill="#475569" font-size="10" font-family="'Geist Mono', monospace">&lt;entered in SSMS · never saved&gt;</text>
+
+        <!-- Bottom Action Bar Panel 1 -->
+        <line x1="44" y1="392" x2="412" y2="392" stroke="rgba(15,23,42,0.12)" stroke-width="0.8"/>
+        <text x="44" y="428" fill="#475569" font-size="10" font-family="'Geist', sans-serif">Configure TLS before connecting</text>
+
+        <rect x="304" y="408" width="128" height="32" rx="6" fill="rgba(11,87,208,0.08)" stroke="#0b57d0" stroke-width="1.4"/>
+        <text x="368" y="428" fill="#0b57d0" font-size="11" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Options &gt;&gt;</text>
+
+        <!-- =================================================================
+             PANEL 2 (RIGHT): Connection Properties Tab
+             ================================================================= -->
+        <rect x="528" y="48" width="408" height="408" rx="8" fill="#ffffff" stroke="#b8c4d4" stroke-width="1"/>
+        <!-- Titlebar strip -->
+        <rect x="528" y="48" width="408" height="40" rx="8" fill="#edf1f5"/>
+        <rect x="528" y="76" width="408" height="12" fill="#edf1f5"/>
+        <line x1="528" y1="88" x2="936" y2="88" stroke="rgba(15,23,42,0.12)" stroke-width="1"/>
+        <rect x="544" y="60" width="52" height="16" rx="2" fill="none" stroke="rgba(11,87,208,0.45)" stroke-width="0.8"/>
+        <text x="570" y="71" fill="#0b57d0" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">STEP 2</text>
+        <text x="612" y="72" fill="#0f172a" font-size="13" font-weight="600" font-family="'Geist', sans-serif">Options &gt;&gt; Connection Properties</text>
+
+        <!-- Check 1: Encrypt connection (MANDATORY VERIFIED) -->
+        <rect x="548" y="108" width="368" height="56" rx="6" fill="rgba(30,126,52,0.06)" stroke="#1e7e34" stroke-width="1.2"/>
+        <rect x="564" y="124" width="16" height="16" rx="4" fill="#1e7e34" stroke="#1e7e34" stroke-width="1"/>
+        <path d="M 568,132 L 571,135 L 576,129" fill="none" stroke="#ffffff" stroke-width="1.8"/>
+        <text x="592" y="132" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Encrypt: Mandatory (Checked)</text>
+        <text x="592" y="150" fill="#1e7e34" font-size="8.5" font-family="'Geist Mono', monospace">Enforces end-to-end TLS (Encrypt=True)</text>
+
+        <!-- Check 2: Trust server certificate (LEAVE UNCHECKED) -->
+        <rect x="548" y="180" width="368" height="60" rx="6" fill="rgba(15,23,42,0.03)" stroke="#0f172a" stroke-width="1.2"/>
+        <rect x="564" y="198" width="16" height="16" rx="4" fill="#ffffff" stroke="#0f172a" stroke-width="1.4"/>
+        <text x="592" y="206" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Trust server certificate: UNCHECKED</text>
+        <text x="592" y="224" fill="#334155" font-size="8.5" font-family="'Geist Mono', monospace">Never bypass validation (TrustServerCertificate=False)</text>
+
+        <!-- Field 3: Host name in certificate (FOCAL ACCENT) -->
+        <text x="548" y="272" fill="#0b57d0" font-size="11" font-weight="600" font-family="'Geist', sans-serif">Host name in certificate (SSMS 19 / 20 / 21)</text>
+        <rect x="548" y="284" width="368" height="32" rx="4" fill="rgba(11,87,208,0.08)" stroke="#0b57d0" stroke-width="1.4"/>
+        <text x="560" y="304" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist Mono', monospace">sql-prod-01.corp.internal</text>
+        <text x="548" y="334" fill="#475569" font-size="8.5" font-family="'Geist Mono', monospace">Matches sqlExpectedServerName · verifies SQL cert</text>
+        <text x="548" y="350" fill="#475569" font-size="8.5" font-family="'Geist Mono', monospace">while SSMS connects via 127.0.0.1:14331</text>
+
+        <!-- Bottom Action Bar Panel 2 -->
+        <line x1="548" y1="392" x2="916" y2="392" stroke="rgba(15,23,42,0.12)" stroke-width="0.8"/>
+        <rect x="548" y="408" width="224" height="32" rx="6" fill="#f4f6f9" stroke="rgba(15,23,42,0.16)" stroke-width="0.8"/>
+        <text x="660" y="428" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">via mTLS :7443 -&gt; SQL :1433</text>
+
+        <rect x="788" y="408" width="128" height="32" rx="6" fill="#0b57d0" stroke="#0b57d0" stroke-width="1"/>
+        <text x="852" y="428" fill="#ffffff" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Connect</text>
+
+        <!-- =================================================================
+             BOTTOM LOW-BANDWIDTH CLI & SAFETY BAR
+             ================================================================= -->
+        <line x1="24" y1="484" x2="936" y2="484" stroke="rgba(15,23,42,0.12)" stroke-width="0.8"/>
+        <text x="24" y="508" fill="#334155" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">QUICK CLI LAUNCH &amp; VERIFICATION CHECKLIST</text>
+
+        <rect x="24" y="520" width="912" height="56" rx="6" fill="#ffffff" stroke="#b8c4d4" stroke-width="1"/>
+        <text x="40" y="544" fill="#0f172a" font-size="11" font-weight="600" font-family="'Geist Mono', monospace">CLI Launch:  ssms.exe -S 127.0.0.1,14331</text>
+        <text x="440" y="544" fill="#475569" font-size="10" font-family="'Geist Mono', monospace">(or IPv6 loopback: [::1],14331)</text>
+        <text x="40" y="564" fill="#334155" font-size="10" font-family="'Geist', sans-serif">Verify Client Overview shows Running · Bound · Reachable before connecting. Passwords remain solely inside SSMS.</text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>

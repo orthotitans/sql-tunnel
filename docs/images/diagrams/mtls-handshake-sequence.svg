@@ -1,0 +1,155 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 960 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="sqltunnel-seq-title sqltunnel-seq-desc" id="mtls-handshake-sequence-root">
+        <title id="sqltunnel-seq-title">mTLS and STG1 Handshake Sequence</title>
+        <desc id="sqltunnel-seq-desc">Sequence diagram showing SSMS opening TCP loopback on SqlTunnel.Client, mutual TLS 1.3 handshake with online revocation, STG1 route connect request to SqlTunnel.Gateway, destination policy check, TCP dial to SQL Server with zero SQL bytes, and runtime SQL TLS ciphertext relay contrasted against skipped Stage 7 login diagnostics.</desc>
+        <defs>
+      <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
+      #mtls-handshake-sequence-root { --color-paper:   #f4f6f9;
+      --color-ink:     #0f172a;
+      --color-muted:   #334155;
+      --color-soft:    #475569;
+      --color-accent:  #0b57d0;
+      --color-link:    #1e7e34;
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace; }
+      #mtls-handshake-sequence-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #mtls-handshake-sequence-root .diagram-container { width: 100%; overflow-x: auto; }
+      #mtls-handshake-sequence-root .diagram-container { overflow-x: visible; }</style>
+          <marker id="mtls-handshake-sequence-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#334155"/>
+          </marker>
+          <marker id="mtls-handshake-sequence-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#0b57d0"/>
+          </marker>
+          <marker id="mtls-handshake-sequence-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#1e7e34"/>
+          </marker>
+        </defs>
+
+        <!-- Clean paper ground -->
+        <rect width="100%" height="100%" fill="#f4f6f9"/>
+
+        <!-- LIFELINES (actor centers: 120, 368, 616, 848) -->
+        <line x1="120" y1="124" x2="120" y2="500" stroke="#0f172a" stroke-opacity="0.22" stroke-width="1" stroke-dasharray="3,3"/>
+        <line x1="368" y1="124" x2="368" y2="500" stroke="#0f172a" stroke-opacity="0.22" stroke-width="1" stroke-dasharray="3,3"/>
+        <line x1="616" y1="124" x2="616" y2="500" stroke="#0f172a" stroke-opacity="0.22" stroke-width="1" stroke-dasharray="3,3"/>
+        <line x1="848" y1="124" x2="848" y2="500" stroke="#0f172a" stroke-opacity="0.22" stroke-width="1" stroke-dasharray="3,3"/>
+
+        <!-- COMBINED FRAGMENT: OPT (runtime data vs Stage 7 boundary) -->
+        <rect x="44" y="384" width="884" height="100" rx="4"
+              fill="#0f172a" fill-opacity="0.02" stroke="#0f172a" stroke-opacity="0.22" stroke-width="1"/>
+        <rect x="44" y="384" width="40" height="16" rx="4"
+              fill="#f4f6f9" stroke="#0f172a" stroke-opacity="0.22" stroke-width="1"/>
+        <text x="64" y="395" fill="#334155" font-size="8" font-family="'Geist Mono', monospace"
+              text-anchor="middle" letter-spacing="0.12em">OPT</text>
+        <rect x="132" y="386" width="220" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="136" y="395" fill="#334155" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.04em">[runtime · Stage 7 stops at M5]</text>
+
+        <!-- ACTIVATION BARS (w=8 centered on lifelines) -->
+        <rect x="364" y="156" width="8" height="312" fill="#0f172a" fill-opacity="0.06" stroke="#334155" stroke-width="0.8"/>
+        <rect x="612" y="196" width="8" height="272" fill="#0b57d0" fill-opacity="0.10" stroke="#0b57d0" stroke-width="0.8"/>
+        <rect x="844" y="316" width="8" height="152" fill="#1e7e34" fill-opacity="0.10" stroke="#1e7e34" stroke-width="0.8"/>
+
+        <!-- MESSAGE ARROWS (drawn before masks/boxes) -->
+        <!-- M1: SSMS -> Client -->
+        <line x1="120" y1="164" x2="364" y2="164" stroke="#334155" stroke-width="1.2" marker-end="url(#mtls-handshake-sequence-arrow)"/>
+
+        <!-- M2: Client -> Gateway (Focal mTLS) -->
+        <line x1="372" y1="204" x2="612" y2="204" stroke="#0b57d0" stroke-width="1.4" marker-end="url(#mtls-handshake-sequence-arrow-accent)"/>
+
+        <!-- M3: Client -> Gateway (STG1 ConnectRequest) -->
+        <line x1="372" y1="244" x2="612" y2="244" stroke="#334155" stroke-width="1.2" marker-end="url(#mtls-handshake-sequence-arrow)"/>
+
+        <!-- M4: Gateway self-message (identity + CIDR policy check) -->
+        <path d="M 620,268 H 652 V 296 H 620" fill="none" stroke="#334155" stroke-width="1.2" marker-end="url(#mtls-handshake-sequence-arrow)"/>
+
+        <!-- M5: Gateway -> SQL Server (TCP Dial, 0 SQL bytes) -->
+        <line x1="620" y1="324" x2="844" y2="324" stroke="#1e7e34" stroke-width="1.4" marker-end="url(#mtls-handshake-sequence-arrow-link)"/>
+
+        <!-- M6: Gateway -->> Client (STG1 ConnectResponse Ok return) -->
+        <line x1="612" y1="364" x2="372" y2="364" stroke="#334155" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#mtls-handshake-sequence-arrow)"/>
+
+        <!-- M7 (inside OPT): SSMS -> Client -->
+        <line x1="120" y1="432" x2="364" y2="432" stroke="#0b57d0" stroke-width="1.4" marker-end="url(#mtls-handshake-sequence-arrow-accent)"/>
+
+        <!-- M8 (inside OPT): Gateway -> SQL Server -->
+        <line x1="620" y1="456" x2="844" y2="456" stroke="#1e7e34" stroke-width="1.4" marker-end="url(#mtls-handshake-sequence-arrow-link)"/>
+
+        <!-- MESSAGE LABELS (opaque masks, >=8px above arrows, clear of lifelines) -->
+        <rect x="172" y="144" width="144" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="244" y="153" fill="#334155" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">1. TCP OPEN :14331</text>
+
+        <rect x="404" y="184" width="176" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="492" y="193" fill="#0b57d0" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">2. MTLS 1.3 · ALPN · ONLINE CRL</text>
+
+        <rect x="404" y="224" width="176" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="492" y="233" fill="#334155" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">3. STG1 CONNECT(ROUTE, CORR)</text>
+
+        <rect x="660" y="276" width="152" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="736" y="285" fill="#334155" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">4. ALLOWLIST + CIDR CHECK</text>
+
+        <rect x="644" y="304" width="176" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="732" y="313" fill="#1e7e34" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">5. TCP :1433 (0 SQL BYTES)</text>
+
+        <rect x="424" y="344" width="136" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="492" y="353" fill="#334155" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">6. STG1 CONNECT_OK</text>
+
+        <rect x="148" y="412" width="192" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="244" y="421" fill="#0b57d0" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">ENCRYPT=TRUE · TDS PAYLOAD</text>
+
+        <rect x="644" y="436" width="176" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="732" y="445" fill="#1e7e34" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">END-TO-END SQL TLS RELAY</text>
+
+        <!-- ACTOR BOXES (top row, drawn after lifelines) -->
+        <!-- Actor 1: SSMS -->
+        <rect x="44" y="68" width="152" height="56" rx="6" fill="#f4f6f9"/>
+        <rect x="44" y="68" width="152" height="56" rx="6" fill="#334155" fill-opacity="0.08" stroke="#475569" stroke-width="1"/>
+        <rect x="52" y="76" width="28" height="12" rx="2" fill="none" stroke="#475569" stroke-opacity="0.45" stroke-width="0.8"/>
+        <text x="66" y="85" fill="#475569" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EXT</text>
+        <text x="120" y="100" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">SSMS / Driver</text>
+        <text x="120" y="115" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">127.0.0.1:14331</text>
+
+        <!-- Actor 2: Client -->
+        <rect x="292" y="68" width="152" height="56" rx="6" fill="#f4f6f9"/>
+        <rect x="292" y="68" width="152" height="56" rx="6" fill="#ffffff" stroke="#0f172a" stroke-width="1"/>
+        <rect x="300" y="76" width="28" height="12" rx="2" fill="none" stroke="#0f172a" stroke-opacity="0.35" stroke-width="0.8"/>
+        <text x="314" y="85" fill="#0f172a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">CLI</text>
+        <text x="368" y="100" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">SqlTunnel.Client</text>
+        <text x="368" y="115" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">TcpTls / WSS Adapter</text>
+
+        <!-- Actor 3: Gateway (Focal) -->
+        <rect x="536" y="68" width="160" height="56" rx="6" fill="#f4f6f9"/>
+        <rect x="536" y="68" width="160" height="56" rx="6" fill="#0b57d0" fill-opacity="0.08" stroke="#0b57d0" stroke-width="1.2"/>
+        <rect x="544" y="76" width="24" height="12" rx="2" fill="none" stroke="#0b57d0" stroke-opacity="0.55" stroke-width="0.8"/>
+        <text x="556" y="85" fill="#0b57d0" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">GW</text>
+        <text x="616" y="100" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">SqlTunnel.Gateway</text>
+        <text x="616" y="115" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">:7443 · Policy Gate</text>
+
+        <!-- Actor 4: SQL Server -->
+        <rect x="772" y="68" width="152" height="56" rx="6" fill="#f4f6f9"/>
+        <rect x="772" y="68" width="152" height="56" rx="6" fill="#ffffff" stroke="#0f172a" stroke-width="1"/>
+        <rect x="780" y="76" width="28" height="12" rx="2" fill="none" stroke="#0f172a" stroke-opacity="0.35" stroke-width="0.8"/>
+        <text x="794" y="85" fill="#0f172a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SQL</text>
+        <text x="848" y="100" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">SQL Server</text>
+        <text x="848" y="115" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">sql-prod-01:1433</text>
+
+        <!-- LEGEND -->
+        <line x1="44" y1="516" x2="928" y2="516" stroke="#0f172a" stroke-opacity="0.12" stroke-width="0.8"/>
+        <text x="44" y="534" fill="#334155" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+
+        <rect x="44" y="548" width="14" height="10" rx="2" fill="#0b57d0" fill-opacity="0.08" stroke="#0b57d0" stroke-width="1"/>
+        <text x="66" y="556" fill="#334155" font-size="9" font-family="'Geist', sans-serif">Focal policy gate</text>
+
+        <rect x="192" y="546" width="6" height="14" fill="#0f172a" fill-opacity="0.08" stroke="#334155" stroke-width="0.8"/>
+        <text x="206" y="556" fill="#334155" font-size="9" font-family="'Geist', sans-serif">Active session</text>
+
+        <line x1="312" y1="552" x2="340" y2="552" stroke="#0b57d0" stroke-width="1.4" marker-end="url(#mtls-handshake-sequence-arrow-accent)"/>
+        <text x="348" y="556" fill="#334155" font-size="9" font-family="'Geist', sans-serif">mTLS / SQL TLS</text>
+
+        <line x1="464" y1="552" x2="492" y2="552" stroke="#1e7e34" stroke-width="1.4" marker-end="url(#mtls-handshake-sequence-arrow-link)"/>
+        <text x="500" y="556" fill="#334155" font-size="9" font-family="'Geist', sans-serif">Verified SQL egress</text>
+
+        <line x1="636" y1="552" x2="664" y2="552" stroke="#334155" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#mtls-handshake-sequence-arrow)"/>
+        <text x="672" y="556" fill="#334155" font-size="9" font-family="'Geist', sans-serif">STG1 control return</text>
+      </svg>
