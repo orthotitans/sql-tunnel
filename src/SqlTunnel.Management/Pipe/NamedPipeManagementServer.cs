@@ -118,7 +118,8 @@ public sealed class NamedPipeManagementServer : IAsyncDisposable
                         WindowsSidRoleResolver.SystemWindowsPrincipalEvaluator.Instance);
 
                     _pipes.Add(pipe);
-                    _workerTasks.Add(Task.Run(() => AcceptLoopAsync(pipe, _shutdownCts.Token), CancellationToken.None));
+                    CancellationToken shutdownToken = _shutdownCts.Token;
+                    _workerTasks.Add(Task.Run(() => AcceptLoopAsync(pipe, shutdownToken), CancellationToken.None));
                 }
 
                 _started = true;

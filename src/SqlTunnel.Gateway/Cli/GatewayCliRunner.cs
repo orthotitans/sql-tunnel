@@ -59,11 +59,11 @@ public sealed class GatewayCliRunner
                     cancellationToken).ConfigureAwait(false);
 
             case GatewayCommandKind.Install:
-            {
-                string exePath = Environment.ProcessPath
-                    ?? Path.Combine(AppContext.BaseDirectory, "SqlTunnel.Gateway.exe");
-                return _installer.Install(options, exePath, stdout, stderr);
-            }
+                {
+                    string exePath = Environment.ProcessPath
+                        ?? Path.Combine(AppContext.BaseDirectory, "SqlTunnel.Gateway.exe");
+                    return _installer.Install(options, exePath, stdout, stderr);
+                }
 
             case GatewayCommandKind.Uninstall:
                 return _installer.Uninstall(options, stdout, stderr, stdin);

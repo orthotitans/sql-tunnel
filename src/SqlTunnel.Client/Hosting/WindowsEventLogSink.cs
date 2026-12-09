@@ -1,11 +1,8 @@
 namespace SqlTunnel.Client.Hosting;
 
-using System.ComponentModel;
 using System.Diagnostics;
-using System.Runtime.Versioning;
-using System.Security;
 using SqlTunnel.Core.Observability;
-using SqlTunnel.Core.Security;
+using SqlTunnel.Windows.Shared;
 
 /// <summary>
 /// Writes lifecycle and startup-failure diagnostics to the Windows Event Log with graceful
@@ -14,7 +11,7 @@ using SqlTunnel.Core.Security;
 public sealed class WindowsEventLogSink
 {
     public const string DefaultEventSource = "SqlTunnelClient";
-    public const string DefaultLogName = "Application";
+    public const string DefaultLogName = WindowsEventLogHelper.DefaultLogName;
 
     private readonly string _sourceName;
     private readonly bool _isPortable;
@@ -30,93 +27,38 @@ public sealed class WindowsEventLogSink
     /// <summary>
     /// Attempts to register the Event Log source when running elevated during installation.
     /// </summary>
-    public bool TryEnsureEventSourceRegistered()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
-        return TryEnsureWindowsEventSource(_sourceName);
-    }
+    public bool TryEnsureEventSourceRegistered() =>
+        WindowsEventLogHelper.TryEnsureSourceRegistered(_sourceName, DefaultLogName);
 
     public void TryWriteStartupFailure(StartupFailureReport report)
     {
         ArgumentNullException.ThrowIfNull(report);
 
-        string safeMessage = SecretRedactor.Redact(
-            $"[{report.Category}] CorrelationId={report.CorrelationId:D} Role={report.Role}: {report.Message}");
-
-        TryWriteEntry(safeMessage, EventLogEntryType.Error, eventId: 1001);
+        string message = $"[{report.Category}] CorrelationId={report.CorrelationId:D} Role={report.Role}: {report.Message}";
+        WindowsEventLogHelper.TryWriteEntry(
+            _sourceName,
+            DefaultLogName,
+            EventLogEntryType.Error,
+            eventId: 1001,
+            message,
+            suppressed: _isPortable);
     }
 
-    public void TryWriteWarning(string eventCode, string message)
-    {
-        string safeMessage = SecretRedactor.Redact($"[{eventCode}] {message}");
-        TryWriteEntry(safeMessage, EventLogEntryType.Warning, eventId: 1002);
-    }
+    public void TryWriteWarning(string eventCode, string message) =>
+        WindowsEventLogHelper.TryWriteEntry(
+            _sourceName,
+            DefaultLogName,
+            EventLogEntryType.Warning,
+            eventId: 1002,
+            $"[{eventCode}] {message}",
+            suppressed: _isPortable);
 
-    public void TryWriteInfo(string eventCode, string message)
-    {
-        string safeMessage = SecretRedactor.Redact($"[{eventCode}] {message}");
-        TryWriteEntry(safeMessage, EventLogEntryType.Information, eventId: 1000);
-    }
-
-    private void TryWriteEntry(string safeMessage, EventLogEntryType entryType, int eventId)
-    {
-        if (!OperatingSystem.IsWindows() || _isPortable)
-        {
-            return;
-        }
-
-        try
-        {
-            WriteWindowsEventEntry(_sourceName, safeMessage, entryType, eventId);
-        }
-        catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or InvalidOperationException or Win32Exception or PlatformNotSupportedException)
-        {
-            // Non-admin, portable, or unregistered event source: fall back gracefully without interrupting startup/shutdown.
-        }
-    }
-
-    [SupportedOSPlatform("windows")]
-    private static bool TryEnsureWindowsEventSource(string sourceName)
-    {
-        try
-        {
-            if (!EventLog.SourceExists(sourceName))
-            {
-                EventLog.CreateEventSource(sourceName, DefaultLogName);
-            }
-
-            return true;
-        }
-        catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or InvalidOperationException or Win32Exception or PlatformNotSupportedException or ArgumentException)
-        {
-            return false;
-        }
-    }
-
-    [SupportedOSPlatform("windows")]
-    private static void WriteWindowsEventEntry(
-        string sourceName,
-        string safeMessage,
-        EventLogEntryType entryType,
-        int eventId)
-    {
-        try
-        {
-            EventLog.WriteEntry(sourceName, safeMessage, entryType, eventId);
-        }
-        catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or InvalidOperationException or Win32Exception or PlatformNotSupportedException or ArgumentException)
-        {
-            try
-            {
-                EventLog.WriteEntry(DefaultLogName, $"[{sourceName}] {safeMessage}", entryType, eventId);
-            }
-            catch (Exception fallbackEx) when (fallbackEx is SecurityException or UnauthorizedAccessException or InvalidOperationException or Win32Exception or PlatformNotSupportedException or ArgumentException)
-            {
-            }
-        }
-    }
+    public void TryWriteInfo(string eventCode, string message) =>
+        WindowsEventLogHelper.TryWriteEntry(
+            _sourceName,
+            DefaultLogName,
+            EventLogEntryType.Information,
+            eventId: 1000,
+            $"[{eventCode}] {message}",
+            suppressed: _isPortable);
 }

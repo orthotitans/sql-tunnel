@@ -1,9 +1,8 @@
 namespace SqlTunnel.Gateway.Hosting;
 
-using System.ComponentModel;
 using System.Diagnostics;
-using System.Security;
 using SqlTunnel.Core.Observability;
+using SqlTunnel.Windows.Shared;
 
 public interface IGatewayEventLogSink
 {
@@ -19,7 +18,7 @@ public interface IGatewayEventLogSink
 public sealed class WindowsEventLogSink : IGatewayEventLogSink
 {
     public const string DefaultSourceName = "SqlTunnelGateway";
-    public const string DefaultLogName = "Application";
+    public const string DefaultLogName = WindowsEventLogHelper.DefaultLogName;
 
     private readonly string _sourceName;
     private readonly string _logName;
@@ -33,13 +32,13 @@ public sealed class WindowsEventLogSink : IGatewayEventLogSink
     }
 
     public void WriteInformation(int eventId, string message) =>
-        TryWriteEntry(EventLogEntryType.Information, eventId, message);
+        WindowsEventLogHelper.TryWriteEntry(_sourceName, _logName, EventLogEntryType.Information, eventId, message);
 
     public void WriteWarning(int eventId, string message) =>
-        TryWriteEntry(EventLogEntryType.Warning, eventId, message);
+        WindowsEventLogHelper.TryWriteEntry(_sourceName, _logName, EventLogEntryType.Warning, eventId, message);
 
     public void WriteError(int eventId, string message) =>
-        TryWriteEntry(EventLogEntryType.Error, eventId, message);
+        WindowsEventLogHelper.TryWriteEntry(_sourceName, _logName, EventLogEntryType.Error, eventId, message);
 
     public void WriteFatal(StartupFailureReport report)
     {
@@ -50,58 +49,9 @@ public sealed class WindowsEventLogSink : IGatewayEventLogSink
             message = $"{message} [exception={report.ExceptionType}]";
         }
 
-        TryWriteEntry(EventLogEntryType.Error, 1001, message);
+        WindowsEventLogHelper.TryWriteEntry(_sourceName, _logName, EventLogEntryType.Error, 1001, message);
     }
 
-    public bool TryEnsureSourceRegistered()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
-        try
-        {
-            if (!EventLog.SourceExists(_sourceName))
-            {
-                EventLog.CreateEventSource(_sourceName, _logName);
-            }
-
-            return true;
-        }
-        catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or InvalidOperationException or Win32Exception or PlatformNotSupportedException or ArgumentException)
-        {
-            return false;
-        }
-    }
-
-    private void TryWriteEntry(EventLogEntryType entryType, int eventId, string message)
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        string safeMessage = LogRedactor.Redact(message);
-        if (safeMessage.Length > 31_000)
-        {
-            safeMessage = safeMessage[..31_000];
-        }
-
-        try
-        {
-            EventLog.WriteEntry(_sourceName, safeMessage, entryType, eventId);
-        }
-        catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or InvalidOperationException or Win32Exception or PlatformNotSupportedException or ArgumentException)
-        {
-            // Non-elevated or unregistered event source: fall back to Application log source if permitted, otherwise ignore gracefully.
-            try
-            {
-                EventLog.WriteEntry(_logName, $"[{_sourceName}] {safeMessage}", entryType, eventId);
-            }
-            catch (Exception fallbackEx) when (fallbackEx is SecurityException or UnauthorizedAccessException or InvalidOperationException or Win32Exception or PlatformNotSupportedException or ArgumentException)
-            {
-            }
-        }
-    }
+    public bool TryEnsureSourceRegistered() =>
+        WindowsEventLogHelper.TryEnsureSourceRegistered(_sourceName, _logName);
 }

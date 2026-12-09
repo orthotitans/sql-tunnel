@@ -1,10 +1,10 @@
-# SQL Tunnel Gateway v2 — Independent 9-Domain Release Review & Qualification Record
+# SQL Tunnel Gateway v2 — Independent 9-Domain & Post-Review Remediation Qualification Record
 
-- **Qualified Code Baseline Commit**: `6914f02` (`6914f0265739724011a966836921ffb0ec990372`, `master`)
-- **Pre-Remediation Audit Commit**: `6606aa0`
-- **Review Date**: 2026-11-24
-- **Execution Environment**: `Windows win-x64` (`Microsoft Windows 10.0.26340`, 16 vCPU x64), `.NET SDK 10.0.404` (`.NET Runtime 10.0.15`), `Microsoft.Data.SqlClient 7.1.2`, `Node.js v24.19.0`, `React 19.1.0`, `TypeScript 5.8.3`, `Vitest 3.1.3`, `Playwright 1.52.0` (`Chromium`), `@fission-ai/openspec@2.1.1`
-- **Release Disposition**: **LAB-QUALIFIED (`P0+P1-lab-gated`); PRODUCTION BLOCKED PENDING EXTERNAL GATES** (see [External & Production Gates](#5-external--production-gates-required-before-production-rollout))
+- **Qualified Code Baseline Commit**: `192bc1a` (`fix/v2-remediation`, `.NET` baseline `c95b271` + Web SPA modal sync `192bc1a`, remediating Phase 1 review of `master` @ `79013a35`; prior Wave 5 baseline `6914f02`)
+- **Pre-Remediation Audit Commit**: `6606aa0` (Wave 5); `79013a35` (Phase 1 Repository Review)
+- **Review Date**: 2026-12-01 (Prior Wave 5: 2026-11-24)
+- **Execution Environment**: `Windows win-x64` (`Microsoft Windows 10.0.26340`, 16 vCPU x64), `.NET SDK 10.0.404` (`.NET Runtime 10.0.15`), `Microsoft.Data.SqlClient 7.1.2`, `Node.js v24.19.0`, `React 19.1.0`, `TypeScript 5.8.3`, `Vitest 3.2.7`, `Playwright` (`Chromium`), `@fission-ai/openspec@2.1.1`
+- **Release Disposition**: **LAB-QUALIFIED (`P0+P1-lab-gated`, B01–B08 Remediated); PRODUCTION BLOCKED PENDING EXTERNAL GATES** (see [External & Production Gates](#5-external--production-gates-required-before-production-rollout))
 
 ---
 
@@ -26,51 +26,50 @@ Prior to release packaging, 9 independent specialist reviewers audited commit `6
 
 ---
 
-## 2. Final Verification Results (`6914f02` + Release Docs & Re-Publish)
+## 2. Final Verification Results (`c95b271`, Post-Review Remediation Batches B01–B08)
 
-### 2.1 Contracts, Build, Tests & Vulnerability Scans (`6914f02`)
+All 37 Phase 1 review findings across Batches `B01`–`B08` were remediated on `fix/v2-remediation` (see [review/review-report.md](../review/review-report.md) and `ADR-14`/`ADR-15` in [architecture-decisions.md](architecture-decisions.md)):
+
+### 2.1 Contracts, Formatting, Build, Tests & Vulnerability Scans (`c95b271`)
 - **Contract & OpenSpec Validation (`pwsh -File scripts/validate-contracts.ps1`)**: **Exit `0`**
   - `@fission-ai/openspec@2.1.1 validate build-sql-tunnel-v2 --strict`: Valid
   - `node src/SqlTunnel.Web/scripts/generate-api-client.mjs --check`: Up to date
-  - JSON/OpenAPI check: 5 artifacts, 17 operations, 27 `ErrorCode` values valid
+  - JSON/OpenAPI check: 5 artifacts, 17 operations, 27 `ErrorCode` values valid (including `ImportPreview` optional diff/warning/conflict fields)
   - `ContractValidationTests`: **8/8 passed**
-- **Solution Restore & Build (`dotnet restore SqlTunnel.sln --locked-mode && dotnet build SqlTunnel.sln --no-restore`)**: **0 warnings, 0 errors** across all 13 projects (`TreatWarningsAsErrors=true`).
-- **.NET Automated Test Suites (`dotnet test SqlTunnel.sln --no-build --filter "Category!=CleanLoopbackTls"`)**: **640/640 passed**:
-  - `SqlTunnel.Unit.Tests`: **237/237 passed** *(+5 `CleanLoopbackTls` tests in `TlsTransportTests` [1] and `WssTransportTests` [4] excluded on this workstation because host Avast Web/Mail Shield performs loopback TLS MITM; equivalent real `SslStream` mTLS and WSS framing/upgrade coverage passes in `InMemorySslAndWssTests` 4/4, and the 5 `CleanLoopbackTls` tests execute on clean non-MITM CI runners)*
-  - `SqlTunnel.Integration.Tests`: **71/71 passed**
-  - `SqlTunnel.Security.Tests`: **134/134 passed**
-  - `SqlTunnel.Windows.Tests`: **164/164 passed**
-  - `SqlTunnel.Sql.Tests`: **27/27 passed** *(using `LoopbackTdsServer` + `InMemorySslTunnelHarness`; `LocalDb_AvailabilityProbe_ExecutesLiveSelectVersionWhenAvailable` returned cleanly because `(localdb)\MSSQLLocalDB` is not running in this environment)*
-  - `SqlTunnel.Performance.Tests`: **7/7 passed** *(over real `SslStream` `Tls13` mTLS with `FakePkiFixture` custom root trust)*
+- **Formatting Check (`dotnet format SqlTunnel.sln --verify-no-changes --no-restore`)**: **Exit `0`** (`.gitattributes` + `.editorconfig` CRLF normalization)
+- **Solution Build (`dotnet build SqlTunnel.sln --no-restore -c Release`)**: **0 warnings, 0 errors** across all 13 projects (`TreatWarningsAsErrors=true`)
+- **.NET Automated Test Suites (`c95b271`)**: **704/704 passed** across non-loopback-MITM filtered + unfiltered runs:
+  - `SqlTunnel.Unit.Tests` (`--filter "Category!=CleanLoopbackTls"`): **253/253 passed** *(+5 `CleanLoopbackTls` tests in `TlsTransportTests` [1] and `WssTransportTests` [4] excluded on this workstation because host Avast Web/Mail Shield performs loopback TLS MITM)*
+  - `SqlTunnel.Security.Tests`: **145/145 passed** *(including 96 MiB streaming audit ZIP export and per-`ActorSid` write rate limiting)*
+  - `SqlTunnel.Integration.Tests`: **82/82 passed**
+  - `SqlTunnel.Windows.Tests` (`--filter "Category!=CleanLoopbackTls"`): **190/190 passed** *(+1 `CleanLoopbackTls` intermediate-CA loopback test in `ProfileRoutingTransportConnectorTests`; deterministic intermediate-CA chain extraction & validation verified directly in `ProfileRoutingTransportConnectorTests` and `GatewayHostIntegrationTests`)*
+  - `SqlTunnel.Sql.Tests`: **27/27 passed** *(using `LoopbackTdsServer` + `InMemorySslTunnelHarness` migrated onto `TunnelCertificateValidator`; `LocalDb_AvailabilityProbe_ExecutesLiveSelectVersionWhenAvailable` returns cleanly with `(localdb)\MSSQLLocalDB` offline)*
+  - `SqlTunnel.Performance.Tests` (with `SQLTUNNEL_FULL_1GIB=1`): **7/7 passed** *(over real `SslStream` `Tls13` mTLS with `FakePkiFixture` custom root trust)*
 - **Web Frontend (`src/SqlTunnel.Web`)**:
+  - `npm run check:api`: Up to date
   - `npm run typecheck`: **0 errors**
   - `npm run build`: **0 errors**
-  - `npm test` (Vitest): **11 files / 47/47 passed**
-  - `npm run test:e2e` (Playwright Chromium): **18/18 passed**
+  - `npm test` (Vitest): **18 files / 71/71 passed**
+  - `npx playwright test --reporter=list` (Playwright Chromium on isolated dynamic preview ports): **25/25 passed** (includes `forcedColors: 'active'` WCAG 2.2 AA contrast/target checks & post-merge regression suite)
 - **Dependency Vulnerability Scans**:
-  - `dotnet list SqlTunnel.sln package --vulnerable --include-transitive`: **0 vulnerable NuGet packages** across all 13 projects
+  - `dotnet list SqlTunnel.sln package --vulnerable --include-transitive --no-restore`: **0 vulnerable NuGet packages** across all 13 projects
   - `npm audit --omit=dev` (`src/SqlTunnel.Web`): **0 vulnerabilities**
 
-### 2.2 Performance & Reliability Metrics (`artifacts/perf-results.json`, Real `Tls13` mTLS)
-All performance metrics below were captured directly from `artifacts/perf-results.json` (`generatedAtUtc: 2026-11-24T11:38:13Z`, `osDescription: Microsoft Windows 10.0.26340`, `.NET 10.0.15`, `Tls13`, ALPN `sqltunnel/1`):
+### 2.2 Performance & Reliability Metrics (`artifacts/perf-results.json`, `SQLTUNNEL_FULL_1GIB=1`, Real `Tls13` mTLS)
+All performance metrics below were captured directly from `artifacts/perf-results.json` (`generatedAtUtc: 2026-12-02T06:01:47Z`, `osDescription: Microsoft Windows 10.0.26340`, `.NET 10.0.15`, `Tls13`, ALPN `sqltunnel/1`, `full1GiBEnv: "1"`):
 
-| Benchmark | Measured Lab Result (`artifacts/perf-results.json`) | Acceptance Gate (`docs/acceptance.md`) | Disposition |
+| Benchmark | Measured Lab Result (`artifacts/perf-results.json`) | Acceptance Gate ([acceptance.md](acceptance.md) / `ADR-15`) | Disposition |
 |---|---|---|---|
-| **Latency** (600 measured 64B exchanges, 60 warmup) | Direct `p50=0.1674ms, p95=0.6201ms, p99=1.8741ms`; Tunneled `p50=0.4414ms, p95=1.7514ms, p99=4.2108ms`; **`p95DeltaMs = 1.1313 ms`** | `p95` incremental RTT `< 5 ms` (10,000 x 3 runs) | Lab pass (`< 5 ms`); full 10k x 3 run env-gated |
-| **Cold Start & Idle Memory** (10 starts) | `p50 = 83.88 ms`, **`p95 = 835.98 ms`**, `max = 1343.58 ms`; **Idle WS = `75.059 MiB`** (managed heap `1.156 MiB`) | Startup `p95 < 5000 ms`; Idle WS `< 100 MiB` | **PASS** (CPU `< 1%` idle sampling env-gated) |
-| **Throughput (1 Stream, 3 runs, SHA-256)** | Direct median `96.23 MiB/s` (`66.99, 96.23, 127.60`); mTLS median `61.66 MiB/s` (`40.13, 64.18, 61.66`); **ratio `0.6408x`**; peak WS `91.715 MiB`; heap growth `+1.217 MiB` | 1 GiB each dir, 3 runs, median `>= 90%` direct baseline, WS `< 250 MiB` | **ENV-GATED** (`full1GiBMode=false` 32 MiB; single-host loopback mTLS overhead vs 2-host 1 GbE NIC) |
-| **Throughput (10 Streams, 3 runs, SHA-256)** | Direct median `345.10 MiB/s` (`345.10, 455.25, 287.50`); mTLS median `89.59 MiB/s` (`89.59, 76.26, 102.32`); **ratio `0.2596x`**; peak WS `109.758 MiB`; heap growth `+2.676 MiB` | 1 GiB each dir, 3 runs, median `>= 90%` direct baseline, WS `< 250 MiB` | **ENV-GATED** (2-host 1 GbE NIC + `SQLTUNNEL_FULL_1GIB=1` or formal mTLS rebaseline required) |
-| **Capacity (100 Concurrent Sessions)** | 100 active sessions across 50 routes & 5 identities; 100 payloads verified; 20/20 excess pending rejected; 101st rejected `STG1 3/6`; **peak WS `124.379 MiB`**; `0` active after close | 100 admitted, 50 routes, 5 identities, 20 excess bounded, WS `< 250 MiB` | **PASS** |
-| **Churn & Leak** (480 mixed cycles, 6 workers) | 300 healthy + 180 failure cycles; **`0` unexpected errors**; `0` active sessions/tracked tasks; **handle delta `0` (`836 -> 836`)**; heap `-0.352 MiB`; non-replay verified | 10,000 mixed cycles (`SQLTUNNEL_FULL_CHURN=1`), `0` leases, handle delta `<= 10%` | Lab pass (10,000-cycle env-gated) |
-| **Endurance Soak** (5.016s lab default, 20 workers) | 7,973 transfers (`522,518,528` B), 17 probes, 17 config reads, **`0` errors**, heap `6.082 -> 6.680 MiB` (`<= 7.298 MiB` 20% bound), peak WS `128.156 MiB`, `0` active after stop | 72h staging soak (`SQLTUNNEL_SOAK_HOURS=72`), daily network fault, heap `<= +20%` | **ENV-GATED** (72h staging run required before G4 prod signoff) |
+| **Latency** (600 measured 64B exchanges, 60 warmup) | Direct `p50=0.1118ms, p95=0.1806ms, p99=0.8372ms`; Tunneled `p50=0.2964ms, p95=0.5642ms, p99=2.0694ms`; **`p95DeltaMs = 0.3836 ms`** | `p95` incremental RTT `< 5 ms` (10,000 x 3 runs) | Lab pass (`< 5 ms`); full 10k x 3 run env-gated |
+| **Cold Start & Idle Memory** (10 starts) | `p50 = 20.38 ms`, **`p95 = 172.86 ms`**, `max = 296.34 ms`; **Idle WS = `79.168 MiB`** (managed heap `3.812 MiB`) | Startup `p95 < 5000 ms`; Idle WS `< 100 MiB` | **PASS** (CPU `< 1%` idle sampling env-gated) |
+| **Throughput (1 Stream, 1 GiB x 3 runs, SHA-256)** | Direct median `461.19 MiB/s` (`469.61, 461.19, 215.90`); mTLS median `100.90 MiB/s` (`112.01, 100.90, 77.57`); **ratio `0.2188`**, allocs `15.65 MB`, peak WS `89.102 MiB`, heap growth `+0.044 MiB` | 2-host 1 GbE G4: median `>= 90%` direct; Loopback 1-GiB (`ADR-15`): ratio `>= 0.15` + mTLS `>= 80 MiB/s`, exact SHA-256, WS `< 250 MiB` | **Loopback 1-GiB PASS**; 2-host 1 GbE G4 run env-gated |
+| **Throughput (10 Streams, 1 GiB x 3 runs, SHA-256)** | Direct median `1,176.95 MiB/s` (`1131.88, 1176.95, 1346.70`); mTLS median `361.94 MiB/s` (`361.94, 343.42, 368.62`); **ratio `0.3075`**, allocs `28.58 MB` (-86% vs pre-fix `205.24 MB`), peak WS `116.000 MiB`, heap growth `+9.372 MiB` | 2-host 1 GbE G4: median `>= 90%` direct; Loopback 1-GiB (`ADR-15`): ratio `>= 0.15` + mTLS `>= 220 MiB/s`, exact SHA-256, WS `< 250 MiB` | **Loopback 1-GiB PASS**; 2-host 1 GbE G4 run env-gated |
+| **Capacity (100 Concurrent Sessions)** | 100 active sessions across 50 routes & 5 identities; 100 payloads verified; 20/20 excess pending rejected; 101st rejected `STG1 3/6`; **peak WS `139.664 MiB`**; `0` active after close | 100 admitted, 50 routes, 5 identities, 20 excess bounded, WS `< 250 MiB` | **PASS** |
+| **Churn & Leak** (480 mixed cycles, 6 workers) | 300 healthy + 180 failure cycles; **`0` unexpected errors**; `0` active sessions/tracked tasks; **handle delta `-12` (`785 -> 773`)**; heap `-0.171 MiB`; non-replay verified | 10,000 mixed cycles (`SQLTUNNEL_FULL_CHURN=1`), `0` leases, handle delta `<= 10%` | Lab pass (10,000-cycle env-gated) |
+| **Endurance Soak** (5.006s lab default, 20 workers) | 9,039 transfers (`592,379,904` B), 18 probes, 18 config reads, **`0` errors**, heap `14.246 -> 15.006 MiB` (`<= 17.095 MiB` 20% bound), peak WS `131.773 MiB`, `0` active after stop | 72h staging soak (`SQLTUNNEL_SOAK_HOURS=72`), daily network fault, heap `<= +20%` | **ENV-GATED** (72h staging run required before G4 prod signoff) |
 
 ### 2.3 Release Package & Verification (`artifacts/release/2.0.0/`)
-- `pwsh -File scripts/publish.ps1 -Version 2.0.0 -Clean` + `pwsh -File scripts/verify/Verify-SqlTunnelRelease.ps1 -ReleaseDir artifacts/release/2.0.0`: **14/14 checks passed**
-  - **Zero `.pdb` files** (`PDB count: 0`)
-  - **`SHA256SUMS.txt`**: 1,125 files verified, 0 missing/tampered/unlisted
-  - **`sbom.cdx.json`**: CycloneDX 1.5 with **250 components** + **3 `.NET 10 win-x64` runtime packs**
-  - **Smoke checks**: `SqlTunnel.Gateway.exe --version`, `SqlTunnel.Client.exe --version`, `SqlTunnel.Tray.exe --version`, and `--validate-config` exit `0`
-  - **Signing state**: `signed: false, mode: "unsigned-lab", productionAllowed: false` (`-RequireSigned` fails closed per `QA-03`)
+- Rebuilt via `pwsh -File scripts/publish.ps1 -Version 2.0.0 -Clean` and validated via `pwsh -File scripts/verify/Verify-SqlTunnelRelease.ps1 -ReleaseDir artifacts/release/2.0.0`: **14/14 checks passed** (`unsigned-lab`, `productionAllowed: false`, `PDB count: 0`, accurate P2 exclusion string matching `secondaryGateway`, `rdpVirtualChannel`, `agListenerRedirection`).
 
 ---
 
@@ -91,13 +90,13 @@ Per `AGENTS.md`, `docs/network-feasibility.md`, and `openspec/changes/build-sql-
 | Gate Area | Evidence Artifact | Outcome |
 |---|---|---|
 | Architecture & OpenAPI Contracts | `scripts/validate-contracts.ps1`, `ContractValidationTests` (8/8), `ManagementApiIntegrationTests` | **PASS** |
-| Networking & STG1/WSS Protocol | `Unit.Tests` (237/237), `Integration.Tests` (71/71), `InMemorySslAndWssTests` (4/4) | **PASS (Lab)** — 5 `CleanLoopbackTls` tests gated to non-MITM CI runner; WSS proxy external |
-| Security, PKI, Auth & Dependency Scan | `Security.Tests` (134/134), `0` NuGet vulns, `0` npm vulns | **PASS (Lab)** — Prod PKI CA/CRL/OCSP & AD groups external |
-| Concurrency & Resource Bounds | `Performance.Tests` (7/7), `Integration.Tests` (71/71) | **PASS** |
-| Windows Hosting & Lifecycle Scripts | `Windows.Tests` (164/164), `DeploymentScriptQualificationTests` | **PASS (Lab)** — Elevated SCM install/reboot/upgrade gated on admin VM |
+| Networking & STG1/WSS Protocol | `Unit.Tests` (253/253), `Integration.Tests` (82/82), `InMemorySslAndWssTests` (4/4) | **PASS (Lab)** — 5 `CleanLoopbackTls` tests in `Unit.Tests` gated to non-MITM CI runner; WSS proxy external |
+| Security, PKI, Auth & Dependency Scan | `Security.Tests` (145/145), `0` NuGet vulns, `0` npm vulns | **PASS (Lab)** — Prod PKI CA/CRL/OCSP & AD groups external |
+| Concurrency & Resource Bounds | `Performance.Tests` (7/7), `Integration.Tests` (82/82) | **PASS** |
+| Windows Hosting & Lifecycle Scripts | `Windows.Tests` (190/190), `DeploymentScriptQualificationTests` (9/9) | **PASS (Lab)** — 1 `CleanLoopbackTls` connector wire test gated to non-MITM CI runner; elevated SCM install/reboot/upgrade gated on admin VM |
 | SQL Compatibility | `Sql.Tests` (27/27) | **CONDITIONAL (Lab TDS/mTLS verified)** — Live SQL Server 2019/2022, SSMS & AD Kerberos external |
-| Performance & Endurance | `artifacts/perf-results.json` (`Tls13` mTLS) | **CONDITIONAL (Lab verified)** — 2-host 1 GbE 1 GiB throughput, 10k churn, 72h soak, idle CPU external |
-| UI & WCAG 2.2 AA Accessibility | `Vitest` (47/47), `Playwright E2E` (18/18) | **PASS** |
+| Performance & Endurance | `artifacts/perf-results.json` (`SQLTUNNEL_FULL_1GIB=1`, `Tls13` mTLS, `ADR-15`) | **CONDITIONAL (Lab 1-GiB verified)** — 2-host 1 GbE G4 `>=90%` test, 10k churn, 72h soak, idle CPU external |
+| UI & WCAG 2.2 AA Accessibility | `Vitest` (71/71), `Playwright E2E` (25/25) | **PASS** |
 | Operations, SBOM & Release Bundle | `artifacts/release/2.0.0/` (`Verify-SqlTunnelRelease.ps1` 14/14 checks) | **PASS (Lab `unsigned-lab`)** — Production Authenticode signing (`-RequireSigned`) external |
 
 ---
@@ -111,4 +110,4 @@ Production deployment of SQL Tunnel Gateway v2 **MUST NOT PROCEED** (`production
 3. **`WIN-02` / `WIN-04` / `WIN-05` / `QA-05` Elevated Windows VM Qualification**: Run `Install-SqlTunnel.ps1`, `Upgrade-SqlTunnel.ps1`, `Rollback-SqlTunnel.ps1`, and `Uninstall-SqlTunnel.ps1` on an elevated Windows 11 / Windows Server VM; verify real SCM `delayed-auto` start after host reboot, bounded crash recovery (`5s/15s/60s`), `sc.exe stop` drain during active SQL query, and automated readiness-failure rollback.
 4. **`SQL-01`–`SQL-04`, `SQL-06` Live SQL Server & AD Domain Kerberos Qualification**: Qualify against two target SQL Server versions (e.g., SQL Server 2019 & 2022) with current SSMS and `Microsoft.Data.SqlClient 7.1.2`, SQL login + `Encrypt=True;TrustServerCertificate=False;HostNameInCertificate=...`, `1 GiB` `SqlBulkCopy` (`SQLTUNNEL_FULL_1GIB=1`), MARS (`SQL-06`) before setting `MarsQualified=true`, and—if Windows Auth is required—AD domain-joined hosts with registered `MSSQLSvc/<fqdn>:<port>` SPNs verified via `sys.dm_exec_connections.auth_scheme = 'KERBEROS'`.
 5. **`REL-07` Staging Reference & 72-Hour Soak**: Execute `Latency` (`10,000 x 3`), `Throughput` (`1 GiB`, 1 & 10 streams, 3 runs across two 4 vCPU/8 GiB 1 GbE hosts or record formal mTLS rebaseline), `Churn` (`SQLTUNNEL_FULL_CHURN=1`, 10,000 cycles), `Idle CPU` (`< 1%` over 5 min), and `72-hour Endurance Soak` (`SQLTUNNEL_SOAK_HOURS=72` with daily network fault injection).
-6. **`CleanLoopbackTls` CI Runner Verification**: Execute the 5 `Category=CleanLoopbackTls` tests in `SqlTunnel.Unit.Tests` on a clean Windows runner free of host TLS-intercepting AV software (Avast Web/Mail Shield).
+6. **`CleanLoopbackTls` CI Runner Verification**: Execute the 6 `Category=CleanLoopbackTls` tests (5 in `SqlTunnel.Unit.Tests` + 1 in `SqlTunnel.Windows.Tests`) on a clean Windows runner free of host TLS-intercepting AV software (Avast Web/Mail Shield).

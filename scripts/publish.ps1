@@ -41,6 +41,10 @@
     Publishes .NET hosts with PublishSingleFile=true.
 .PARAMETER Clean
     Removes existing target artifacts/release/<version>/ before publishing.
+.PARAMETER Unsigned
+    Explicitly builds an unsigned-lab bundle (mutually exclusive with -CertThumbprint and -PfxPath).
+.PARAMETER DryRun
+    Validates parameters and signing inputs without building, modifying certificate stores, or writing artifacts.
 .EXAMPLE
     pwsh -File scripts/publish.ps1 -Version 2.0.0 -Clean
 .EXAMPLE
@@ -63,7 +67,9 @@ param(
     [switch]$SkipWebBuild,
     [switch]$SkipNpmInstall,
     [switch]$SingleFile,
-    [switch]$Clean
+    [switch]$Clean,
+    [switch]$Unsigned,
+    [switch]$DryRun
 )
 
 Set-StrictMode -Version Latest
@@ -366,28 +372,160 @@ function New-CycloneDxSbom {
     }
 }
 
+function Resolve-PfxSecurePassword {
+    param(
+        [securestring]$SecurePwd,
+        [string]$EnvVarName
+    )
+
+    if ($SecurePwd) {
+        return $SecurePwd
+    }
+
+    if ($EnvVarName) {
+        $raw = [System.Environment]::GetEnvironmentVariable($EnvVarName)
+        if ($null -eq $raw) {
+            throw "Environment variable '$EnvVarName' specified by -PfxPasswordEnvVar is not set."
+        }
+        if ($raw.Length -eq 0) {
+            return $null
+        }
+        $sec = [securestring]::new()
+        foreach ($ch in $raw.ToCharArray()) {
+            $sec.AppendChar($ch)
+        }
+        $sec.MakeReadOnly()
+        return $sec
+    }
+
+    return $null
+}
+
+function Import-EphemeralSigningCertificate {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [securestring]$Password,
+        [switch]$ValidateOnly
+    )
+
+    $flags = if ($ValidateOnly) {
+        [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+    }
+    else {
+        [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet -bor
+        [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet
+    }
+
+    $cert = if ($Password) {
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($FilePath, $Password, $flags)
+    }
+    else {
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($FilePath, [string]$null, $flags)
+    }
+
+    if (-not $cert.HasPrivateKey) {
+        $cert.Dispose()
+        throw "PFX file '$FilePath' does not contain a private key suitable for code signing."
+    }
+
+    if ($ValidateOnly) {
+        $thumb = $cert.Thumbprint
+        $cert.Dispose()
+        return [PSCustomObject]@{
+            Thumbprint   = $thumb
+            Certificate  = $null
+            Store        = $null
+            AddedToStore = $false
+        }
+    }
+
+    $store = [System.Security.Cryptography.X509Certificates.X509Store]::new(
+        [System.Security.Cryptography.X509Certificates.StoreName]::My,
+        [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser)
+    $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+
+    $existing = $store.Certificates.Find(
+        [System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,
+        $cert.Thumbprint,
+        $false)
+
+    $added = $false
+    if ($existing.Count -eq 0) {
+        $store.Add($cert)
+        $added = $true
+    }
+
+    return [PSCustomObject]@{
+        Thumbprint   = $cert.Thumbprint
+        Certificate  = $cert
+        Store        = $store
+        AddedToStore = $added
+    }
+}
+
+function Remove-EphemeralSigningCertificate {
+    param($Context)
+
+    if (-not $Context) { return }
+
+    try {
+        if ($Context.AddedToStore -and $Context.Certificate) {
+            try {
+                $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($Context.Certificate)
+                if ($rsa -is [System.Security.Cryptography.RSACng]) {
+                    $rsa.Key.Delete()
+                }
+                elseif ($rsa -is [System.Security.Cryptography.ICspAsymmetricAlgorithm]) {
+                    $rsa.PersistKeyInCsp = $false
+                    $rsa.Dispose()
+                }
+            }
+            catch {
+                Write-Warning "Failed to purge RSA private key container for ephemeral cert '$($Context.Thumbprint)': $($_.Exception.Message)"
+            }
+
+            try {
+                $ecdsa = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($Context.Certificate)
+                if ($ecdsa -is [System.Security.Cryptography.ECDsaCng]) {
+                    $ecdsa.Key.Delete()
+                }
+            }
+            catch {
+                Write-Warning "Failed to purge ECDSA private key container for ephemeral cert '$($Context.Thumbprint)': $($_.Exception.Message)"
+            }
+
+            if ($Context.Store) {
+                try {
+                    $Context.Store.Remove($Context.Certificate)
+                }
+                catch {
+                    Write-Warning "Failed to remove ephemeral signing cert '$($Context.Thumbprint)' from CurrentUser\My: $($_.Exception.Message)"
+                }
+            }
+        }
+    }
+    finally {
+        if ($Context.Store) {
+            $Context.Store.Close()
+            $Context.Store.Dispose()
+        }
+        if ($Context.Certificate) {
+            $Context.Certificate.Dispose()
+        }
+    }
+}
+
 function Invoke-SignFile {
     param(
-        [string]$SignTool,
-        [string]$FilePath,
-        [string]$Thumbprint,
-        [string]$Pfx,
-        [string]$PlainPfxPassword,
+        [Parameter(Mandatory = $true)][string]$SignTool,
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string]$Thumbprint,
         [string]$TsUrl,
         [switch]$NoTimestamp
     )
 
-    $argsList = @('sign', '/fd', 'SHA256')
-    if ($Thumbprint) {
-        $argsList += @('/sha1', $Thumbprint)
-    }
-    elseif ($Pfx) {
-        $argsList += @('/f', $Pfx)
-        if ($PlainPfxPassword) {
-            $argsList += @('/p', $PlainPfxPassword)
-        }
-    }
-
+    # Never pass PFX paths or plaintext passwords (/p) on CLI; sign strictly by store thumbprint (/sha1).
+    $argsList = @('sign', '/fd', 'SHA256', '/sha1', $Thumbprint)
     if (-not $NoTimestamp -and $TsUrl) {
         $argsList += @('/tr', $TsUrl, '/td', 'SHA256')
     }
@@ -427,14 +565,48 @@ if (-not $OutputRoot) {
     $OutputRoot = Join-Path $RepoRoot 'artifacts\release'
 }
 
+if ($Unsigned -and ($CertThumbprint -or $PfxPath)) {
+    throw 'Specify either -Unsigned or signing credentials (-CertThumbprint / -PfxPath), not both.'
+}
 if ($CertThumbprint -and $PfxPath) {
     throw 'Specify either -CertThumbprint or -PfxPath, not both.'
+}
+if ($PfxPassword -and $PfxPasswordEnvVar) {
+    throw 'Specify either -PfxPassword or -PfxPasswordEnvVar, not both.'
 }
 if ($PfxPath -and -not (Test-Path -LiteralPath $PfxPath)) {
     throw "PFX file not found: $PfxPath"
 }
 
 $ReleaseDir = Join-Path $OutputRoot $Version
+$IsSimulation = $DryRun.IsPresent -or $WhatIfPreference
+
+if ($IsSimulation) {
+    $resolvedDryThumbprint = $CertThumbprint
+    if ($PfxPath) {
+        $dryPwd = Resolve-PfxSecurePassword -SecurePwd $PfxPassword -EnvVarName $PfxPasswordEnvVar
+        $dryCtx = Import-EphemeralSigningCertificate -FilePath $PfxPath -Password $dryPwd -ValidateOnly
+        $resolvedDryThumbprint = $dryCtx.Thumbprint
+        if (-not $PfxPassword -and $dryPwd) {
+            $dryPwd.Dispose()
+        }
+    }
+
+    Write-Host '=== SQL Tunnel Publish Plan ==='
+    Write-Host "  Version       : $Version"
+    Write-Host "  Configuration : $Configuration"
+    Write-Host "  Runtime       : $Runtime"
+    Write-Host "  ReleaseDir    : $ReleaseDir"
+    Write-Host "  SigningMode   : $(if ($resolvedDryThumbprint) { "authenticode-signed (thumbprint $resolvedDryThumbprint)" } else { 'unsigned-lab (QA-03 production blocked)' })"
+    Write-Host "  SingleFile    : $($SingleFile.IsPresent)"
+    Write-Host "  Clean         : $($Clean.IsPresent)"
+
+    if ($DryRun) {
+        Write-Host '[DryRun] Validation succeeded. No build, signing, or publish artifacts were written.'
+        return
+    }
+}
+
 Write-Host "Publishing SQL Tunnel Gateway v$Version ($Configuration, $Runtime) -> $ReleaseDir"
 
 if ($Clean -and (Test-Path -LiteralPath $ReleaseDir)) {
@@ -584,43 +756,51 @@ if ($PSCmdlet.ShouldProcess($SbomPath, 'Generate CycloneDX 1.5 JSON SBOM')) {
 
 # 6. Authenticode signing (explicitly unsigned-lab when no cert supplied; never faked)
 $signingRecord = $null
-if ($CertThumbprint -or $PfxPath) {
+if (($CertThumbprint -or $PfxPath) -and -not $Unsigned) {
     $resolvedSignTool = Resolve-SignTool -ExplicitPath $SignToolPath
-    $plainPwd = $null
-    if ($PfxPassword) {
-        $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($PfxPassword)
-        try { $plainPwd = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
-        finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-    }
-    elseif ($PfxPasswordEnvVar) {
-        $plainPwd = [System.Environment]::GetEnvironmentVariable($PfxPasswordEnvVar)
-    }
+    $ephemeralCertContext = $null
+    $resolvedSecurePwd = $null
+    $effectiveThumbprint = $CertThumbprint
 
     if ($PSCmdlet.ShouldProcess($ReleaseDir, "Authenticode-sign executables, SqlTunnel DLLs, and scripts using $resolvedSignTool")) {
-        Write-Host "=== Authenticode signing via $resolvedSignTool ==="
-        $signTargets = @()
-        $signTargets += Get-ChildItem -Path $ReleaseDir -Filter 'SqlTunnel.*.exe' -Recurse -File
-        $signTargets += Get-ChildItem -Path $ReleaseDir -Filter 'SqlTunnel.*.dll' -Recurse -File
-        $signTargets += Get-ChildItem -Path (Join-Path $ReleaseDir 'scripts') -Filter '*.ps1' -Recurse -File
+        try {
+            if ($PfxPath) {
+                $resolvedSecurePwd = Resolve-PfxSecurePassword -SecurePwd $PfxPassword -EnvVarName $PfxPasswordEnvVar
+                $ephemeralCertContext = Import-EphemeralSigningCertificate -FilePath $PfxPath -Password $resolvedSecurePwd
+                $effectiveThumbprint = $ephemeralCertContext.Thumbprint
+            }
 
-        foreach ($f in $signTargets) {
-            Invoke-SignFile -SignTool $resolvedSignTool -FilePath $f.FullName -Thumbprint $CertThumbprint -Pfx $PfxPath -PlainPfxPassword $plainPwd -TsUrl $TimestampUrl -NoTimestamp:$SkipTimestamp
-            $sig = Get-AuthenticodeSignature -FilePath $f.FullName
-            if ($sig.Status -ne 'Valid') {
-                throw "Signature verification failed after signing '$($f.FullName)': Status=$($sig.Status) ($($sig.StatusMessage))"
+            Write-Host "=== Authenticode signing via $resolvedSignTool (/sha1 $effectiveThumbprint) ==="
+            $signTargets = @()
+            $signTargets += Get-ChildItem -Path $ReleaseDir -Filter 'SqlTunnel.*.exe' -Recurse -File
+            $signTargets += Get-ChildItem -Path $ReleaseDir -Filter 'SqlTunnel.*.dll' -Recurse -File
+            $signTargets += Get-ChildItem -Path (Join-Path $ReleaseDir 'scripts') -Filter '*.ps1' -Recurse -File
+
+            foreach ($f in $signTargets) {
+                Invoke-SignFile -SignTool $resolvedSignTool -FilePath $f.FullName -Thumbprint $effectiveThumbprint -TsUrl $TimestampUrl -NoTimestamp:$SkipTimestamp
+                $sig = Get-AuthenticodeSignature -FilePath $f.FullName
+                if ($sig.Status -ne 'Valid') {
+                    throw "Signature verification failed after signing '$($f.FullName)': Status=$($sig.Status) ($($sig.StatusMessage))"
+                }
+            }
+
+            $sampleSig = Get-AuthenticodeSignature -FilePath (Join-Path $ReleaseDir 'Gateway\SqlTunnel.Gateway.exe')
+            $signingRecord = [ordered]@{
+                signed            = $true
+                mode              = 'authenticode-signed'
+                productionAllowed = $true
+                tool              = $resolvedSignTool
+                timestamped       = (-not $SkipTimestamp -and -not [string]::IsNullOrWhiteSpace($TimestampUrl))
+                signerSubject     = $sampleSig.SignerCertificate.Subject
+                signerThumbprint  = $sampleSig.SignerCertificate.Thumbprint
+                signedFileCount   = $signTargets.Count
             }
         }
-
-        $sampleSig = Get-AuthenticodeSignature -FilePath (Join-Path $ReleaseDir 'Gateway\SqlTunnel.Gateway.exe')
-        $signingRecord = [ordered]@{
-            signed            = $true
-            mode              = 'authenticode-signed'
-            productionAllowed = $true
-            tool              = $resolvedSignTool
-            timestamped       = (-not $SkipTimestamp -and -not [string]::IsNullOrWhiteSpace($TimestampUrl))
-            signerSubject     = $sampleSig.SignerCertificate.Subject
-            signerThumbprint  = $sampleSig.SignerCertificate.Thumbprint
-            signedFileCount   = $signTargets.Count
+        finally {
+            Remove-EphemeralSigningCertificate -Context $ephemeralCertContext
+            if (-not $PfxPassword -and $resolvedSecurePwd) {
+                $resolvedSecurePwd.Dispose()
+            }
         }
     }
 }
@@ -654,7 +834,7 @@ if ($PSCmdlet.ShouldProcess($ManifestPath, 'Write release-manifest.json')) {
     if (-not $signingRecord.signed) {
         $knownLimitations.Add('Unsigned lab build (mode: unsigned-lab); production deployment blocked per QA-03 until Authenticode-signed.')
     }
-    $knownLimitations.Add('P2 features (QUIC transport, HTTP/2/3 fallback, cloud-keyed HSM, non-Windows hosts) are excluded from this release.')
+    $knownLimitations.Add('P2 features (secondaryGateway, rdpVirtualChannel, agListenerRedirection) are excluded from this release.')
     $knownLimitations.Add('P1 features default to disabled and require explicit opt-in configuration.')
     $knownLimitations.Add('Elevated Windows SCM install/reboot/stop-drain and multi-host 72h endurance qualification require dedicated lab hosts per docs/acceptance.md.')
 

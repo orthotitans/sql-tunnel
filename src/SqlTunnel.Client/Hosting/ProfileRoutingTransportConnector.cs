@@ -155,21 +155,29 @@ public sealed class ProfileRoutingTransportConnector : ITransportConnector, IDis
         }
     }
 
-    private bool ValidateGatewayCertificate(
+    internal bool ValidateGatewayCertificate(
         X509Certificate2? certificate,
         X509Chain? chain,
         SslPolicyErrors sslPolicyErrors,
         PeerCertificateValidationContext context)
     {
-        _ = chain;
+        ArgumentNullException.ThrowIfNull(context);
         _ = sslPolicyErrors;
+
+        IReadOnlyList<X509Certificate2>? intermediates = ExtractIntermediateCertificates(certificate, chain);
 
         CertificateValidationResult result = _certificateValidator.Validate(new CertificateValidationRequest(
             Certificate: certificate,
             Role: CertificateValidationRole.Server,
             Trust: context.Trust,
-            ExpectedServerName: context.ExpectedServerName));
+            ExpectedServerName: context.ExpectedServerName,
+            IntermediateCertificates: intermediates));
 
         return result.IsValid;
     }
+
+    internal static IReadOnlyList<X509Certificate2>? ExtractIntermediateCertificates(
+        X509Certificate2? leafCertificate,
+        X509Chain? chain) =>
+        TunnelCertificateValidator.ExtractIntermediateCertificates(leafCertificate, chain);
 }

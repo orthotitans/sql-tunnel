@@ -89,6 +89,35 @@
   --focus-outline: 2px solid var(--focus-ring-color);
   --focus-ring: 0 0 0 3px rgba(11, 87, 208, 0.28);
   --backdrop-scrim: rgba(15, 23, 42, 0.56);
+
+  /* Shared View Alias Tokens (react dynamically to theme overrides above) */
+  --st-bg-surface: var(--bg-surface);
+  --st-bg-subtle: var(--bg-surface-elevated);
+  --st-bg-muted: var(--bg-surface-muted);
+  --st-bg-input: var(--bg-input);
+  --st-text-primary: var(--text-primary);
+  --st-text-secondary: var(--text-secondary);
+  --st-border: var(--border-default);
+  --st-accent: var(--accent-primary);
+  --st-accent-hover: var(--accent-primary-hover);
+  --st-accent-text: var(--text-inverse);
+  --st-pass-bg: var(--status-ok-bg);
+  --st-pass-border: var(--status-ok-border);
+  --st-pass-text: var(--status-ok-text);
+  --st-fail-bg: var(--status-danger-bg);
+  --st-fail-border: var(--status-danger-border);
+  --st-fail-text: var(--status-danger-text);
+  --st-warn-bg: var(--status-warn-bg);
+  --st-warn-border: var(--status-warn-border);
+  --st-warn-text: var(--status-warn-text);
+  --st-info-bg: var(--status-info-bg);
+  --st-info-border: var(--status-info-border);
+  --st-info-text: var(--status-info-text);
+  --st-skip-bg: var(--status-neutral-bg);
+  --st-skip-border: var(--status-neutral-border);
+  --st-skip-text: var(--status-neutral-text);
+  --st-focus-ring: var(--focus-ring-color);
+  --st-radius: var(--radius-lg);
 }
 
 :root[data-theme='dark'] {

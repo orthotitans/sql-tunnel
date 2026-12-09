@@ -89,6 +89,43 @@ export function escapeBraceDelimitedValue(
   return `{${sanitized.replace(/}/g, '}}')}}`;
 }
 
+function parseEndpointHostPort(endpoint: string): { host: string; port: number } | null {
+  const trimmed = endpoint.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  const bracketedMatch = /^\[([^\]]+)\]:(\d+)$/.exec(trimmed);
+  if (bracketedMatch) {
+    const host = bracketedMatch[1]!.trim();
+    const port = Number(bracketedMatch[2]);
+    if (host.length > 0 && Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return { host, port };
+    }
+    return null;
+  }
+
+  const firstColon = trimmed.indexOf(':');
+  const lastColon = trimmed.lastIndexOf(':');
+  if (
+    lastColon > 0 &&
+    firstColon === lastColon &&
+    !trimmed.startsWith('[') &&
+    !trimmed.includes(']')
+  ) {
+    const host = trimmed.slice(0, lastColon).trim();
+    const portStr = trimmed.slice(lastColon + 1);
+    if (host.length > 0 && /^\d+$/.test(portStr)) {
+      const port = Number(portStr);
+      if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+        return { host, port };
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * Extracts bindAddress and localPort from a ClientMappingConfig or RouteSummary.localEndpoint.
  */
@@ -106,45 +143,62 @@ export function resolveEndpointParts(
   if (!endpoint) {
     return null;
   }
-  const ipv6Match = /^\[(::1)\]:(\d+)$/.exec(endpoint.trim());
-  if (ipv6Match) {
-    return {
-      bindAddress: '::1',
-      localPort: Number(ipv6Match[2]),
-    };
+  const parsed = parseEndpointHostPort(endpoint);
+  if (!parsed) {
+    return null;
   }
-  const ipv4Match = /^(127\.0\.0\.1|localhost):(\d+)$/.exec(endpoint.trim());
-  if (ipv4Match) {
-    return {
-      bindAddress: '127.0.0.1',
-      localPort: Number(ipv4Match[2]),
-    };
-  }
-  const lastColon = endpoint.lastIndexOf(':');
-  if (lastColon > 0) {
-    const rawHost = endpoint.slice(0, lastColon).replace(/^\[|\]$/g, '');
-    const rawPort = Number(endpoint.slice(lastColon + 1));
-    if (Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535) {
-      return {
-        bindAddress: rawHost === '::1' ? '::1' : '127.0.0.1',
-        localPort: rawPort,
-      };
-    }
-  }
-  return null;
+  return {
+    bindAddress: parsed.host === '::1' ? '::1' : '127.0.0.1',
+    localPort: parsed.port,
+  };
 }
 
 /**
- * Formats a safe local SSMS endpoint string (e.g. `tcp:127.0.0.1,14331`).
+ * Formats a safe local SSMS endpoint string (e.g. `tcp:127.0.0.1,14331` or `tcp:[::1],14331`).
  */
-export function formatSsmsEndpoint(bindAddress: '127.0.0.1' | '::1', localPort: number): string {
-  const hostLiteral = bindAddress === '::1' ? '[::1]' : bindAddress;
+export function formatSsmsEndpoint(bindAddress: string, localPort: number): string {
+  const cleaned = bindAddress.trim().replace(/^\[|\]$/g, '');
+  const hostLiteral = cleaned.includes(':') ? `[${cleaned}]` : cleaned;
   return `tcp:${hostLiteral},${localPort}`;
 }
 
 /**
+ * Parses a raw `host:port` (including bracketed IPv6 `[::1]:14331` or existing `tcp:...` endpoints)
+ * into a safe SSMS endpoint string (`tcp:[::1],14331` or `tcp:127.0.0.1,14331`).
+ */
+export function formatRawSsmsEndpoint(localEndpoint: string): string {
+  const trimmed = localEndpoint.trim();
+  if (!trimmed) {
+    return '';
+  }
+
+  if (trimmed.startsWith('tcp:')) {
+    const rest = trimmed.slice(4);
+    const commaIdx = rest.lastIndexOf(',');
+    if (commaIdx > 0) {
+      const host = rest.slice(0, commaIdx);
+      const portStr = rest.slice(commaIdx + 1).trim();
+      if (/^\d+$/.test(portStr)) {
+        const port = Number(portStr);
+        if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+          return formatSsmsEndpoint(host, port);
+        }
+      }
+    }
+    return trimmed;
+  }
+
+  const parsed = parseEndpointHostPort(trimmed);
+  if (parsed) {
+    return formatSsmsEndpoint(parsed.host, parsed.port);
+  }
+
+  return trimmed;
+}
+
+/**
  * Generates sanitized, credential-free SQL connection strings and SSMS launch command.
- * Defaults to SQL Authentication (no unqualified Integrated Security forced) and NEVER sets
+ * Defaults to SQL Authentication (`Integrated Security=False` / `Trusted_Connection=no`) and NEVER sets
  * TrustServerCertificate=True or includes passwords/usernames.
  */
 export function buildConnectionStrings(
@@ -153,7 +207,7 @@ export function buildConnectionStrings(
 ): ConnectionStringBundle {
   const hostLiteral = parts.bindAddress === '::1' ? '[::1]' : parts.bindAddress;
   const serverToken = `${hostLiteral},${parts.localPort}`;
-  const ssmsAddress = `tcp:${serverToken}`;
+  const ssmsAddress = formatSsmsEndpoint(parts.bindAddress, parts.localPort);
   const ssmsCommand = `ssms.exe -S ${serverToken}`;
   const expectedName = normalizeOptionalValue(options.sqlExpectedServerName);
   const spn = normalizeOptionalValue(options.sqlServerSpn);
@@ -177,6 +231,8 @@ export function buildConnectionStrings(
     if (spn) {
       adoParts.push(`ServerSPN=${escapeAdoNetValue(spn)}`);
     }
+  } else {
+    adoParts.push('Integrated Security=False');
   }
 
   const odbcParts = [
@@ -197,6 +253,8 @@ export function buildConnectionStrings(
     if (spn) {
       odbcParts.push(`ServerSPN=${escapeBraceDelimitedValue(spn, true)}`);
     }
+  } else {
+    odbcParts.push('Trusted_Connection=no');
   }
 
   const jdbcHost = parts.bindAddress === '::1' ? '[::1]' : parts.bindAddress;
@@ -214,6 +272,8 @@ export function buildConnectionStrings(
     if (spn) {
       jdbcParts.push(`serverSpn=${escapeBraceDelimitedValue(spn, false)}`);
     }
+  } else {
+    jdbcParts.push('integratedSecurity=false');
   }
 
   return {

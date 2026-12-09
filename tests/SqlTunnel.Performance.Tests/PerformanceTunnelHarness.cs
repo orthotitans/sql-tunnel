@@ -14,6 +14,7 @@ using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Policy;
 using SqlTunnel.Core.Protocol;
+using SqlTunnel.Core.Security;
 using SqlTunnel.Core.Sessions;
 using SqlTunnel.TestFixtures;
 using SqlTunnel.Transport.Relay;
@@ -30,7 +31,7 @@ internal sealed class PerformanceTunnelHarness : IAsyncDisposable
     private readonly string[] _identityIds;
     private readonly string[] _identityFingerprints;
     private readonly SslStreamCertificateContext _serverCertificateContext;
-    private readonly PeerCertificateValidationCallback _strictValidator;
+    private readonly TunnelCertificateValidator _certificateValidator;
     private readonly TrustConfig _trustConfig;
     private readonly TcpListener _echoListener;
     private readonly CancellationTokenSource _cts = new();
@@ -48,7 +49,7 @@ internal sealed class PerformanceTunnelHarness : IAsyncDisposable
         string[] identityIds,
         string[] identityFingerprints,
         SslStreamCertificateContext serverCertificateContext,
-        PeerCertificateValidationCallback strictValidator,
+        TunnelCertificateValidator certificateValidator,
         TrustConfig trustConfig,
         TcpListener echoListener,
         IPEndPoint echoEndpoint,
@@ -68,7 +69,7 @@ internal sealed class PerformanceTunnelHarness : IAsyncDisposable
         _identityIds = identityIds;
         _identityFingerprints = identityFingerprints;
         _serverCertificateContext = serverCertificateContext;
-        _strictValidator = strictValidator;
+        _certificateValidator = certificateValidator;
         _trustConfig = trustConfig;
         _echoListener = echoListener;
         EchoEndpoint = echoEndpoint;
@@ -133,9 +134,8 @@ internal sealed class PerformanceTunnelHarness : IAsyncDisposable
         var trustConfig = new TrustConfig([pki.RootCaFingerprintSha256], RevocationModeSetting.Online);
         var serverCertRef = new CertificateRef(CertificateStoreLocation.CurrentUser, pki.GatewayServerFingerprintSha256);
         var serverCertContext = SslStreamCertificateContext.Create(pki.GatewayServerCert, additionalCertificates: null, offline: true);
-        PeerCertificateValidationCallback strictValidator = StrictCertificateValidator.Create(
-            [pki.RootCa],
-            cert => !pki.IsRevokedInTestCrl(cert));
+        var certificateValidator = new TunnelCertificateValidator(
+            revocationChecker: new CrlCertificateRevocationChecker(pki.CrlDer));
 
         var echoListener = new TcpListener(IPAddress.Loopback, 0);
         echoListener.Start(backlog: Math.Max(128, maxSessions + 64));
@@ -314,7 +314,7 @@ internal sealed class PerformanceTunnelHarness : IAsyncDisposable
             identityIds,
             identityFingerprints,
             serverCertContext,
-            strictValidator,
+            certificateValidator,
             trustConfig,
             echoListener,
             echoEndpoint,
@@ -501,19 +501,23 @@ internal sealed class PerformanceTunnelHarness : IAsyncDisposable
         var serverSsl = new SslStream(
             serverPipe,
             leaveInnerStreamOpen: false,
-            (_, cert, chain, errors) =>
+            (_, cert, chain, _) =>
             {
                 X509Certificate2? typed = cert as X509Certificate2 ?? (cert is not null ? new X509Certificate2(cert) : null);
                 try
                 {
-                    var ctx = new PeerCertificateValidationContext(
-                        IsServerSide: true,
-                        ExpectedServerName: null,
+                    if (typed is null)
+                    {
+                        return false;
+                    }
+
+                    CertificateValidationResult result = _certificateValidator.Validate(new CertificateValidationRequest(
+                        Certificate: typed,
+                        Role: CertificateValidationRole.Client,
                         Trust: _trustConfig,
-                        RemoteAddress: remoteEndpoint.Address,
-                        RemotePort: remoteEndpoint.Port,
-                        Transport: TransportKind.TcpTls);
-                    return _strictValidator(typed, chain, errors, ctx);
+                        IntermediateCertificates: TunnelCertificateValidator.ExtractIntermediateCertificates(typed, chain),
+                        TrustedRootCertificatesOverride: [_pki.RootCa]));
+                    return result.IsValid;
                 }
                 finally
                 {
@@ -527,19 +531,24 @@ internal sealed class PerformanceTunnelHarness : IAsyncDisposable
         var clientSsl = new SslStream(
             clientPipe,
             leaveInnerStreamOpen: false,
-            (_, cert, chain, errors) =>
+            (_, cert, chain, _) =>
             {
                 X509Certificate2? typed = cert as X509Certificate2 ?? (cert is not null ? new X509Certificate2(cert) : null);
                 try
                 {
-                    var ctx = new PeerCertificateValidationContext(
-                        IsServerSide: false,
-                        ExpectedServerName: expectedServerName,
+                    if (typed is null)
+                    {
+                        return false;
+                    }
+
+                    CertificateValidationResult result = _certificateValidator.Validate(new CertificateValidationRequest(
+                        Certificate: typed,
+                        Role: CertificateValidationRole.Server,
                         Trust: _trustConfig,
-                        RemoteAddress: remoteEndpoint.Address,
-                        RemotePort: remoteEndpoint.Port,
-                        Transport: TransportKind.TcpTls);
-                    return _strictValidator(typed, chain, errors, ctx);
+                        ExpectedServerName: expectedServerName,
+                        IntermediateCertificates: TunnelCertificateValidator.ExtractIntermediateCertificates(typed, chain),
+                        TrustedRootCertificatesOverride: [_pki.RootCa]));
+                    return result.IsValid;
                 }
                 finally
                 {
@@ -818,7 +827,7 @@ internal sealed class MtlsDuplex : IAuthenticatedDuplex
         _rawStream = rawStream;
         _peerCert = peerCert;
         PeerIdentityId = peerIdentityId;
-        PeerFingerprintSha256 = StrictCertificateValidator.GetSha256Fingerprint(peerCert);
+        PeerFingerprintSha256 = TunnelCertificateValidator.GetNormalizedSha256Fingerprint(peerCert);
         RemoteAddress = remoteEndPoint.Address;
         RemotePort = remoteEndPoint.Port;
         Transport = TransportKind.TcpTls;
@@ -909,8 +918,9 @@ internal sealed class ConnectedDuplexStream : Stream
     public static (ConnectedDuplexStream Client, ConnectedDuplexStream Server) CreatePair()
     {
         var options = new PipeOptions(
-            pauseWriterThreshold: 512 * 1024,
-            resumeWriterThreshold: 256 * 1024,
+            minimumSegmentSize: 32 * 1024,
+            pauseWriterThreshold: 256 * 1024,
+            resumeWriterThreshold: 128 * 1024,
             useSynchronizationContext: false);
 
         var c2s = new Pipe(options);
@@ -927,60 +937,107 @@ internal sealed class ConnectedDuplexStream : Stream
     public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
 
     public override void Flush() => _writer.FlushAsync().AsTask().GetAwaiter().GetResult();
-    public override Task FlushAsync(CancellationToken cancellationToken) => _writer.FlushAsync(cancellationToken).AsTask();
+
+    public override Task FlushAsync(CancellationToken cancellationToken)
+    {
+        ValueTask<FlushResult> vt = _writer.FlushAsync(cancellationToken);
+        if (vt.IsCompletedSuccessfully)
+        {
+            _ = vt.Result;
+            return Task.CompletedTask;
+        }
+
+        return AwaitFlushTaskAsync(vt);
+    }
+
+    private static async Task AwaitFlushTaskAsync(ValueTask<FlushResult> vt) =>
+        await vt.ConfigureAwait(false);
+
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
     public override void SetLength(long value) => throw new NotSupportedException();
 
     public override int Read(byte[] buffer, int offset, int count) =>
         ReadAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
 
-    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         if (Volatile.Read(ref _disposed) != 0)
         {
-            return 0;
+            return ValueTask.FromResult(0);
         }
 
         if (buffer.Length == 0)
         {
-            ReadResult zeroResult = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-            _reader.AdvanceTo(zeroResult.Buffer.Start);
-            return 0;
+            return ReadZeroByteAsync(cancellationToken);
         }
 
+        if (_reader.TryRead(out ReadResult syncResult))
+        {
+            if (TryConsumeReadResult(syncResult, buffer, out int copied))
+            {
+                return ValueTask.FromResult(copied);
+            }
+        }
+
+        return ReadSlowAsync(buffer, cancellationToken);
+    }
+
+    private async ValueTask<int> ReadZeroByteAsync(CancellationToken cancellationToken)
+    {
+        ReadResult zeroResult = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        _reader.AdvanceTo(zeroResult.Buffer.Start);
+        return 0;
+    }
+
+    private bool TryConsumeReadResult(ReadResult result, Memory<byte> buffer, out int copied)
+    {
+        ReadOnlySequence<byte> seq = result.Buffer;
+        if (!seq.IsEmpty)
+        {
+            int toCopy = (int)Math.Min(buffer.Length, seq.Length);
+            seq.Slice(0, toCopy).CopyTo(buffer.Span);
+            _reader.AdvanceTo(seq.GetPosition(toCopy));
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                TryCompleteReader();
+            }
+
+            copied = toCopy;
+            return true;
+        }
+
+        _reader.AdvanceTo(seq.End);
+
+        if (result.IsCanceled)
+        {
+            if (Volatile.Read(ref _aborted) != 0)
+            {
+                TryCompleteReader(new IOException("Transport connection aborted."));
+                throw new IOException("Transport connection aborted.");
+            }
+
+            copied = 0;
+            return true;
+        }
+
+        if (result.IsCompleted)
+        {
+            copied = 0;
+            return true;
+        }
+
+        copied = 0;
+        return false;
+    }
+
+    private async ValueTask<int> ReadSlowAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
         while (true)
         {
             ReadResult result = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-            ReadOnlySequence<byte> seq = result.Buffer;
-            if (!seq.IsEmpty)
+            if (TryConsumeReadResult(result, buffer, out int copied))
             {
-                int toCopy = (int)Math.Min(buffer.Length, seq.Length);
-                seq.Slice(0, toCopy).CopyTo(buffer.Span);
-                _reader.AdvanceTo(seq.GetPosition(toCopy));
-                if (Volatile.Read(ref _disposed) != 0)
-                {
-                    TryCompleteReader();
-                }
-
-                return toCopy;
-            }
-
-            _reader.AdvanceTo(seq.End);
-
-            if (result.IsCanceled)
-            {
-                if (Volatile.Read(ref _aborted) != 0)
-                {
-                    TryCompleteReader(new IOException("Transport connection aborted."));
-                    throw new IOException("Transport connection aborted.");
-                }
-
-                return 0;
-            }
-
-            if (result.IsCompleted)
-            {
-                return 0;
+                return copied;
             }
         }
     }
@@ -988,10 +1045,27 @@ internal sealed class ConnectedDuplexStream : Stream
     public override void Write(byte[] buffer, int offset, int count) =>
         WriteAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
 
-    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        FlushResult result = await _writer.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+        ValueTask<FlushResult> vt = _writer.WriteAsync(buffer, cancellationToken);
+        if (vt.IsCompletedSuccessfully)
+        {
+            FlushResult syncResult = vt.Result;
+            if (syncResult.IsCanceled || syncResult.IsCompleted)
+            {
+                throw new IOException("Duplex pipe writer completed.");
+            }
+
+            return ValueTask.CompletedTask;
+        }
+
+        return AwaitWriteSlowAsync(vt);
+    }
+
+    private static async ValueTask AwaitWriteSlowAsync(ValueTask<FlushResult> vt)
+    {
+        FlushResult result = await vt.ConfigureAwait(false);
         if (result.IsCanceled || result.IsCompleted)
         {
             throw new IOException("Duplex pipe writer completed.");

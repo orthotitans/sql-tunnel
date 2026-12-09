@@ -1,0 +1,158 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 960 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="sqltunnel-cfg-title sqltunnel-cfg-desc" id="mock-config-wiring-root">
+        <title id="sqltunnel-cfg-title">Mock Configuration Wiring and Feature Scope</title>
+        <desc id="sqltunnel-cfg-desc">Mapping diagram aligning mock Client configuration fields (profiles, mappings, certificate and trust) to matching Gateway configuration fields (listener, routes, identities), plus shared P0/P1 schema limits and blocked P2 capabilities.</desc>
+        <defs>
+      <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
+      #mock-config-wiring-root { --color-paper:   #f4f6f9;
+      --color-ink:     #0f172a;
+      --color-muted:   #334155;
+      --color-soft:    #475569;
+      --color-accent:  #0b57d0;
+      --color-link:    #1e7e34;
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace; }
+      #mock-config-wiring-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #mock-config-wiring-root .diagram-container { width: 100%; overflow-x: auto; }
+      #mock-config-wiring-root .diagram-container { overflow-x: visible; }</style>
+          <marker id="mock-config-wiring-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#334155"/>
+          </marker>
+          <marker id="mock-config-wiring-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#0b57d0"/>
+          </marker>
+          <marker id="mock-config-wiring-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#1e7e34"/>
+          </marker>
+        </defs>
+
+        <!-- Clean paper ground -->
+        <rect width="100%" height="100%" fill="#f4f6f9"/>
+
+        <!-- ZONES -->
+        <!-- Zone 1: Client Mock Config -->
+        <rect x="24" y="88" width="288" height="308" rx="8"
+              fill="#0f172a" fill-opacity="0.02" stroke="#0f172a" stroke-opacity="0.12" stroke-width="0.8"/>
+        <rect x="76" y="92" width="184" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="168" y="101" fill="#0f172a" fill-opacity="0.48" font-size="7" font-family="'Geist Mono', monospace"
+              text-anchor="middle" letter-spacing="0.14em">CLIENT · dba-workstation-04</text>
+
+        <!-- Zone 2: Gateway Mock Config -->
+        <rect x="648" y="88" width="288" height="308" rx="8"
+              fill="#0f172a" fill-opacity="0.02" stroke="#0f172a" stroke-opacity="0.12" stroke-width="0.8"/>
+        <rect x="708" y="92" width="168" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="792" y="101" fill="#0f172a" fill-opacity="0.48" font-size="7" font-family="'Geist Mono', monospace"
+              text-anchor="middle" letter-spacing="0.14em">GATEWAY · gw-east-01</text>
+
+        <!-- ARROWS (drawn before boxes; corridor x=292..668 is 376px wide) -->
+        <!-- 1. profiles[] <-> listener -->
+        <line x1="292" y1="156" x2="668" y2="156" stroke="#0b57d0" stroke-width="1.4" marker-end="url(#mock-config-wiring-arrow-accent)"/>
+
+        <!-- 2. mappings[] <-> routes[] -->
+        <line x1="292" y1="248" x2="668" y2="248" stroke="#1e7e34" stroke-width="1.4" marker-end="url(#mock-config-wiring-arrow-link)"/>
+
+        <!-- 3. certificate/trust <-> identities[] -->
+        <line x1="292" y1="340" x2="668" y2="340" stroke="#334155" stroke-width="1.2" marker-end="url(#mock-config-wiring-arrow)"/>
+
+        <!-- 4. P0/P1 Shared Guardrail -> Client & Gateway zones (dashed upward from F1 center top) -->
+        <path d="M 248,416 V 408 Q 248,400 240,400 H 172 Q 164,400 164,392 V 376"
+              fill="none" stroke="#334155" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#mock-config-wiring-arrow)"/>
+        <path d="M 380,416 V 408 Q 380,400 388,400 H 788 Q 796,400 796,392 V 376"
+              fill="none" stroke="#334155" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#mock-config-wiring-arrow)"/>
+
+        <!-- ARROW LABELS (opaque paper masks centered cleanly in x=340..620 corridor) -->
+        <rect x="356" y="132" width="248" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="480" y="141" fill="#0b57d0" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">HOST :7443 · EXPECTEDSERVERNAME = SAN</text>
+
+        <rect x="364" y="224" width="232" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="480" y="233" fill="#1e7e34" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">MAPPING.ROUTEID == ROUTES[].ID</text>
+
+        <rect x="356" y="316" width="248" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="480" y="325" fill="#334155" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">SHA-256 IN IDENTITIES[].FINGERPRINTS</text>
+
+        <!-- NODES (drawn after arrows) -->
+        <!-- Client C1: profiles[0..1] -->
+        <rect x="44" y="124" width="248" height="64" rx="6" fill="#f4f6f9"/>
+        <rect x="44" y="124" width="248" height="64" rx="6" fill="#ffffff" stroke="#0f172a" stroke-width="1"/>
+        <rect x="52" y="132" width="32" height="12" rx="2" fill="none" stroke="#0f172a" stroke-opacity="0.35" stroke-width="0.8"/>
+        <text x="68" y="141" fill="#0f172a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PROF</text>
+        <text x="168" y="156" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">profiles[0..1]</text>
+        <text x="168" y="172" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">gw-east-01 (TcpTls) · gw-west-dr (WSS)</text>
+
+        <!-- Client C2: mappings[0..2] -->
+        <rect x="44" y="216" width="248" height="64" rx="6" fill="#f4f6f9"/>
+        <rect x="44" y="216" width="248" height="64" rx="6" fill="#ffffff" stroke="#0f172a" stroke-width="1"/>
+        <rect x="52" y="224" width="28" height="12" rx="2" fill="none" stroke="#0f172a" stroke-opacity="0.35" stroke-width="0.8"/>
+        <text x="66" y="233" fill="#0f172a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">MAP</text>
+        <text x="168" y="248" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">mappings[0..2] + Loopback</text>
+        <text x="168" y="264" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">127.0.0.1:14331..14333 · SEC-08 true</text>
+
+        <!-- Client C3: certificate + trust -->
+        <rect x="44" y="308" width="248" height="68" rx="6" fill="#f4f6f9"/>
+        <rect x="44" y="308" width="248" height="68" rx="6" fill="#0f172a" fill-opacity="0.05" stroke="#334155" stroke-width="1"/>
+        <rect x="52" y="316" width="32" height="12" rx="2" fill="none" stroke="#334155" stroke-opacity="0.45" stroke-width="0.8"/>
+        <text x="68" y="325" fill="#334155" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PKI</text>
+        <text x="168" y="342" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">certificate &amp; trust</text>
+        <text x="168" y="358" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">2C4E...1E04 · Root 4F9C...A5C7 · Online</text>
+
+        <!-- Gateway G1: listener -->
+        <rect x="668" y="124" width="248" height="64" rx="6" fill="#f4f6f9"/>
+        <rect x="668" y="124" width="248" height="64" rx="6" fill="#0b57d0" fill-opacity="0.08" stroke="#0b57d0" stroke-width="1.2"/>
+        <rect x="676" y="132" width="32" height="12" rx="2" fill="none" stroke="#0b57d0" stroke-opacity="0.55" stroke-width="0.8"/>
+        <text x="692" y="141" fill="#0b57d0" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">LSTN</text>
+        <text x="792" y="156" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">listener &amp; trust</text>
+        <text x="792" y="172" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">10.20.0.10:7443 · allowedSourceCidrs</text>
+
+        <!-- Gateway G2: routes[0..2] -->
+        <rect x="668" y="216" width="248" height="64" rx="6" fill="#f4f6f9"/>
+        <rect x="668" y="216" width="248" height="64" rx="6" fill="#ffffff" stroke="#0f172a" stroke-width="1"/>
+        <rect x="676" y="224" width="32" height="12" rx="2" fill="none" stroke="#0f172a" stroke-opacity="0.35" stroke-width="0.8"/>
+        <text x="692" y="233" fill="#0f172a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">ROUT</text>
+        <text x="792" y="248" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">routes[0..2] &amp; Quotas</text>
+        <text x="792" y="264" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">sql-prod-01 (protected, quota 40)</text>
+
+        <!-- Gateway G3: identities[0..1] -->
+        <rect x="668" y="308" width="248" height="68" rx="6" fill="#f4f6f9"/>
+        <rect x="668" y="308" width="248" height="68" rx="6" fill="#0f172a" fill-opacity="0.05" stroke="#334155" stroke-width="1"/>
+        <rect x="676" y="316" width="32" height="12" rx="2" fill="none" stroke="#334155" stroke-opacity="0.45" stroke-width="0.8"/>
+        <text x="692" y="325" fill="#334155" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">IDTY</text>
+        <text x="792" y="342" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">identities[0..1] Allowlist</text>
+        <text x="792" y="358" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">dba-workstation-04 · bi-etl-runner-02</text>
+
+        <!-- Bottom Shared Scope Blocks -->
+        <!-- F1: Shared Schema / Limits / 17 P1 Features (Focal Accent) -->
+        <rect x="44" y="416" width="408" height="68" rx="6" fill="#f4f6f9"/>
+        <rect x="44" y="416" width="408" height="68" rx="6" fill="#0b57d0" fill-opacity="0.08" stroke="#0b57d0" stroke-width="1.2"/>
+        <rect x="52" y="424" width="48" height="12" rx="2" fill="none" stroke="#0b57d0" stroke-opacity="0.55" stroke-width="0.8"/>
+        <text x="76" y="433" fill="#0b57d0" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">P0 + P1</text>
+        <text x="248" y="448" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Shared Controls: limits · logging · 17 P1 Toggles</text>
+        <text x="248" y="464" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">maxSessions 100 · If-Match ETag · WSS · Drain · Support/Audit ZIP</text>
+
+        <!-- F2: P2 Permanently Blocked -->
+        <rect x="508" y="416" width="408" height="68" rx="6" fill="#f4f6f9"/>
+        <rect x="508" y="416" width="408" height="68" rx="6" fill="#0f172a" fill-opacity="0.02" stroke="#0f172a" stroke-opacity="0.28" stroke-width="1" stroke-dasharray="4,3"/>
+        <rect x="516" y="424" width="76" height="12" rx="2" fill="none" stroke="#0f172a" stroke-opacity="0.28" stroke-width="0.8"/>
+        <text x="554" y="433" fill="#475569" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">P2 BLOCKED</text>
+        <text x="712" y="448" fill="#475569" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Rejected by Schema &amp; Policy (Not Authorized)</text>
+        <text x="712" y="464" fill="#475569" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">secondaryGateway: false · NET-06 (3389) · SQL-07 AG Redirect</text>
+
+        <!-- LEGEND -->
+        <line x1="24" y1="512" x2="936" y2="512" stroke="#0f172a" stroke-opacity="0.12" stroke-width="0.8"/>
+        <text x="24" y="532" fill="#334155" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+
+        <line x1="24" y1="552" x2="52" y2="552" stroke="#0b57d0" stroke-width="1.4" marker-end="url(#mock-config-wiring-arrow-accent)"/>
+        <text x="60" y="555" fill="#334155" font-size="9" font-family="'Geist', sans-serif">TLS endpoint match</text>
+
+        <line x1="192" y1="552" x2="220" y2="552" stroke="#1e7e34" stroke-width="1.4" marker-end="url(#mock-config-wiring-arrow-link)"/>
+        <text x="228" y="555" fill="#334155" font-size="9" font-family="'Geist', sans-serif">Route / CIDR pairing</text>
+
+        <line x1="364" y1="552" x2="392" y2="552" stroke="#334155" stroke-width="1.2" marker-end="url(#mock-config-wiring-arrow)"/>
+        <text x="400" y="555" fill="#334155" font-size="9" font-family="'Geist', sans-serif">Leaf fingerprint allowlist</text>
+
+        <rect x="556" y="546" width="16" height="12" rx="2" fill="#0b57d0" fill-opacity="0.08" stroke="#0b57d0" stroke-width="1"/>
+        <text x="580" y="555" fill="#334155" font-size="9" font-family="'Geist', sans-serif">Configurable P0 / P1 scope</text>
+
+        <rect x="736" y="546" width="16" height="12" rx="2" fill="#0f172a" fill-opacity="0.02" stroke="#0f172a" stroke-opacity="0.28" stroke-width="1" stroke-dasharray="4,3"/>
+        <text x="760" y="555" fill="#334155" font-size="9" font-family="'Geist', sans-serif">Fail-closed P2 lock</text>
+      </svg>

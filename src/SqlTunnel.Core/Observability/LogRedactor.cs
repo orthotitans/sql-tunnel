@@ -1,59 +1,18 @@
 namespace SqlTunnel.Core.Observability;
 
 using System.Text;
-using System.Text.RegularExpressions;
 using SqlTunnel.Core.Contracts;
+using SqlTunnel.Core.Security;
 
 /// <summary>
 /// Sanitizes log events and diagnostic strings to prevent leaking secrets,
 /// tokens, credentials, connection strings, or SQL payload bytes.
 /// </summary>
-public static partial class LogRedactor
+public static class LogRedactor
 {
     public const int MaxMessageLength = 1024;
     public const int MaxEventIdLength = 256;
     public const int MaxRouteIdLength = 64;
-
-    private const string RedactedPlaceholder = "[REDACTED]";
-    private const string RedactedKeyPlaceholder = "[REDACTED_KEY]";
-    private const string RedactedConnectionStringPlaceholder = "[REDACTED_CONNECTION_STRING]";
-    private const string RedactedSqlPlaceholder = "[REDACTED_SQL]";
-    private const string RedactedBytesPlaceholder = "[REDACTED_BYTES]";
-
-    [GeneratedRegex(
-        @"-----BEGIN\s+[A-Z0-9\s]*KEY-----[\s\S]*?-----END\s+[A-Z0-9\s]*KEY-----",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
-    private static partial Regex PemKeyBlockRegex();
-
-    [GeneratedRegex(
-        @"\b(Bearer|Basic|Negotiate|NTLM|Digest)\s+[A-Za-z0-9\-._~+/]+=*",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
-    private static partial Regex AuthSchemeRegex();
-
-    [GeneratedRegex(
-        @"(?:Server|Data\s+Source|Network\s+Address|Addr|Address)\s*=[^;\r\n]+(?:\s*;\s*(?:Database|Initial\s+Catalog|User\s*Id|UID|Password|PWD|Integrated\s+Security|Trusted_Connection|Encrypt|TrustServerCertificate|HostNameInCertificate|Application\s+Name|MultiSubnetFailover|Persist\s+Security\s+Info)\s*=[^;\r\n]*)+;?",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
-    private static partial Regex ConnectionStringRegex();
-
-    [GeneratedRegex(
-        @"(""(?:[a-z0-9_.-]*(?:password|passwd|pwd|secret|token|api_?key|private_?key|passphrase|credential|connection_?string|shared_?access_?key)|authorization|cookie|set-cookie|sas|sig|sql|query|command_?text|payload|tds|raw_?bytes)""\s*:\s*)""(?:\\.|[^""\\])*""",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
-    private static partial Regex JsonSecretFieldRegex();
-
-    [GeneratedRegex(
-        @"((?:^|[\s;,&?({\[])(?:[a-z0-9_.-]*(?:password|passwd|pwd|secret|token|api_?key|private_?key|passphrase|credential|connection_?string|shared_?access_?key)|authorization|cookie|set-cookie|sas|sig|user\s*id|uid|sql|query|command_?text|payload|tds|raw_?bytes)\s*[=:]\s*)(?:""[^""]*""|'[^']*'|[^\s;,&)}\]]+)",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
-    private static partial Regex KeyValueSecretRegex();
-
-    [GeneratedRegex(
-        @"\b(?:SELECT\s+(?:TOP\s+\d+\s+|DISTINCT\s+)?[\w*\[\].,\s]+\s+FROM\s+[\w\[\].]+|INSERT\s+INTO\s+[\w\[\].]+|UPDATE\s+[\w\[\].]+\s+SET\s+|DELETE\s+FROM\s+[\w\[\].]+|MERGE\s+INTO\s+[\w\[\].]+|EXEC(?:UTE)?\s+(?:sp_|xp_)?[\w\[\].]+|DROP\s+(?:TABLE|DATABASE|PROCEDURE|VIEW|USER|LOGIN)\s+[\w\[\].]+|ALTER\s+(?:TABLE|DATABASE|USER|LOGIN)\s+[\w\[\].]+|CREATE\s+(?:TABLE|DATABASE|USER|LOGIN)\s+[\w\[\].]+)[^\r\n]*",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
-    private static partial Regex SqlStatementRegex();
-
-    [GeneratedRegex(
-        @"\b0x[0-9A-Fa-f]{16,}\b|(?:[0-9A-Fa-f]{2}\s+){7,}[0-9A-Fa-f]{2}\b",
-        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
-    private static partial Regex HexBytesDumpRegex();
 
     /// <summary>
     /// Redacts secret-like fields, tokens, passwords, connection strings, PEM keys, and SQL payloads from arbitrary text.
@@ -65,15 +24,7 @@ public static partial class LogRedactor
             return string.Empty;
         }
 
-        string sanitized = PemKeyBlockRegex().Replace(input, RedactedKeyPlaceholder);
-        sanitized = ConnectionStringRegex().Replace(sanitized, RedactedConnectionStringPlaceholder);
-        sanitized = AuthSchemeRegex().Replace(sanitized, "$1 " + RedactedPlaceholder);
-        sanitized = JsonSecretFieldRegex().Replace(sanitized, "$1\"" + RedactedPlaceholder + "\"");
-        sanitized = KeyValueSecretRegex().Replace(sanitized, "$1" + RedactedPlaceholder);
-        sanitized = SqlStatementRegex().Replace(sanitized, RedactedSqlPlaceholder);
-        sanitized = HexBytesDumpRegex().Replace(sanitized, RedactedBytesPlaceholder);
-
-        sanitized = StripControlCharacters(sanitized);
+        string sanitized = StripControlCharacters(SecretRedactor.RedactPatterns(input));
 
         if (maxLength > 0 && sanitized.Length > maxLength)
         {

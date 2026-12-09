@@ -42,7 +42,7 @@
 .PARAMETER StartService
     Starts the installed service and waits up to 30s for readiness.
 .PARAMETER SkipCertCheck
-    Skips checking LocalMachine\My for the configured certificate thumbprint (useful for lab staging).
+    Skips checking the configured certificate store (LocalMachine\My or CurrentUser\My) for the configured certificate fingerprint (useful for lab staging).
 .PARAMETER DryRun
     Prints the full installation plan and performs non-mutating validation without requiring elevation.
 .EXAMPLE
@@ -327,9 +327,26 @@ if (-not $SkipCertCheck -and $ParsedConfig) {
         }
     }
     foreach ($certSpec in $certSpecs) {
-        $certFp = [string]$certSpec.fingerprintSha256
+        $fpProp = $certSpec.PSObject.Properties['fingerprintSha256']
+        $certFp = if ($fpProp -and $null -ne $fpProp.Value) { [string]$fpProp.Value } else { '' }
+
+        if ($certSpec.PSObject.Properties['storeLocation']) {
+            throw "Certificate configuration uses unsupported legacy property 'storeLocation'; use canonical 'store' ('LocalMachine' or 'CurrentUser')."
+        }
+
+        $storeProp = $certSpec.PSObject.Properties['store']
+        $storeLoc = if ($storeProp -and $null -ne $storeProp.Value -and -not [string]::IsNullOrWhiteSpace([string]$storeProp.Value)) {
+            [string]$storeProp.Value
+        }
+        else {
+            'LocalMachine'
+        }
+
+        if ($storeLoc -notin @('LocalMachine', 'CurrentUser')) {
+            throw "Unsupported certificate store '$storeLoc' (expected 'LocalMachine' or 'CurrentUser')."
+        }
+
         if ($certFp -and ($certFp -notmatch '^(A{64}|B{64}|C{64})$')) {
-            $storeLoc = if ($certSpec.PSObject.Properties['storeLocation'] -and [string]$certSpec.storeLocation -eq 'CurrentUser') { 'CurrentUser' } else { 'LocalMachine' }
             $storePath = "Cert:\$storeLoc\My"
             $foundCert = Get-ChildItem -Path $storePath -ErrorAction SilentlyContinue |
                 Where-Object {
@@ -337,7 +354,13 @@ if (-not $SkipCertCheck -and $ParsedConfig) {
                     $sha256 -ieq $certFp -or $_.Thumbprint -ieq $certFp
                 }
             if (-not $foundCert) {
-                Write-Warning "Certificate matching '$certFp' was not found in $storePath. Provision certificate and grant private key Read access to '$ServiceAccount' before starting the service."
+                $aclHint = if ($storeLoc -eq 'CurrentUser') {
+                    "Provision certificate in $storePath (or use LocalMachine\My with private key Read access for '$ServiceAccount' if running as a Windows service)."
+                }
+                else {
+                    "Provision certificate and grant private key Read access to '$ServiceAccount' before starting the service."
+                }
+                Write-Warning "Certificate matching '$certFp' was not found in $storePath. $aclHint"
             }
         }
     }

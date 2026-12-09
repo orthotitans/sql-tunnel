@@ -10,8 +10,10 @@ using SqlTunnel.Core.Security;
 /// Periodically checks configured client profile certificates and emits deduplicated
 /// 30-, 14-, and 7-day expiry alerts when <c>features.certificateAlerts</c> is enabled (<c>SEC-11</c>).
 /// </summary>
-public sealed class CertificateExpiryMonitor : IAsyncDisposable
+public sealed class CertificateExpiryMonitor : IAsyncDisposable, IDisposable
 {
+    private static readonly TimeSpan SyncDisposeTimeout = TimeSpan.FromSeconds(5);
+
     private readonly IPolicyStore _policyStore;
     private readonly ICertificateInventory _certificateInventory;
     private readonly ILogEventStore _logStore;
@@ -20,6 +22,7 @@ public sealed class CertificateExpiryMonitor : IAsyncDisposable
     private readonly TimeSpan _checkInterval;
     private readonly CertificateExpiryTracker _tracker = new();
     private readonly Lock _gate = new();
+    private readonly List<(CancellationTokenSource Cts, Task LoopTask)> _retiredLoops = [];
 
     private CancellationTokenSource? _cts;
     private Task? _loopTask;
@@ -47,93 +50,106 @@ public sealed class CertificateExpiryMonitor : IAsyncDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         CancellationTokenSource? ctsToStop = null;
-        Task? loopToAwait = null;
+        List<CancellationTokenSource> completedCts = [];
 
         lock (_gate)
         {
+            PruneCompletedRetiredLoopsLocked(completedCts);
+
             if (enabled == _enabled)
             {
+                DisposeAll(completedCts);
                 return;
             }
 
             _enabled = enabled;
             if (enabled)
             {
+                Task[] priorLoops = _retiredLoops.Select(static r => r.LoopTask).ToArray();
                 _cts = new CancellationTokenSource();
-                _loopTask = RunLoopAsync(_cts.Token);
-                return;
+                _loopTask = RunLoopAsync(priorLoops, _cts.Token);
             }
+            else
+            {
+                ctsToStop = _cts;
+                if (_cts is not null && _loopTask is not null)
+                {
+                    _retiredLoops.Add((_cts, _loopTask));
+                }
 
-            ctsToStop = _cts;
-            loopToAwait = _loopTask;
-            _cts = null;
-            _loopTask = null;
+                _cts = null;
+                _loopTask = null;
+            }
         }
+
+        DisposeAll(completedCts);
 
         if (ctsToStop is not null)
         {
-            ctsToStop.Cancel();
-        }
-
-        if (loopToAwait is not null)
-        {
             try
             {
-                loopToAwait.GetAwaiter().GetResult();
+                ctsToStop.Cancel();
             }
-            catch (OperationCanceledException)
+            catch (ObjectDisposedException)
             {
             }
         }
-
-        ctsToStop?.Dispose();
     }
 
     public async Task SetEnabledAsync(bool enabled)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        CancellationTokenSource? ctsToStop = null;
-        Task? loopToAwait = null;
+        List<(CancellationTokenSource Cts, Task LoopTask)> loopsToStop = [];
+        List<CancellationTokenSource> completedCts = [];
 
         lock (_gate)
         {
+            PruneCompletedRetiredLoopsLocked(completedCts);
+
             if (enabled == _enabled)
             {
-                return;
+                if (!enabled && _retiredLoops.Count > 0)
+                {
+                    loopsToStop.AddRange(_retiredLoops);
+                    _retiredLoops.Clear();
+                }
+                else
+                {
+                    DisposeAll(completedCts);
+                    return;
+                }
             }
-
-            _enabled = enabled;
-            if (enabled)
+            else
             {
-                _cts = new CancellationTokenSource();
-                _loopTask = RunLoopAsync(_cts.Token);
-                return;
-            }
+                _enabled = enabled;
+                if (enabled)
+                {
+                    Task[] priorLoops = _retiredLoops.Select(static r => r.LoopTask).ToArray();
+                    _cts = new CancellationTokenSource();
+                    _loopTask = RunLoopAsync(priorLoops, _cts.Token);
+                }
+                else
+                {
+                    if (_cts is not null && _loopTask is not null)
+                    {
+                        loopsToStop.Add((_cts, _loopTask));
+                    }
 
-            ctsToStop = _cts;
-            loopToAwait = _loopTask;
-            _cts = null;
-            _loopTask = null;
+                    if (_retiredLoops.Count > 0)
+                    {
+                        loopsToStop.AddRange(_retiredLoops);
+                        _retiredLoops.Clear();
+                    }
+
+                    _cts = null;
+                    _loopTask = null;
+                }
+            }
         }
 
-        if (ctsToStop is not null)
-        {
-            await ctsToStop.CancelAsync().ConfigureAwait(false);
-        }
-
-        if (loopToAwait is not null)
-        {
-            try
-            {
-                await loopToAwait.ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-        }
-
-        ctsToStop?.Dispose();
+        DisposeAll(completedCts);
+        await CancelAndAwaitLoopsAsync(loopsToStop).ConfigureAwait(false);
     }
 
     public async Task CheckOnceAsync(CancellationToken cancellationToken)
@@ -192,35 +208,53 @@ public sealed class CertificateExpiryMonitor : IAsyncDisposable
 
     public async Task StopAsync()
     {
-        CancellationTokenSource? cts;
-        Task? loopTask;
+        List<(CancellationTokenSource Cts, Task LoopTask)> loopsToStop = DetachAllLoops();
+        await CancelAndAwaitLoopsAsync(loopsToStop).ConfigureAwait(false);
+    }
 
-        lock (_gate)
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
-            _enabled = false;
-            cts = _cts;
-            loopTask = _loopTask;
-            _cts = null;
-            _loopTask = null;
+            return;
         }
 
-        if (cts is not null)
+        List<(CancellationTokenSource Cts, Task LoopTask)> loopsToStop = DetachAllLoops();
+        if (loopsToStop.Count == 0)
         {
-            await cts.CancelAsync().ConfigureAwait(false);
+            return;
         }
 
-        if (loopTask is not null)
+        foreach ((CancellationTokenSource cts, _) in loopsToStop)
         {
             try
             {
-                await loopTask.ConfigureAwait(false);
+                cts.Cancel();
             }
-            catch (OperationCanceledException)
+            catch (ObjectDisposedException)
             {
             }
         }
 
-        cts?.Dispose();
+        Task[] tasks = loopsToStop.Select(static l => l.LoopTask).ToArray();
+        try
+        {
+            _ = Task.WhenAll(tasks).Wait(SyncDisposeTimeout);
+        }
+        catch (AggregateException)
+        {
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        foreach ((CancellationTokenSource cts, Task task) in loopsToStop)
+        {
+            if (task.IsCompleted)
+            {
+                cts.Dispose();
+            }
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -233,10 +267,105 @@ public sealed class CertificateExpiryMonitor : IAsyncDisposable
         await StopAsync().ConfigureAwait(false);
     }
 
-    private async Task RunLoopAsync(CancellationToken cancellationToken)
+    private List<(CancellationTokenSource Cts, Task LoopTask)> DetachAllLoops()
+    {
+        var loopsToStop = new List<(CancellationTokenSource Cts, Task LoopTask)>();
+        lock (_gate)
+        {
+            _enabled = false;
+            if (_cts is not null && _loopTask is not null)
+            {
+                loopsToStop.Add((_cts, _loopTask));
+            }
+            else
+            {
+                _cts?.Dispose();
+            }
+
+            _cts = null;
+            _loopTask = null;
+
+            if (_retiredLoops.Count > 0)
+            {
+                loopsToStop.AddRange(_retiredLoops);
+                _retiredLoops.Clear();
+            }
+        }
+
+        return loopsToStop;
+    }
+
+    private void PruneCompletedRetiredLoopsLocked(List<CancellationTokenSource> completedCts)
+    {
+        for (int i = _retiredLoops.Count - 1; i >= 0; i--)
+        {
+            if (_retiredLoops[i].LoopTask.IsCompleted)
+            {
+                completedCts.Add(_retiredLoops[i].Cts);
+                _retiredLoops.RemoveAt(i);
+            }
+        }
+    }
+
+    private static void DisposeAll(List<CancellationTokenSource> list)
+    {
+        foreach (CancellationTokenSource cts in list)
+        {
+            cts.Dispose();
+        }
+    }
+
+    private static async Task CancelAndAwaitLoopsAsync(List<(CancellationTokenSource Cts, Task LoopTask)> loopsToStop)
+    {
+        if (loopsToStop.Count == 0)
+        {
+            return;
+        }
+
+        foreach ((CancellationTokenSource cts, _) in loopsToStop)
+        {
+            try
+            {
+                await cts.CancelAsync().ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        foreach ((CancellationTokenSource cts, Task loopTask) in loopsToStop)
+        {
+            try
+            {
+                await loopTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                cts.Dispose();
+            }
+        }
+    }
+
+    private async Task RunLoopAsync(Task[]? priorLoops, CancellationToken cancellationToken)
     {
         try
         {
+            if (priorLoops is { Length: > 0 })
+            {
+                try
+                {
+                    await Task.WhenAll(priorLoops).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
             await CheckOnceAsync(cancellationToken).ConfigureAwait(false);
 
             using var timer = new PeriodicTimer(_checkInterval);

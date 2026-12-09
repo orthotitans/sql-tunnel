@@ -38,7 +38,8 @@ internal sealed class SocketAuthenticatedDuplex : IAuthenticatedDuplex
         Socket socket,
         string? peerIdentityId = "id-1",
         string? peerFingerprintSha256 = "AABBCCDD",
-        TransportKind transport = TransportKind.TcpTls)
+        TransportKind transport = TransportKind.TcpTls,
+        IPAddress? remoteAddressOverride = null)
     {
         _socket = socket;
         _stream = new NetworkStream(socket, ownsSocket: true);
@@ -46,7 +47,7 @@ internal sealed class SocketAuthenticatedDuplex : IAuthenticatedDuplex
         PeerIdentityId = peerIdentityId;
         PeerFingerprintSha256 = peerFingerprintSha256;
         var remote = socket.RemoteEndPoint as IPEndPoint;
-        RemoteAddress = remote?.Address ?? IPAddress.Loopback;
+        RemoteAddress = remoteAddressOverride ?? remote?.Address ?? IPAddress.Loopback;
         RemotePort = remote?.Port ?? 0;
         Transport = transport;
     }
@@ -110,7 +111,8 @@ internal sealed class SocketAuthenticatedDuplex : IAuthenticatedDuplex
 
     public static async Task<(SocketAuthenticatedDuplex Client, SocketAuthenticatedDuplex Server)> CreateConnectedPairAsync(
         string? peerIdentityId = "id-1",
-        string? peerFingerprintSha256 = "AABBCCDD")
+        string? peerFingerprintSha256 = "AABBCCDD",
+        IPAddress? serverObservedRemoteAddress = null)
     {
         using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
@@ -127,7 +129,7 @@ internal sealed class SocketAuthenticatedDuplex : IAuthenticatedDuplex
 
         return (
             new SocketAuthenticatedDuplex(clientSocket, peerIdentityId, peerFingerprintSha256),
-            new SocketAuthenticatedDuplex(serverSocket, peerIdentityId, peerFingerprintSha256));
+            new SocketAuthenticatedDuplex(serverSocket, peerIdentityId, peerFingerprintSha256, remoteAddressOverride: serverObservedRemoteAddress));
     }
 }
 
@@ -543,6 +545,32 @@ internal sealed class StubAuditSink : IAuditSink
     }
 
     public Task<byte[]> ExportArchiveAsync(long maxBytes, CancellationToken cancellationToken) =>
+        Task.FromResult(Array.Empty<byte>());
+}
+
+internal sealed class StubLogEventStore : ILogEventStore
+{
+    private readonly ConcurrentQueue<LogEventRecord> _events = new();
+    private long _seq;
+
+    public bool IsHealthy => true;
+
+    public IReadOnlyList<LogEventRecord> Events => [.. _events];
+
+    public void Record(LogEventRecord logEvent)
+    {
+        long seq = Interlocked.Increment(ref _seq);
+        _events.Enqueue(logEvent with { SequenceNumber = seq });
+    }
+
+    public PagedResult<LogEventRecord> Query(LogQueryFilter filter, int limit = 50, string? cursor = null) =>
+        new([.. _events.Take(limit)], null);
+
+    public Task<byte[]> ExportSupportBundleAsync(
+        StatusSnapshot status,
+        ConfigSummarySnapshot summary,
+        long maxBytes,
+        CancellationToken cancellationToken) =>
         Task.FromResult(Array.Empty<byte>());
 }
 

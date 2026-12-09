@@ -307,29 +307,39 @@ public sealed class CompositeTrayClientApi : ITrayClientApi
     }
 
     public Task<StatusDto> GetStatusAsync(CancellationToken cancellationToken = default) =>
-        ExecuteAsync(api => api.GetStatusAsync(cancellationToken));
+        ExecuteAsync(static (api, ct) => api.GetStatusAsync(ct), cancellationToken);
 
     public Task<IReadOnlyList<RouteSummaryDto>> ListRoutesAsync(CancellationToken cancellationToken = default) =>
-        ExecuteAsync(api => api.ListRoutesAsync(cancellationToken));
+        ExecuteAsync(static (api, ct) => api.ListRoutesAsync(ct), cancellationToken);
 
-    private async Task<T> ExecuteAsync<T>(Func<ITrayClientApi, Task<T>> operation)
+    private Task<T> ExecuteAsync<T>(
+        Func<ITrayClientApi, CancellationToken, Task<T>> operation,
+        CancellationToken cancellationToken) =>
+        _preferPipe
+            ? ExecuteWithFallbackAsync(_pipeApi, _httpApi, operation, cancellationToken)
+            : ExecuteWithFallbackAsync(_httpApi, _pipeApi, operation, cancellationToken);
+
+    private static async Task<T> ExecuteWithFallbackAsync<T>(
+        ITrayClientApi primary,
+        ITrayClientApi secondary,
+        Func<ITrayClientApi, CancellationToken, Task<T>> operation,
+        CancellationToken cancellationToken)
     {
-        if (!_preferPipe)
-        {
-            return await operation(_httpApi);
-        }
-
         try
         {
-            return await operation(_pipeApi);
+            return await operation(primary, cancellationToken);
         }
         catch (TrayApiException ex) when (ex.IsAuthorizationFailure)
         {
             throw;
         }
-        catch (Exception ex) when (ex is IOException or TimeoutException or TrayApiException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            return await operation(_httpApi);
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or TimeoutException or TrayApiException or OperationCanceledException)
+        {
+            return await operation(secondary, cancellationToken);
         }
     }
 }

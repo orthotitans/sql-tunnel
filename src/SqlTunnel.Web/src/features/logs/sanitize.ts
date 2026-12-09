@@ -1,5 +1,8 @@
 import { SqlTunnelApiClient } from '../../api/client';
 import type { LogEvent } from '../../api/generated';
+import { extractFilenameFromDisposition, triggerBlobDownload } from '../../shared/formatters';
+
+export { extractFilenameFromDisposition, triggerBlobDownload };
 
 const SENSITIVE_KEY_PATTERN = /(password|passwd|pwd|secret|token|privatekey|connectionstring|authorization|cookie|credential)/i;
 const INLINE_SECRET_PATTERN = /\b(password|pwd|secret|token)\s*=\s*[^;\s]+/gi;
@@ -49,19 +52,6 @@ export function extractCategory(event: LogEvent): string {
   return event.eventId;
 }
 
-export function extractFilenameFromDisposition(
-  headerValue: string | null,
-  fallbackFilename: string,
-): string {
-  if (!headerValue) return fallbackFilename;
-  const match = headerValue.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
-  if (match?.[1]) {
-    const clean = match[1].replace(/[\\/:*?"<>|]/g, '_').trim();
-    if (clean.length > 0) return clean;
-  }
-  return fallbackFilename;
-}
-
 export async function exportZipBundle(
   client: SqlTunnelApiClient,
   endpointPath: '/support/export' | '/audit/export',
@@ -75,21 +65,4 @@ export async function exportZipBundle(
 
   triggerBlobDownload(result.blob, result.filename);
   return { filename: result.filename, sizeBytes: result.sizeBytes };
-}
-
-export function triggerBlobDownload(blob: Blob, filename: string): void {
-  if (typeof URL.createObjectURL !== 'function') {
-    return;
-  }
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  if (typeof URL.revokeObjectURL === 'function') {
-    URL.revokeObjectURL(url);
-  }
 }

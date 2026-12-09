@@ -1,6 +1,7 @@
 namespace SqlTunnel.Client.Hosting;
 
 using System.Reflection;
+using System.Security.Cryptography;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -42,6 +43,10 @@ public sealed record ClientHostOptions
 
     public ICertificateStoreReader? CertificateStoreReaderOverride { get; init; }
 
+    public ITrustedRootProvider? TrustedRootProviderOverride { get; init; }
+
+    public ICertificateRevocationChecker? RevocationCheckerOverride { get; init; }
+
     public IDnsResolver? DnsResolverOverride { get; init; }
 
     public ClientForwardingOptions? ForwardingOptionsOverride { get; init; }
@@ -63,6 +68,9 @@ public sealed record ClientHostOptions
 /// </summary>
 public sealed class ClientLifecycleController : IServiceLifecycleController, IAsyncDisposable
 {
+    private static readonly TimeSpan ManagementStopTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ManagementReloadSettleDelay = TimeSpan.FromMilliseconds(25);
+
     private readonly ClientPaths _paths;
     private readonly ClientHostOptions _options;
     private readonly IClock _clock;
@@ -77,8 +85,10 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
     private readonly TunnelMetricsRegistry _metricsRegistry;
     private readonly WindowsCertificateInventory _certificateInventory;
     private readonly StructuredLogEventStore _logStore;
+    private readonly TunnelCertificateValidator _serverCertificateValidator;
     private readonly ITransportConnector _connector;
     private readonly BoundedDuplexRelay _relay;
+    private readonly ClientForwardingOptions _forwardingOptions;
     private readonly ClientForwardingEngine _forwardingEngine;
     private readonly DiagnosticProbeService _diagnosticProbe;
     private readonly NetworkChangeMonitor _networkChangeMonitor;
@@ -86,12 +96,19 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
     private readonly CsrfTokenService _csrfTokenService;
     private readonly ICsrfTokenIssuer _csrfTokenIssuer;
     private readonly SemaphoreSlim _reloadGate = new(1, 1);
+    private readonly SemaphoreSlim _managementGate = new(1, 1);
     private readonly Lock _stateGate = new();
+    private readonly Lock _managementTransitionLock = new();
 
     private IWindowsRoleResolver? _roleResolver;
     private ManagementCommandDispatcher? _dispatcher;
     private NamedPipeManagementServer? _pipeServer;
     private WebApplication? _httpApp;
+    private ManagementConfig? _appliedManagementConfig;
+    private string? _appliedInstanceId;
+    private ClientConfig? _pendingManagementConfig;
+    private CancellationTokenSource? _managementTransitionCts;
+    private Task? _managementTransitionTask;
 
     private ServiceState _lifecycleState = ServiceState.Starting;
     private bool _pipeHealthy = true;
@@ -159,12 +176,30 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
             _certificateInventory,
             _routeRegistry);
 
+        _serverCertificateValidator = new TunnelCertificateValidator(
+            _clock,
+            _options.TrustedRootProviderOverride ?? WindowsTrustedRootProvider.Instance,
+            _options.RevocationCheckerOverride ?? SystemOnlineRevocationChecker.Instance);
+
         _connector = _options.TransportConnectorOverride ?? new ProfileRoutingTransportConnector(
             _policyEngine,
             _clock,
-            _options.CertificateStoreReaderOverride);
+            _options.CertificateStoreReaderOverride,
+            _options.TrustedRootProviderOverride,
+            _options.RevocationCheckerOverride);
 
         _relay = new BoundedDuplexRelay(_clock);
+        _forwardingOptions = _options.ForwardingOptionsOverride is null
+            ? new ClientForwardingOptions
+            {
+                ActiveServerCertificateValidator = ValidateActiveServerCertificateAsync
+            }
+            : _options.ForwardingOptionsOverride with
+            {
+                ActiveServerCertificateValidator = _options.ForwardingOptionsOverride.ActiveServerCertificateValidator
+                    ?? ValidateActiveServerCertificateAsync
+            };
+
         _forwardingEngine = new ClientForwardingEngine(
             _connector,
             _routeRegistry,
@@ -173,7 +208,7 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
             _sessionRegistry,
             _clock,
             _logStore,
-            _options.ForwardingOptionsOverride);
+            _forwardingOptions);
 
         _diagnosticProbe = new DiagnosticProbeService(
             _policyEngine,
@@ -217,6 +252,8 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
     public string? PipeName => _pipeServer?.PipeName;
 
     public string? ManagementHttpBaseUri { get; private set; }
+
+    internal ClientForwardingOptions ForwardingOptions => _forwardingOptions;
 
     public ServiceState State => GetStatus().ServiceState;
 
@@ -287,8 +324,6 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
         _metricsRegistry.SetConfigRevision(initialConfig.Revision);
         _metricsRegistry.SetActiveRoutes(initialConfig.Mappings.Count(static m => m.Enabled));
 
-        ManagementHostOptions hostOptions = BuildManagementHostOptions(initialConfig);
-        _roleResolver = ManagementAuthPipeFactories.CreateRoleResolver(hostOptions);
         _dispatcher = new ManagementCommandDispatcher(
             _clock,
             _configStore,
@@ -306,7 +341,13 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
                 ClientConfigStore.GetSupportedCapabilities(_options.AllowMarsQualified),
                 RequireLocalTrustAccepted: true));
 
-        await StartManagementPlaneAsync(initialConfig, hostOptions, cancellationToken).ConfigureAwait(false);
+        lock (_managementTransitionLock)
+        {
+            _managementTransitionCts?.Dispose();
+            _managementTransitionCts = new CancellationTokenSource();
+        }
+
+        await StartManagementPlaneAsync(initialConfig, cancellationToken).ConfigureAwait(false);
 
         await _forwardingEngine.StartAsync(initialConfig, cancellationToken).ConfigureAwait(false);
 
@@ -316,7 +357,7 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
             _diagnosticProbe.StartPeriodicProbing(CancellationToken.None);
         }
 
-        _certificateExpiryMonitor.SetEnabled(initialConfig.Features.CertificateAlerts);
+        await _certificateExpiryMonitor.SetEnabledAsync(initialConfig.Features.CertificateAlerts).ConfigureAwait(false);
 
         lock (_stateGate)
         {
@@ -348,6 +389,41 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
             _lifecycleState = ServiceState.Stopping;
         }
 
+        CancellationTokenSource? transitionCts;
+        Task? transitionTask;
+        lock (_managementTransitionLock)
+        {
+            transitionCts = _managementTransitionCts;
+            _managementTransitionCts = null;
+            transitionTask = _managementTransitionTask;
+            _managementTransitionTask = null;
+            _pendingManagementConfig = null;
+        }
+
+        if (transitionCts is not null)
+        {
+            try
+            {
+                await transitionCts.CancelAsync().ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        if (transitionTask is not null)
+        {
+            try
+            {
+                await transitionTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        transitionCts?.Dispose();
+
         int drainSeconds = _policyEngine.CurrentConfig?.Limits.StopDrainSeconds ?? 10;
         TimeSpan drainBudget = TimeSpan.FromSeconds(Math.Clamp(drainSeconds, 1, 60));
         using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -359,34 +435,16 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
 
         await _forwardingEngine.StopAsync(drainCts.Token).ConfigureAwait(false);
 
-        using var mgmtStopCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-
-        if (_pipeServer is not null)
+        await _managementGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
         {
-            try
-            {
-                await _pipeServer.StopAsync(mgmtStopCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-
-            await _pipeServer.DisposeAsync().ConfigureAwait(false);
-            _pipeServer = null;
+            using var mgmtStopCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await StopPipeServerLockedAsync(mgmtStopCts.Token).ConfigureAwait(false);
+            await StopHttpServerLockedAsync(mgmtStopCts.Token).ConfigureAwait(false);
         }
-
-        if (_httpApp is not null)
+        finally
         {
-            try
-            {
-                await _httpApp.StopAsync(mgmtStopCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-
-            await _httpApp.DisposeAsync().ConfigureAwait(false);
-            _httpApp = null;
+            _managementGate.Release();
         }
 
         lock (_stateGate)
@@ -508,75 +566,246 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
         _configStore.Dispose();
         _auditSink.Dispose();
         _reloadGate.Dispose();
+        _managementGate.Dispose();
+    }
+
+    internal ValueTask<bool> ValidateActiveServerCertificateAsync(
+        IAuthenticatedDuplex duplex,
+        ProfileConfig profile,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(profile);
+
+        if (duplex is not TlsAuthenticatedDuplex tlsDuplex)
+        {
+            return ValueTask.FromResult(true);
+        }
+
+        if (tlsDuplex.PeerCertificate is not { } peerCert)
+        {
+            return ValueTask.FromResult(false);
+        }
+
+        ProfileConfig effectiveProfile = profile;
+        if (_policyEngine.CurrentConfig is ClientConfig currentClient)
+        {
+            ProfileConfig? liveProfile = currentClient.Profiles
+                .FirstOrDefault(p => string.Equals(p.Id, profile.Id, StringComparison.Ordinal));
+            if (liveProfile is null)
+            {
+                return ValueTask.FromResult(false);
+            }
+
+            effectiveProfile = liveProfile;
+        }
+
+        try
+        {
+            CertificateValidationResult result = _serverCertificateValidator.Validate(new CertificateValidationRequest(
+                Certificate: peerCert,
+                Role: CertificateValidationRole.Server,
+                Trust: effectiveProfile.Trust,
+                ExpectedServerName: effectiveProfile.ExpectedServerName));
+
+            if (!result.IsValid)
+            {
+                _logStore.Record(new LogEventRecord(
+                    _clock.UtcNow,
+                    "CLIENT_SERVER_CERT_REVALIDATION_FAILED",
+                    LogSeverity.Warning,
+                    $"Active gateway server certificate revalidation failed for profile '{effectiveProfile.Id}': {result.FailureReason ?? "validation failed"}.",
+                    RouteId: null,
+                    CorrelationId: null,
+                    ErrorCode: result.ErrorCode ?? ErrorCode.TlsValidationFailed));
+            }
+
+            return ValueTask.FromResult(result.IsValid);
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or CryptographicException)
+        {
+            return ValueTask.FromResult(false);
+        }
     }
 
     private async Task StartManagementPlaneAsync(
         ClientConfig initialConfig,
-        ManagementHostOptions hostOptions,
         CancellationToken cancellationToken)
     {
-        if (_options.EnableNamedPipeManagement)
+        await _managementGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            try
-            {
-                var pipeOptions = NamedPipeServerOptions.FromConfig(
-                    initialConfig,
-                    _paths.IsPortable,
-                    _paths.PortableOwnerSid);
-                _pipeServer = new NamedPipeManagementServer(pipeOptions, _roleResolver!, _dispatcher!);
-                await _pipeServer.StartAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                lock (_stateGate)
-                {
-                    _pipeHealthy = false;
-                }
+            await ReconcileManagementServersLockedAsync(
+                initialConfig,
+                reconcilePipe: _options.EnableNamedPipeManagement,
+                reconcileHttp: _options.EnableHttpManagement,
+                cancellationToken).ConfigureAwait(false);
 
-                _logStore.Record(new LogEventRecord(
-                    _clock.UtcNow,
-                    "MANAGEMENT_PIPE_START_FAILED",
-                    LogSeverity.Error,
-                    $"Named pipe management server failed to start: {ex.Message}",
-                    null,
-                    null,
-                    ErrorCode.BindFailed));
+            lock (_managementTransitionLock)
+            {
+                _appliedManagementConfig = initialConfig.Management;
+                _appliedInstanceId = initialConfig.InstanceId;
+            }
+        }
+        finally
+        {
+            _managementGate.Release();
+        }
+    }
+
+    private async Task ReconcileManagementServersLockedAsync(
+        ClientConfig config,
+        bool reconcilePipe,
+        bool reconcileHttp,
+        CancellationToken cancellationToken)
+    {
+        ManagementHostOptions hostOptions = BuildManagementHostOptions(config, roleResolver: null);
+        IWindowsRoleResolver roleResolver = ManagementAuthPipeFactories.CreateRoleResolver(hostOptions);
+        _roleResolver = roleResolver;
+        hostOptions = BuildManagementHostOptions(config, roleResolver);
+
+        if (reconcilePipe)
+        {
+            using var stopCts = new CancellationTokenSource(ManagementStopTimeout);
+            await StopPipeServerLockedAsync(stopCts.Token).ConfigureAwait(false);
+
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    var pipeOptions = NamedPipeServerOptions.FromConfig(
+                        config,
+                        _paths.IsPortable,
+                        _paths.PortableOwnerSid);
+                    var pipeDispatcher = new PipeBinaryExportDispatcher(_dispatcher!);
+                    _pipeServer = new NamedPipeManagementServer(pipeOptions, roleResolver, pipeDispatcher);
+                    await _pipeServer.StartAsync(cancellationToken).ConfigureAwait(false);
+                    lock (_stateGate)
+                    {
+                        _pipeHealthy = true;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _pipeServer = null;
+                    lock (_stateGate)
+                    {
+                        _pipeHealthy = false;
+                    }
+
+                    _logStore.Record(new LogEventRecord(
+                        _clock.UtcNow,
+                        "MANAGEMENT_PIPE_START_FAILED",
+                        LogSeverity.Error,
+                        $"Named pipe management server failed to start: {ex.Message}",
+                        null,
+                        null,
+                        ErrorCode.BindFailed));
+                }
             }
         }
 
-        if (_options.EnableHttpManagement && initialConfig.Management.Enabled)
+        if (reconcileHttp)
         {
-            try
+            using var stopCts = new CancellationTokenSource(ManagementStopTimeout);
+            await StopHttpServerLockedAsync(stopCts.Token).ConfigureAwait(false);
+
+            if (!config.Management.Enabled)
             {
-                _httpApp = ManagementHttpHost.Build(hostOptions);
-                await _httpApp.StartAsync(cancellationToken).ConfigureAwait(false);
-                ManagementHttpBaseUri = FormatLoopbackOrigin(initialConfig.Management.BindAddress, initialConfig.Management.Port);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                // REL-04: Management-plane faults must not interrupt an otherwise healthy forwarding plane.
                 lock (_stateGate)
                 {
-                    _httpHealthy = false;
+                    _httpHealthy = true;
                 }
 
-                _httpApp = null;
-                _logStore.Record(new LogEventRecord(
-                    _clock.UtcNow,
-                    "MANAGEMENT_HTTP_START_FAILED",
-                    LogSeverity.Error,
-                    $"Management HTTP host failed to bind: {ex.Message}",
-                    null,
-                    null,
-                    ErrorCode.BindFailed));
-                _eventLogSink.TryWriteWarning(
-                    "MANAGEMENT_HTTP_START_FAILED",
-                    $"Management HTTP host failed to bind on {initialConfig.Management.BindAddress}:{initialConfig.Management.Port}; forwarding continues.");
+                ManagementHttpBaseUri = null;
+                return;
+            }
+
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    _httpApp = ManagementHttpHost.Build(hostOptions);
+                    await _httpApp.StartAsync(cancellationToken).ConfigureAwait(false);
+                    ManagementHttpBaseUri = FormatLoopbackOrigin(config.Management.BindAddress, config.Management.Port);
+                    lock (_stateGate)
+                    {
+                        _httpHealthy = true;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // REL-04: Management-plane faults must not interrupt an otherwise healthy forwarding plane.
+                    lock (_stateGate)
+                    {
+                        _httpHealthy = false;
+                    }
+
+                    _httpApp = null;
+                    ManagementHttpBaseUri = null;
+                    _logStore.Record(new LogEventRecord(
+                        _clock.UtcNow,
+                        "MANAGEMENT_HTTP_START_FAILED",
+                        LogSeverity.Error,
+                        $"Management HTTP host failed to bind: {ex.Message}",
+                        null,
+                        null,
+                        ErrorCode.BindFailed));
+                    _eventLogSink.TryWriteWarning(
+                        "MANAGEMENT_HTTP_START_FAILED",
+                        $"Management HTTP host failed to bind on {config.Management.BindAddress}:{config.Management.Port}; forwarding continues.");
+                }
             }
         }
     }
 
-    private ManagementHostOptions BuildManagementHostOptions(ClientConfig config) =>
+    private async Task StopPipeServerLockedAsync(CancellationToken cancellationToken)
+    {
+        if (_pipeServer is null)
+        {
+            return;
+        }
+
+        NamedPipeManagementServer pipeServer = _pipeServer;
+        _pipeServer = null;
+        try
+        {
+            await pipeServer.StopAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            await pipeServer.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task StopHttpServerLockedAsync(CancellationToken cancellationToken)
+    {
+        if (_httpApp is null)
+        {
+            ManagementHttpBaseUri = null;
+            return;
+        }
+
+        WebApplication httpApp = _httpApp;
+        _httpApp = null;
+        ManagementHttpBaseUri = null;
+        try
+        {
+            await httpApp.StopAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            await httpApp.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private ManagementHostOptions BuildManagementHostOptions(ClientConfig config, IWindowsRoleResolver? roleResolver) =>
         new()
         {
             ManagementConfig = config.Management,
@@ -586,24 +815,26 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
             EnableNegotiateAuthentication = _options.EnableNegotiateAuthentication,
             PortableMode = _paths.IsPortable,
             PortableOwnerSid = _paths.PortableOwnerSid,
-            ConfigureAdditionalServices = services =>
-            {
-                services.AddSingleton(_clock);
-                services.AddSingleton<IConfigStore>(_configStore);
-                services.AddSingleton<IConfigValidator>(_validator);
-                services.AddSingleton<IPolicyStore>(_policyEngine);
-                services.AddSingleton<IRouteRegistry>(_routeRegistry);
-                services.AddSingleton<ISessionRegistry>(_sessionRegistry);
-                services.AddSingleton<ICertificateInventory>(_certificateInventory);
-                services.AddSingleton<ILogEventStore>(_logStore);
-                services.AddSingleton<IAuditSink>(_auditSink);
-                services.AddSingleton<IDiagnosticProbe>(_diagnosticProbe);
-                services.AddSingleton<IServiceLifecycleController>(this);
-                services.AddSingleton(_csrfTokenService);
-                services.AddSingleton(_csrfTokenIssuer);
-                services.AddSingleton(_roleResolver!);
-                services.AddSingleton<IManagementCommandDispatcher>(_dispatcher!);
-            }
+            ConfigureAdditionalServices = roleResolver is null
+                ? null
+                : services =>
+                {
+                    services.AddSingleton(_clock);
+                    services.AddSingleton<IConfigStore>(_configStore);
+                    services.AddSingleton<IConfigValidator>(_validator);
+                    services.AddSingleton<IPolicyStore>(_policyEngine);
+                    services.AddSingleton<IRouteRegistry>(_routeRegistry);
+                    services.AddSingleton<ISessionRegistry>(_sessionRegistry);
+                    services.AddSingleton<ICertificateInventory>(_certificateInventory);
+                    services.AddSingleton<ILogEventStore>(_logStore);
+                    services.AddSingleton<IAuditSink>(_auditSink);
+                    services.AddSingleton<IDiagnosticProbe>(_diagnosticProbe);
+                    services.AddSingleton<IServiceLifecycleController>(this);
+                    services.AddSingleton(_csrfTokenService);
+                    services.AddSingleton(_csrfTokenIssuer);
+                    services.AddSingleton(roleResolver);
+                    services.AddSingleton<IManagementCommandDispatcher>(_dispatcher!);
+                }
         };
 
     internal Task ApplyLiveConfigReloadAsync(ClientConfig updated) =>
@@ -702,6 +933,128 @@ public sealed class ClientLifecycleController : IServiceLifecycleController, IAs
         }
 
         await _certificateExpiryMonitor.SetEnabledAsync(config.Features.CertificateAlerts).ConfigureAwait(false);
+
+        ScheduleManagementTransition(config);
+    }
+
+    private void ScheduleManagementTransition(ClientConfig config)
+    {
+        if (!_options.EnableHttpManagement && !_options.EnableNamedPipeManagement)
+        {
+            return;
+        }
+
+        lock (_stateGate)
+        {
+            if (_lifecycleState is ServiceState.Stopping or ServiceState.Stopped)
+            {
+                return;
+            }
+        }
+
+        lock (_managementTransitionLock)
+        {
+            if (_managementTransitionCts is null || _managementTransitionCts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            if (string.Equals(_appliedInstanceId, config.InstanceId, StringComparison.Ordinal) &&
+                _appliedManagementConfig == config.Management &&
+                _pendingManagementConfig is null)
+            {
+                return;
+            }
+
+            _pendingManagementConfig = config;
+            if (_managementTransitionTask is null || _managementTransitionTask.IsCompleted)
+            {
+                _managementTransitionTask = RunManagementTransitionLoopAsync(_managementTransitionCts.Token);
+            }
+        }
+    }
+
+    private async Task RunManagementTransitionLoopAsync(CancellationToken transitionToken)
+    {
+        try
+        {
+            // Yield off the active HTTP/pipe request path so PUT /api/v1/config can write and flush before listeners recycle.
+            await Task.Delay(ManagementReloadSettleDelay, transitionToken).ConfigureAwait(false);
+
+            while (!transitionToken.IsCancellationRequested)
+            {
+                ClientConfig? target;
+                ManagementConfig? appliedMgmt;
+                string? appliedInstance;
+
+                lock (_managementTransitionLock)
+                {
+                    target = _pendingManagementConfig;
+                    appliedMgmt = _appliedManagementConfig;
+                    appliedInstance = _appliedInstanceId;
+                }
+
+                if (target is null)
+                {
+                    break;
+                }
+
+                bool pipeChanged = _options.EnableNamedPipeManagement &&
+                    (!string.Equals(appliedInstance, target.InstanceId, StringComparison.Ordinal) ||
+                     appliedMgmt is null ||
+                     !string.Equals(appliedMgmt.AdminGroup, target.Management.AdminGroup, StringComparison.Ordinal) ||
+                     !string.Equals(appliedMgmt.OperatorGroup, target.Management.OperatorGroup, StringComparison.Ordinal));
+
+                bool httpChanged = _options.EnableHttpManagement &&
+                    (!string.Equals(appliedInstance, target.InstanceId, StringComparison.Ordinal) ||
+                     appliedMgmt != target.Management);
+
+                if (!pipeChanged && !httpChanged)
+                {
+                    lock (_managementTransitionLock)
+                    {
+                        if (ReferenceEquals(_pendingManagementConfig, target))
+                        {
+                            _pendingManagementConfig = null;
+                        }
+                    }
+
+                    continue;
+                }
+
+                await _managementGate.WaitAsync(transitionToken).ConfigureAwait(false);
+                try
+                {
+                    if (transitionToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
+                    await ReconcileManagementServersLockedAsync(
+                        target,
+                        reconcilePipe: pipeChanged,
+                        reconcileHttp: httpChanged,
+                        transitionToken).ConfigureAwait(false);
+
+                    lock (_managementTransitionLock)
+                    {
+                        _appliedManagementConfig = target.Management;
+                        _appliedInstanceId = target.InstanceId;
+                        if (ReferenceEquals(_pendingManagementConfig, target))
+                        {
+                            _pendingManagementConfig = null;
+                        }
+                    }
+                }
+                finally
+                {
+                    _managementGate.Release();
+                }
+            }
+        }
+        catch (OperationCanceledException) when (transitionToken.IsCancellationRequested)
+        {
+        }
     }
 
     private async Task VerifyActivatedMappingsBoundAsync(

@@ -234,7 +234,10 @@ export function RouteFormModal({
   const [draft, setDraft] = useState<DraftState>(() =>
     buildInitialDraft(config, mode, initialGatewayRoute, initialClientMapping),
   );
-  const [initialSnapshot, setInitialSnapshot] = useState<string>('');
+  const [initialSnapshot, setInitialSnapshot] = useState<string>(() =>
+    JSON.stringify(buildInitialDraft(config, mode, initialGatewayRoute, initialClientMapping)),
+  );
+  const [lastSyncKey, setLastSyncKey] = useState<string>('');
   const [touched, setTouched] = useState<Record<string, boolean>>({});
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -243,24 +246,40 @@ export function RouteFormModal({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const firstInputRef = useRef<HTMLInputElement | null>(null);
   const labelInputRef = useRef<HTMLInputElement | null>(null);
+  const discardDialogRef = useRef<HTMLDivElement | null>(null);
+  const keepEditingRef = useRef<HTMLButtonElement | null>(null);
+  const protectedConfirmRef = useRef<HTMLInputElement | null>(null);
+  const lastFocusedBeforeDiscardRef = useRef<HTMLElement | null>(null);
+  const wasConfirmDiscardRef = useRef(false);
 
-  useEffect(() => {
-    if (!open) {
-      return;
+  const targetItemId =
+    mode === 'edit'
+      ? config.role === 'gateway'
+        ? (initialGatewayRoute?.id ?? '')
+        : (initialClientMapping?.id ?? '')
+      : 'create';
+  const syncKey = open ? `${mode}:${config.role}:${targetItemId}` : '';
+
+  // Synchronize draft + baseline snapshot during render on modal open/target change so
+  // isDirty is guaranteed false before DOM commit and useFocusTrap Escape listeners attach.
+  if (syncKey !== lastSyncKey) {
+    setLastSyncKey(syncKey);
+    if (open) {
+      const next = buildInitialDraft(config, mode, initialGatewayRoute, initialClientMapping);
+      setDraft(next);
+      setInitialSnapshot(JSON.stringify(next));
     }
-    const next = buildInitialDraft(config, mode, initialGatewayRoute, initialClientMapping);
-    setDraft(next);
-    setInitialSnapshot(JSON.stringify(next));
-    setTouched({});
+    setTouched((prev) => (Object.keys(prev).length === 0 ? prev : {}));
     setSubmitAttempted(false);
     setConfirmDiscard(false);
     setNeedsProtectedTyping(false);
     setTypedConfirmId('');
-    // Intentionally reset only when modal opens or target item changes; keep draft across config 412 refresh!
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, mode, initialGatewayRoute?.id, initialClientMapping?.id]);
+  }
 
-  const isDirty = useMemo(() => JSON.stringify(draft) !== initialSnapshot, [draft, initialSnapshot]);
+  const isDirty = useMemo(
+    () => open && initialSnapshot.length > 0 && JSON.stringify(draft) !== initialSnapshot,
+    [open, draft, initialSnapshot],
+  );
   const clientErrors = useMemo(() => validateDraft(draft, config, mode), [draft, config, mode]);
   const hasErrors = Object.keys(clientErrors).length > 0;
 
@@ -269,15 +288,25 @@ export function RouteFormModal({
     ((config.role === 'gateway' && Boolean(initialGatewayRoute?.protected || draft.isProtected)) ||
       (config.features.productionProtection && draft.environment === 'prod'));
 
+  const closeModal = () => {
+    setConfirmDiscard(false);
+    setNeedsProtectedTyping(false);
+    setTypedConfirmId('');
+    onClose();
+  };
+
   const requestClose = () => {
     if (submitting) {
       return;
     }
     if (isDirty && !confirmDiscard) {
+      const active = document.activeElement;
+      lastFocusedBeforeDiscardRef.current =
+        active instanceof HTMLElement && dialogRef.current?.contains(active) ? active : null;
       setConfirmDiscard(true);
       return;
     }
-    onClose();
+    closeModal();
   };
 
   useFocusTrap({
@@ -288,9 +317,55 @@ export function RouteFormModal({
     canEscape: !submitting,
   });
 
+  useEffect(() => {
+    if (!open) {
+      wasConfirmDiscardRef.current = false;
+      lastFocusedBeforeDiscardRef.current = null;
+      return;
+    }
+    wasConfirmDiscardRef.current = false;
+    lastFocusedBeforeDiscardRef.current = null;
+  }, [syncKey, open]);
+
+  useEffect(() => {
+    if (!open) {
+      wasConfirmDiscardRef.current = false;
+      lastFocusedBeforeDiscardRef.current = null;
+      return;
+    }
+    if (confirmDiscard) {
+      wasConfirmDiscardRef.current = true;
+      if (keepEditingRef.current) {
+        keepEditingRef.current.focus();
+      } else {
+        discardDialogRef.current?.focus();
+      }
+    } else if (wasConfirmDiscardRef.current) {
+      wasConfirmDiscardRef.current = false;
+      const target = lastFocusedBeforeDiscardRef.current;
+      lastFocusedBeforeDiscardRef.current = null;
+      if (target && target.isConnected && !target.hasAttribute('disabled')) {
+        target.focus();
+      } else {
+        const fallback = mode === 'create' ? firstInputRef.current : labelInputRef.current;
+        fallback?.focus();
+      }
+    }
+  }, [open, confirmDiscard, mode]);
+
+  useEffect(() => {
+    if (open && needsProtectedTyping) {
+      protectedConfirmRef.current?.focus();
+    }
+  }, [open, needsProtectedTyping]);
+
   if (!open) {
     return null;
   }
+
+  const markTouched = (key: string) => {
+    setTouched((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+  };
 
   const getFieldError = (key: string): string | null => {
     if (submitAttempted || touched[key]) {
@@ -383,6 +458,7 @@ export function RouteFormModal({
       return;
     }
 
+    setConfirmDiscard(false);
     const candidate = buildCandidateConfig();
     await onSubmitCandidate(candidate, {
       confirmProduction: isProtectedModification || draft.environment === 'prod',
@@ -391,6 +467,23 @@ export function RouteFormModal({
   };
 
   const roleNoun = config.role === 'gateway' ? 'Route' : 'Mapping';
+
+  const idError = getFieldError('id');
+  const idDescribedBy =
+    [mode === 'edit' ? 'rf-id-hint' : null, idError ? 'rf-id-error' : null].filter(Boolean).join(' ') || undefined;
+  const labelError = getFieldError('label');
+  const envError = getFieldError('environment');
+  const hostError = getFieldError('host');
+  const portError = getFieldError('port');
+  const allowedCidrsError = getFieldError('allowedCidrs');
+  const quotaError = getFieldError('quota');
+  const profileIdError = getFieldError('profileId');
+  const routeIdError = getFieldError('routeId');
+  const bindAddressError = getFieldError('bindAddress');
+  const localPortError = getFieldError('localPort');
+  const sqlNameError = getFieldError('sqlExpectedServerName');
+  const sqlSpnError = getFieldError('sqlServerSpn');
+  const secondaryProfileError = getFieldError('secondaryProfileId');
 
   return (
     <div
@@ -458,13 +551,24 @@ export function RouteFormModal({
         )}
 
         {confirmDiscard && (
-          <div className="st-banner st-banner-warning" role="alert">
-            <span>You have unsaved changes. Discard edits and close?</span>
+          <div
+            ref={discardDialogRef}
+            className="st-banner st-banner-warning"
+            role="alertdialog"
+            aria-labelledby="rf-discard-message"
+            tabIndex={-1}
+          >
+            <span id="rf-discard-message">You have unsaved changes. Discard edits and close?</span>
             <div className="st-routes-actions">
-              <button type="button" className="st-btn st-btn-sm" onClick={() => setConfirmDiscard(false)}>
+              <button
+                ref={keepEditingRef}
+                type="button"
+                className="st-btn st-btn-sm"
+                onClick={() => setConfirmDiscard(false)}
+              >
                 Keep Editing
               </button>
-              <button type="button" className="st-btn st-btn-sm st-btn-danger" onClick={onClose}>
+              <button type="button" className="st-btn st-btn-sm st-btn-danger" onClick={closeModal}>
                 Discard Changes
               </button>
             </div>
@@ -484,14 +588,26 @@ export function RouteFormModal({
                 className="st-input"
                 value={draft.id}
                 disabled={mode === 'edit' || submitting}
-                onChange={(e) => setDraft((d) => ({ ...d, id: e.target.value }))}
-                onBlur={() => setTouched((t) => ({ ...t, id: true }))}
+                aria-invalid={Boolean(idError)}
+                aria-describedby={idDescribedBy}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  markTouched('id');
+                  setDraft((d) => ({ ...d, id: val }));
+                }}
+                onBlur={() => markTouched('id')}
                 placeholder="sql-prod-01"
               />
               {mode === 'edit' && (
-                <span className="st-routes-subtitle">ID is immutable after create; rename via delete and add.</span>
+                <span id="rf-id-hint" className="st-routes-subtitle">
+                  ID is immutable after create; rename via delete and add.
+                </span>
               )}
-              {getFieldError('id') && <span className="st-field-error">{getFieldError('id')}</span>}
+              {idError && (
+                <span id="rf-id-error" className="st-field-error">
+                  {idError}
+                </span>
+              )}
             </div>
 
             <div className="st-field">
@@ -505,11 +621,21 @@ export function RouteFormModal({
                 className="st-input"
                 value={draft.label}
                 disabled={submitting}
-                onChange={(e) => setDraft((d) => ({ ...d, label: e.target.value }))}
-                onBlur={() => setTouched((t) => ({ ...t, label: true }))}
+                aria-invalid={Boolean(labelError)}
+                aria-describedby={labelError ? 'rf-label-error' : undefined}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  markTouched('label');
+                  setDraft((d) => ({ ...d, label: val }));
+                }}
+                onBlur={() => markTouched('label')}
                 placeholder="SQL Server Primary"
               />
-              {getFieldError('label') && <span className="st-field-error">{getFieldError('label')}</span>}
+              {labelError && (
+                <span id="rf-label-error" className="st-field-error">
+                  {labelError}
+                </span>
+              )}
             </div>
 
             <div className="st-field">
@@ -521,7 +647,12 @@ export function RouteFormModal({
                 className="st-select"
                 value={draft.environment}
                 disabled={submitting}
-                onChange={(e) => setDraft((d) => ({ ...d, environment: e.target.value as RouteEnvironment }))}
+                aria-invalid={Boolean(envError)}
+                aria-describedby={envError ? 'rf-env-error' : undefined}
+                onChange={(e) => {
+                  markTouched('environment');
+                  setDraft((d) => ({ ...d, environment: e.target.value as RouteEnvironment }));
+                }}
               >
                 {ENVIRONMENTS.map((env) => (
                   <option key={env} value={env}>
@@ -529,6 +660,11 @@ export function RouteFormModal({
                   </option>
                 ))}
               </select>
+              {envError && (
+                <span id="rf-env-error" className="st-field-error">
+                  {envError}
+                </span>
+              )}
             </div>
 
             {config.role === 'gateway' ? (
@@ -543,11 +679,21 @@ export function RouteFormModal({
                     className="st-input"
                     value={draft.host}
                     disabled={submitting}
-                    onChange={(e) => setDraft((d) => ({ ...d, host: e.target.value }))}
-                    onBlur={() => setTouched((t) => ({ ...t, host: true }))}
+                    aria-invalid={Boolean(hostError)}
+                    aria-describedby={hostError ? 'rf-host-error' : undefined}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      markTouched('host');
+                      setDraft((d) => ({ ...d, host: val }));
+                    }}
+                    onBlur={() => markTouched('host')}
                     placeholder="sql-a.internal.example"
                   />
-                  {getFieldError('host') && <span className="st-field-error">{getFieldError('host')}</span>}
+                  {hostError && (
+                    <span id="rf-host-error" className="st-field-error">
+                      {hostError}
+                    </span>
+                  )}
                 </div>
 
                 <div className="st-field">
@@ -562,10 +708,20 @@ export function RouteFormModal({
                     className="st-input"
                     value={draft.port}
                     disabled={submitting}
-                    onChange={(e) => setDraft((d) => ({ ...d, port: e.target.value }))}
-                    onBlur={() => setTouched((t) => ({ ...t, port: true }))}
+                    aria-invalid={Boolean(portError)}
+                    aria-describedby={portError ? 'rf-port-error' : undefined}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      markTouched('port');
+                      setDraft((d) => ({ ...d, port: val }));
+                    }}
+                    onBlur={() => markTouched('port')}
                   />
-                  {getFieldError('port') && <span className="st-field-error">{getFieldError('port')}</span>}
+                  {portError && (
+                    <span id="rf-port-error" className="st-field-error">
+                      {portError}
+                    </span>
+                  )}
                 </div>
 
                 <div className="st-field">
@@ -578,12 +734,20 @@ export function RouteFormModal({
                     className="st-input"
                     value={draft.allowedCidrs}
                     disabled={submitting}
-                    onChange={(e) => setDraft((d) => ({ ...d, allowedCidrs: e.target.value }))}
-                    onBlur={() => setTouched((t) => ({ ...t, allowedCidrs: true }))}
+                    aria-invalid={Boolean(allowedCidrsError)}
+                    aria-describedby={allowedCidrsError ? 'rf-cidrs-error' : undefined}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      markTouched('allowedCidrs');
+                      setDraft((d) => ({ ...d, allowedCidrs: val }));
+                    }}
+                    onBlur={() => markTouched('allowedCidrs')}
                     placeholder="10.20.1.0/24"
                   />
-                  {getFieldError('allowedCidrs') && (
-                    <span className="st-field-error">{getFieldError('allowedCidrs')}</span>
+                  {allowedCidrsError && (
+                    <span id="rf-cidrs-error" className="st-field-error">
+                      {allowedCidrsError}
+                    </span>
                   )}
                 </div>
 
@@ -600,10 +764,20 @@ export function RouteFormModal({
                       className="st-input"
                       value={draft.quota}
                       disabled={submitting}
-                      onChange={(e) => setDraft((d) => ({ ...d, quota: e.target.value }))}
-                      onBlur={() => setTouched((t) => ({ ...t, quota: true }))}
+                      aria-invalid={Boolean(quotaError)}
+                      aria-describedby={quotaError ? 'rf-quota-error' : undefined}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        markTouched('quota');
+                        setDraft((d) => ({ ...d, quota: val }));
+                      }}
+                      onBlur={() => markTouched('quota')}
                     />
-                    {getFieldError('quota') && <span className="st-field-error">{getFieldError('quota')}</span>}
+                    {quotaError && (
+                      <span id="rf-quota-error" className="st-field-error">
+                        {quotaError}
+                      </span>
+                    )}
                   </div>
                 )}
 
@@ -639,8 +813,14 @@ export function RouteFormModal({
                     className="st-select"
                     value={draft.profileId}
                     disabled={submitting}
-                    onChange={(e) => setDraft((d) => ({ ...d, profileId: e.target.value }))}
-                    onBlur={() => setTouched((t) => ({ ...t, profileId: true }))}
+                    aria-invalid={Boolean(profileIdError)}
+                    aria-describedby={profileIdError ? 'rf-profile-error' : undefined}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      markTouched('profileId');
+                      setDraft((d) => ({ ...d, profileId: val }));
+                    }}
+                    onBlur={() => markTouched('profileId')}
                   >
                     {config.profiles.map((p) => (
                       <option key={p.id} value={p.id}>
@@ -648,7 +828,11 @@ export function RouteFormModal({
                       </option>
                     ))}
                   </select>
-                  {getFieldError('profileId') && <span className="st-field-error">{getFieldError('profileId')}</span>}
+                  {profileIdError && (
+                    <span id="rf-profile-error" className="st-field-error">
+                      {profileIdError}
+                    </span>
+                  )}
                 </div>
 
                 <div className="st-field">
@@ -661,11 +845,21 @@ export function RouteFormModal({
                     className="st-input"
                     value={draft.routeId}
                     disabled={submitting}
-                    onChange={(e) => setDraft((d) => ({ ...d, routeId: e.target.value }))}
-                    onBlur={() => setTouched((t) => ({ ...t, routeId: true }))}
+                    aria-invalid={Boolean(routeIdError)}
+                    aria-describedby={routeIdError ? 'rf-route-id-error' : undefined}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      markTouched('routeId');
+                      setDraft((d) => ({ ...d, routeId: val }));
+                    }}
+                    onBlur={() => markTouched('routeId')}
                     placeholder="sql-a"
                   />
-                  {getFieldError('routeId') && <span className="st-field-error">{getFieldError('routeId')}</span>}
+                  {routeIdError && (
+                    <span id="rf-route-id-error" className="st-field-error">
+                      {routeIdError}
+                    </span>
+                  )}
                 </div>
 
                 <div className="st-field">
@@ -677,13 +871,23 @@ export function RouteFormModal({
                     className="st-select"
                     value={draft.bindAddress}
                     disabled={submitting}
-                    onChange={(e) => setDraft((d) => ({ ...d, bindAddress: e.target.value as '127.0.0.1' | '::1' }))}
+                    aria-invalid={Boolean(bindAddressError)}
+                    aria-describedby={bindAddressError ? 'rf-bind-error' : undefined}
+                    onChange={(e) => {
+                      markTouched('bindAddress');
+                      setDraft((d) => ({ ...d, bindAddress: e.target.value as '127.0.0.1' | '::1' }));
+                    }}
                   >
                     <option value="127.0.0.1">127.0.0.1 (IPv4 loopback)</option>
                     <option value="::1" disabled={!config.features.ipv6 && draft.bindAddress !== '::1'}>
                       ::1 (IPv6 loopback{!config.features.ipv6 ? ' — ipv6 feature disabled' : ''})
                     </option>
                   </select>
+                  {bindAddressError && (
+                    <span id="rf-bind-error" className="st-field-error">
+                      {bindAddressError}
+                    </span>
+                  )}
                 </div>
 
                 <div className="st-field">
@@ -698,10 +902,20 @@ export function RouteFormModal({
                     className="st-input"
                     value={draft.localPort}
                     disabled={submitting}
-                    onChange={(e) => setDraft((d) => ({ ...d, localPort: e.target.value }))}
-                    onBlur={() => setTouched((t) => ({ ...t, localPort: true }))}
+                    aria-invalid={Boolean(localPortError)}
+                    aria-describedby={localPortError ? 'rf-local-port-error' : undefined}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      markTouched('localPort');
+                      setDraft((d) => ({ ...d, localPort: val }));
+                    }}
+                    onBlur={() => markTouched('localPort')}
                   />
-                  {getFieldError('localPort') && <span className="st-field-error">{getFieldError('localPort')}</span>}
+                  {localPortError && (
+                    <span id="rf-local-port-error" className="st-field-error">
+                      {localPortError}
+                    </span>
+                  )}
                 </div>
 
                 <div className="st-field">
@@ -714,9 +928,20 @@ export function RouteFormModal({
                     className="st-input"
                     value={draft.sqlExpectedServerName}
                     disabled={submitting}
-                    onChange={(e) => setDraft((d) => ({ ...d, sqlExpectedServerName: e.target.value }))}
+                    aria-invalid={Boolean(sqlNameError)}
+                    aria-describedby={sqlNameError ? 'rf-sql-name-error' : undefined}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      markTouched('sqlExpectedServerName');
+                      setDraft((d) => ({ ...d, sqlExpectedServerName: val }));
+                    }}
                     placeholder="sql-a.internal.example"
                   />
+                  {sqlNameError && (
+                    <span id="rf-sql-name-error" className="st-field-error">
+                      {sqlNameError}
+                    </span>
+                  )}
                 </div>
 
                 <div className="st-field">
@@ -729,9 +954,20 @@ export function RouteFormModal({
                     className="st-input"
                     value={draft.sqlServerSpn}
                     disabled={submitting}
-                    onChange={(e) => setDraft((d) => ({ ...d, sqlServerSpn: e.target.value }))}
+                    aria-invalid={Boolean(sqlSpnError)}
+                    aria-describedby={sqlSpnError ? 'rf-sql-spn-error' : undefined}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      markTouched('sqlServerSpn');
+                      setDraft((d) => ({ ...d, sqlServerSpn: val }));
+                    }}
                     placeholder="MSSQLSvc/sql-a.internal.example:1433"
                   />
+                  {sqlSpnError && (
+                    <span id="rf-sql-spn-error" className="st-field-error">
+                      {sqlSpnError}
+                    </span>
+                  )}
                 </div>
 
                 {(config.features.secondaryGateway || draft.secondaryProfileId !== '') && (
@@ -744,7 +980,13 @@ export function RouteFormModal({
                       className="st-select"
                       value={draft.secondaryProfileId}
                       disabled={submitting}
-                      onChange={(e) => setDraft((d) => ({ ...d, secondaryProfileId: e.target.value }))}
+                      aria-invalid={Boolean(secondaryProfileError)}
+                      aria-describedby={secondaryProfileError ? 'rf-secondary-profile-error' : undefined}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        markTouched('secondaryProfileId');
+                        setDraft((d) => ({ ...d, secondaryProfileId: val }));
+                      }}
                     >
                       <option value="">None</option>
                       {config.profiles
@@ -755,6 +997,11 @@ export function RouteFormModal({
                           </option>
                         ))}
                     </select>
+                    {secondaryProfileError && (
+                      <span id="rf-secondary-profile-error" className="st-field-error">
+                        {secondaryProfileError}
+                      </span>
+                    )}
                   </div>
                 )}
 
@@ -789,6 +1036,7 @@ export function RouteFormModal({
                   commit changes:
                 </label>
                 <input
+                  ref={protectedConfirmRef}
                   id="rf-protected-confirm"
                   type="text"
                   className="st-input"

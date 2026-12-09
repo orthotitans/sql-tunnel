@@ -1,5 +1,5 @@
-import { useCallback, useMemo, useState } from 'react';
-import { SqlTunnelApiClient } from '../../api/client';
+import { useCallback, useMemo, useRef, useState } from 'react';
+import { ApiProblemError, SqlTunnelApiClient } from '../../api/client';
 import type {
   CertificateSummary,
   ConfigSummary,
@@ -16,6 +16,8 @@ import {
   useAdaptivePolling,
   type StatusVariant,
 } from '../../shared';
+import { formatBytes } from '../../shared/formatters';
+import { formatRawSsmsEndpoint } from '../routes/connectionStrings';
 
 export interface OverviewViewProps {
   role: 'gateway' | 'client';
@@ -104,13 +106,6 @@ export function evaluateCertificateAlerts(
   return alerts;
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
-}
-
 export function OverviewView({
   role,
   status: statusProp,
@@ -122,24 +117,76 @@ export function OverviewView({
 }: OverviewViewProps) {
   const client = useMemo(() => providedClient ?? new SqlTunnelApiClient(), [providedClient]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const configCacheRef = useRef<{
+    client: SqlTunnelApiClient;
+    revision: number;
+    canMutate: boolean;
+    maxSessions: number | null;
+  } | null>(null);
+  const statusPropRef = useRef(statusProp);
+  statusPropRef.current = statusProp;
 
   const fetcher = useCallback(
     async (signal: AbortSignal): Promise<OverviewSnapshot> => {
+      const currentStatusProp = statusPropRef.current;
       const [fetchedStatus, summary, routePage, certPage] = await Promise.all([
-        statusProp ? Promise.resolve(statusProp) : client.getStatus(signal),
+        currentStatusProp ? Promise.resolve(currentStatusProp) : client.getStatus(signal),
         client.getConfigSummary(signal),
         client.listRoutes({ limit: 200, signal }),
         client.listCertificates({ limit: 200, signal }),
       ]);
 
+      const canMutate = Boolean(fetchedStatus?.canMutate);
+      const effectiveRevision =
+        fetchedStatus && fetchedStatus.revision !== summary.revision
+          ? Math.max(summary.revision, fetchedStatus.revision)
+          : summary.revision;
+
       let maxSessions: number | null = null;
-      if (fetchedStatus?.canMutate) {
-        try {
-          const { config } = await client.getConfig(signal);
-          maxSessions = config.limits.maxSessions;
-        } catch {
-          // Operators or uninitialized hosts may not have /config access.
+      if (canMutate) {
+        const cached = configCacheRef.current;
+        if (
+          cached &&
+          cached.client === client &&
+          cached.canMutate &&
+          cached.revision === effectiveRevision
+        ) {
+          maxSessions = cached.maxSessions;
+        } else {
+          try {
+            const { config } = await client.getConfig(signal);
+            maxSessions = config.limits.maxSessions;
+            configCacheRef.current = {
+              client,
+              revision: effectiveRevision,
+              canMutate: true,
+              maxSessions,
+            };
+          } catch (err) {
+            if (signal.aborted) {
+              throw err;
+            }
+            if (
+              err instanceof ApiProblemError &&
+              (err.httpStatus === 404 || err.httpStatus === 403 || err.problem.code === 'NOT_FOUND')
+            ) {
+              configCacheRef.current = {
+                client,
+                revision: effectiveRevision,
+                canMutate: true,
+                maxSessions: null,
+              };
+            }
+            maxSessions = cached && cached.client === client ? cached.maxSessions : null;
+          }
         }
+      } else {
+        configCacheRef.current = {
+          client,
+          revision: effectiveRevision,
+          canMutate: false,
+          maxSessions: null,
+        };
       }
 
       return {
@@ -150,7 +197,7 @@ export function OverviewView({
         maxSessions,
       };
     },
-    [client, statusProp],
+    [client],
   );
 
   const poll = useAdaptivePolling<OverviewSnapshot>({
@@ -199,7 +246,7 @@ export function OverviewView({
   const certAlerts = useMemo(() => evaluateCertificateAlerts(certificates), [certificates]);
 
   const handleCopyEndpoint = async (id: string, endpoint: string) => {
-    const formatted = endpoint.startsWith('tcp:') ? endpoint : `tcp:${endpoint.replace(':', ',')}`;
+    const formatted = formatRawSsmsEndpoint(endpoint);
     try {
       await navigator.clipboard.writeText(formatted);
       setCopiedId(id);
@@ -455,13 +502,13 @@ export function OverviewView({
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>{role === 'gateway' ? 'Route' : 'Mapping'}</th>
-                      <th>Env</th>
-                      <th>Listener</th>
-                      <th>Reachability</th>
-                      <th>Sessions</th>
-                      {role === 'client' && <th>Local Endpoint</th>}
-                      <th>Actions</th>
+                      <th scope="col">{role === 'gateway' ? 'Route' : 'Mapping'}</th>
+                      <th scope="col">Env</th>
+                      <th scope="col">Listener</th>
+                      <th scope="col">Reachability</th>
+                      <th scope="col">Sessions</th>
+                      {role === 'client' && <th scope="col">Local Endpoint</th>}
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -503,6 +550,11 @@ export function OverviewView({
                                   <button
                                     type="button"
                                     className="btn btn--sm"
+                                    aria-label={
+                                      copiedId === route.id
+                                        ? `Copied ${formatRawSsmsEndpoint(route.localEndpoint)}`
+                                        : `Copy ${formatRawSsmsEndpoint(route.localEndpoint)}`
+                                    }
                                     onClick={() => void handleCopyEndpoint(route.id, route.localEndpoint!)}
                                   >
                                     {copiedId === route.id ? 'Copied' : 'Copy'}

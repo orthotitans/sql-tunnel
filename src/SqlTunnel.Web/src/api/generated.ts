@@ -268,6 +268,16 @@ export interface ImportPreview {
     message: string;
   }[];
   candidate: Config | null;
+  warnings?: readonly string[];
+  conflicts?: readonly {
+    field: string;
+    code: string;
+    message: string;
+  }[];
+  addedProfileIds?: readonly string[];
+  updatedProfileIds?: readonly string[];
+  addedMappingIds?: readonly string[];
+  updatedMappingIds?: readonly string[];
 }
 
 export interface RoutePage {

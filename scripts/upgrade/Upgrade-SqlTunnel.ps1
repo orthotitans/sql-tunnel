@@ -30,6 +30,8 @@
     SCM service name. Defaults to SqlTunnelGateway or SqlTunnelClient (or with -<InstanceId>).
 .PARAMETER AllowUnsignedLab
     Explicitly permits upgrading from an unsigned-lab bundle (blocked in production per QA-03).
+.PARAMETER ForceOfflineUpgrade
+    Explicitly permits non-repair signed production upgrades when persisted features.offlineUpgrade is false.
 .PARAMETER Repair
     Repairs ACLs, service recovery config, and missing/corrupt binaries without overwriting config.
 .PARAMETER ReadinessTimeoutSeconds
@@ -57,6 +59,7 @@ param(
     [string]$DataRoot,
     [string]$ServiceName,
     [switch]$AllowUnsignedLab,
+    [switch]$ForceOfflineUpgrade,
     [switch]$Repair,
     [ValidateRange(5, 300)]
     [int]$ReadinessTimeoutSeconds = 30,
@@ -221,16 +224,140 @@ function Set-RestrictedDataAndInstallAcls {
     }
 }
 
+function Test-OfflineUpgradePolicy {
+    param(
+        [string]$ConfigFilePath,
+        [switch]$IsRepair,
+        [switch]$AllowUnsigned,
+        [switch]$ForceOffline
+    )
+
+    if ($IsRepair) {
+        return
+    }
+    if (-not $ConfigFilePath -or -not (Test-Path -LiteralPath $ConfigFilePath)) {
+        return
+    }
+
+    $cfg = Get-Content -LiteralPath $ConfigFilePath -Raw | ConvertFrom-Json
+    $featuresProp = $cfg.PSObject.Properties['features']
+    if (-not $featuresProp -or $null -eq $featuresProp.Value) {
+        return
+    }
+    $offlineProp = $featuresProp.Value.PSObject.Properties['offlineUpgrade']
+    if (-not $offlineProp -or $null -eq $offlineProp.Value) {
+        return
+    }
+
+    if ([bool]$offlineProp.Value) {
+        return
+    }
+
+    if ($ForceOffline) {
+        Write-Warning "Persisted config '$ConfigFilePath' has features.offlineUpgrade=false; proceeding due to explicit -ForceOfflineUpgrade."
+        return
+    }
+
+    if ($AllowUnsigned) {
+        Write-Warning "Persisted config '$ConfigFilePath' has features.offlineUpgrade=false; policy gate bypassed ONLY because -AllowUnsignedLab was supplied (blocked in signed production mode)."
+        return
+    }
+
+    [Console]::Error.WriteLine("FEATURE_DISABLED: Persisted configuration '$ConfigFilePath' has features.offlineUpgrade=false. Signed production offline upgrades require features.offlineUpgrade=true or explicit -ForceOfflineUpgrade.")
+    exit 6
+}
+
+function Invoke-AtomicDirectorySwap {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$TargetDir,
+        [Parameter(Mandatory = $true)][string]$RequiredFileName,
+        [Parameter(Mandatory = $true)][string]$Stamp,
+        [scriptblock]$PreCommitHook
+    )
+
+    $targetNormalized = $TargetDir.TrimEnd('\', '/')
+    $parentDir = [System.IO.Path]::GetDirectoryName($targetNormalized)
+    if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+        $null = New-Item -ItemType Directory -Path $parentDir -Force
+    }
+
+    $uniqueSuffix = "$Stamp.$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $stagingDir = "$targetNormalized.staging.$uniqueSuffix"
+    $oldDir = "$targetNormalized.old.$uniqueSuffix"
+
+    $swappedOld = $false
+    $swappedNew = $false
+
+    try {
+        $null = New-Item -ItemType Directory -Path $stagingDir -Force
+        Copy-Item -Path (Join-Path $SourceDir '*') -Destination $stagingDir -Recurse -Force
+        if (-not (Test-Path -LiteralPath (Join-Path $stagingDir $RequiredFileName))) {
+            throw "Staged executable missing: $RequiredFileName"
+        }
+
+        if (Test-Path -LiteralPath $targetNormalized) {
+            [System.IO.Directory]::Move($targetNormalized, $oldDir)
+            $swappedOld = $true
+        }
+
+        if ($PreCommitHook) {
+            & $PreCommitHook $stagingDir $targetNormalized $oldDir
+        }
+
+        [System.IO.Directory]::Move($stagingDir, $targetNormalized)
+        $swappedNew = $true
+
+        if (-not (Test-Path -LiteralPath (Join-Path $targetNormalized $RequiredFileName))) {
+            throw "Swapped target executable missing: $RequiredFileName"
+        }
+    }
+    catch {
+        $swapErr = $_.Exception.Message
+        if ($swappedOld -and (Test-Path -LiteralPath $oldDir)) {
+            try {
+                if ($swappedNew -and (Test-Path -LiteralPath $targetNormalized)) {
+                    $failedDir = "$targetNormalized.failed.$uniqueSuffix"
+                    [System.IO.Directory]::Move($targetNormalized, $failedDir)
+                    Remove-Item -LiteralPath $failedDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                if (-not (Test-Path -LiteralPath $targetNormalized)) {
+                    [System.IO.Directory]::Move($oldDir, $targetNormalized)
+                }
+            }
+            catch {
+                throw "CRITICAL: Binary swap failed ($swapErr) and failed to restore '$oldDir' back to '$targetNormalized': $($_.Exception.Message)"
+            }
+        }
+        throw "Binary swap error: $swapErr"
+    }
+    finally {
+        if (Test-Path -LiteralPath $stagingDir) {
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($swappedOld -and (Test-Path -LiteralPath $oldDir)) {
+        try {
+            Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction Stop
+        }
+        catch {
+            Write-Warning "Upgraded directory is live, but could not remove superseded backup '$oldDir': $($_.Exception.Message)"
+        }
+    }
+}
+
 if (-not $Repair -and -not $ReleaseDir) {
     throw '-ReleaseDir is required unless -Repair is specified.'
 }
+
+$PreviewConfigPath = Resolve-ActiveValidationConfigPath
+Test-OfflineUpgradePolicy -ConfigFilePath $PreviewConfigPath -IsRepair:$Repair -AllowUnsigned:$AllowUnsignedLab -ForceOffline:$ForceOfflineUpgrade
 
 $ReleaseManifest = $null
 if ($ReleaseDir) {
     $ReleaseManifest = Test-ReleaseBundleIntegrity -BundleDir $ReleaseDir -TargetRole $Role -AllowUnsigned:$AllowUnsignedLab
 }
-
-$PreviewConfigPath = Resolve-ActiveValidationConfigPath
 
 Write-Host "=== SQL Tunnel $(if ($Repair) { 'Repair' } else { 'Upgrade' }) Plan ==="
 Write-Host "  Role           : $Role"
@@ -432,27 +559,14 @@ if ($wasRunning) {
     }
 }
 
-# 3. Stage new binaries and swap atomically
-$StagingDir = "$InstallRoot.staging.$stamp"
+# 3. Stage new binaries and swap atomically (non-destructive sibling rename)
 $SourceRoleDir = Join-Path $ReleaseDir $Role
-if ($PSCmdlet.ShouldProcess($InstallRoot, "Stage and swap binaries from $SourceRoleDir")) {
+if ($PSCmdlet.ShouldProcess($InstallRoot, "Stage and atomically swap binaries from $SourceRoleDir")) {
     try {
-        $null = New-Item -ItemType Directory -Path $StagingDir -Force
-        Copy-Item -Path (Join-Path $SourceRoleDir '*') -Destination $StagingDir -Recurse -Force
-        if (-not (Test-Path -LiteralPath (Join-Path $StagingDir $ExeName))) {
-            throw "Staged executable missing: $ExeName"
-        }
-
-        Get-ChildItem -LiteralPath $InstallRoot -Force | Remove-Item -Recurse -Force
-        Copy-Item -Path (Join-Path $StagingDir '*') -Destination $InstallRoot -Recurse -Force
+        Invoke-AtomicDirectorySwap -SourceDir $SourceRoleDir -TargetDir $InstallRoot -RequiredFileName $ExeName -Stamp $stamp
     }
     catch {
-        Invoke-AutoRollback -Reason "Binary swap error: $($_.Exception.Message)"
-    }
-    finally {
-        if (Test-Path -LiteralPath $StagingDir) {
-            Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
+        Invoke-AutoRollback -Reason $_.Exception.Message
     }
 }
 

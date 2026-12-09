@@ -122,10 +122,21 @@ public sealed record ActionResultDto(
     [property: JsonPropertyName("correlationId")] Guid CorrelationId,
     [property: JsonPropertyName("outcome")] ActionOutcome Outcome);
 
+public sealed record ImportConflictDto(
+    [property: JsonPropertyName("field")] string Field,
+    [property: JsonPropertyName("code")] string Code,
+    [property: JsonPropertyName("message")] string Message);
+
 public sealed record ImportPreviewDto(
     [property: JsonPropertyName("valid")] bool Valid,
     [property: JsonPropertyName("fieldErrors")] IReadOnlyList<FieldValidationError> FieldErrors,
-    [property: JsonPropertyName("candidate")] TunnelConfig? Candidate);
+    [property: JsonPropertyName("candidate")] TunnelConfig? Candidate,
+    [property: JsonPropertyName("warnings"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? Warnings = null,
+    [property: JsonPropertyName("conflicts"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<ImportConflictDto>? Conflicts = null,
+    [property: JsonPropertyName("addedProfileIds"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? AddedProfileIds = null,
+    [property: JsonPropertyName("updatedProfileIds"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? UpdatedProfileIds = null,
+    [property: JsonPropertyName("addedMappingIds"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? AddedMappingIds = null,
+    [property: JsonPropertyName("updatedMappingIds"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? UpdatedMappingIds = null);
 
 public sealed record RoutePageDto(
     [property: JsonPropertyName("items")] IReadOnlyList<RouteSummaryDto> Items,

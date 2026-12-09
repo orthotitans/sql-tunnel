@@ -18,7 +18,8 @@ export function DrainRouteModal({
   onCancel,
 }: DrainRouteModalProps) {
   const [secondsText, setSecondsText] = useState('60');
-  const [validationError, setValidationError] = useState<string | null>(null);
+  const [touched, setTouched] = useState(false);
+  const [submitAttempted, setSubmitAttempted] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -29,7 +30,8 @@ export function DrainRouteModal({
       return;
     }
     setSecondsText('60');
-    setValidationError(null);
+    setTouched(false);
+    setSubmitAttempted(false);
   }, [routeId]);
 
   useFocusTrap({
@@ -45,15 +47,22 @@ export function DrainRouteModal({
   }
 
   const parsedSeconds = Number(secondsText);
-  const isValid = Number.isInteger(parsedSeconds) && parsedSeconds >= 1 && parsedSeconds <= 3600;
+  const isValid =
+    secondsText.trim() !== '' &&
+    Number.isInteger(parsedSeconds) &&
+    parsedSeconds >= 1 &&
+    parsedSeconds <= 3600;
+  const validationError =
+    !isValid && (touched || submitAttempted)
+      ? 'Drain window must be an integer between 1 and 3600 seconds.'
+      : null;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setSubmitAttempted(true);
     if (!isValid) {
-      setValidationError('Drain window must be an integer between 1 and 3600 seconds.');
       return;
     }
-    setValidationError(null);
     onConfirm(route.id, parsedSeconds);
   };
 
@@ -102,7 +111,7 @@ export function DrainRouteModal({
           </div>
         )}
 
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit} noValidate>
           <div className="st-field">
             <label htmlFor="drain-seconds-input" className="st-label">
               Drain deadline (seconds, 1–3600)
@@ -116,12 +125,19 @@ export function DrainRouteModal({
               step={1}
               className="st-input"
               value={secondsText}
+              aria-invalid={Boolean(validationError)}
+              aria-describedby={validationError ? 'drain-seconds-error' : undefined}
               onChange={(e) => {
                 setSecondsText(e.target.value);
-                setValidationError(null);
+                setTouched(true);
               }}
+              onBlur={() => setTouched(true)}
             />
-            {validationError && <span className="st-field-error">{validationError}</span>}
+            {validationError && (
+              <span id="drain-seconds-error" className="st-field-error">
+                {validationError}
+              </span>
+            )}
           </div>
 
           <div className="st-modal-footer">

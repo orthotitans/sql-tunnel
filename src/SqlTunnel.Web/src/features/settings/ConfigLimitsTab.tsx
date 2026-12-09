@@ -14,6 +14,8 @@ import {
   LIMITS_FIELD_META,
   LOGGING_FIELD_META,
   UNIMPLEMENTED_P2_CAPABILITIES,
+  hasProtectedRouteChanges,
+  hasProtectedRoutesInConfig,
 } from './configMetadata';
 
 export interface ConfigLimitsTabProps {
@@ -253,8 +255,16 @@ export function ConfigLimitsTab({
     );
   }
 
+  const hasProtectedRouteModification = hasProtectedRouteChanges(savedConfig, draft);
   const hasProtectedRoutes =
-    draft.role === 'gateway' && draft.routes.some((r) => r.protected);
+    hasProtectedRoutesInConfig(savedConfig) ||
+    hasProtectedRoutesInConfig(draft) ||
+    hasProtectedRouteModification;
+  const showProductionConfirm = Boolean(
+    savedConfig?.features?.productionProtection ||
+      draft.features?.productionProtection ||
+      hasProtectedRoutes,
+  );
 
   return (
     <div className="settings-panel">
@@ -408,8 +418,8 @@ export function ConfigLimitsTab({
         </div>
       )}
 
-      {(draft.features.productionProtection || hasProtectedRoutes) && (
-        <div className="settings-card">
+      {showProductionConfirm && (
+        <div className="settings-card" data-testid="config-confirm-production-card">
           <label className="settings-feature-item">
             <input
               type="checkbox"
@@ -421,6 +431,12 @@ export function ConfigLimitsTab({
               <code>X-Confirm-Production: true</code> header for protected routes).
             </span>
           </label>
+          {hasProtectedRouteModification && (
+            <div className="settings-hint" data-testid="protected-route-change-notice">
+              Protected route addition, modification, or deletion detected against saved
+              configuration.
+            </div>
+          )}
         </div>
       )}
 

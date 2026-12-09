@@ -131,6 +131,99 @@ public sealed class JsonlAuditSinkTests : IDisposable
     }
 
     [Fact]
+    public async Task ExportAuditBundleAsync_StreamsLargeFilesWithBoundedMemory_AndNonBlockingConcurrentWrite()
+    {
+        var clock = new FakeClock(new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero));
+        string auditDir = Path.Combine(_tempRoot, "large-stream");
+        Directory.CreateDirectory(auditDir);
+
+        // Generate a large (~96 MiB) valid JSONL audit file directly on disk (with high-entropy payloads
+        // so ZIP export exercises bounded truncation & streaming without reading the file into RAM).
+        string seedFile = Path.Combine(auditDir, "audit-20261130-0001.jsonl");
+        const long TargetBytes = 96L * 1024 * 1024;
+        long seq = 0;
+        string prevHash = JsonlAuditSink.GenesisHashSha256;
+
+        await using (var fs = new FileStream(seedFile, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 64 * 1024, useAsync: true))
+        await using (var writer = new StreamWriter(fs, new UTF8Encoding(false), bufferSize: 64 * 1024))
+        {
+            var payloadChars = new char[256];
+            while (fs.Position < TargetBytes)
+            {
+                seq++;
+                for (int c = 0; c < payloadChars.Length; c++)
+                {
+                    payloadChars[c] = (char)('A' + (((int)seq * 13 + c * 7) % 26));
+                }
+
+                string entryHash = Convert.ToHexString(SHA256.HashData(BitConverter.GetBytes(seq)));
+                string line = JsonSerializer.Serialize(
+                    new AuditJournalEntry(
+                        Sequence: seq,
+                        EventId: Guid.NewGuid(),
+                        CorrelationId: Guid.NewGuid(),
+                        TimestampUtc: clock.UtcNow.AddMilliseconds(seq),
+                        ActorSid: "S-1-5-21-100",
+                        Action: AuditActions.AuthSuccess,
+                        Target: "route:sql-prod",
+                        Outcome: "completed",
+                        Revision: 1,
+                        ErrorCode: null,
+                        Detail: new string(payloadChars),
+                        PreviousHashSha256: prevHash,
+                        EntryHashSha256: entryHash),
+                    TunnelJsonOptions.Default);
+
+                await writer.WriteLineAsync(line);
+                prevHash = entryHash;
+            }
+
+            await writer.FlushAsync();
+        }
+
+        using var sink = new JsonlAuditSink(
+            auditDir,
+            new LoggingConfig(AuditRetentionDays: 30, AuditMaxMiB: 512),
+            clock,
+            maxFileBytes: 256L * 1024 * 1024);
+
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        long heapBefore = GC.GetTotalMemory(forceFullCollection: true);
+
+        Task<byte[]> exportTask = sink.ExportAuditBundleAsync(
+            maxBytes: JsonlAuditSink.MaxExportBundleBytes,
+            actorSid: "S-1-5-21-ADMIN",
+            correlationId: Guid.NewGuid(),
+            cancellationToken: CancellationToken.None);
+
+        // Concurrent WriteAsync on a separate day/active file must not be blocked by ZIP streaming.
+        clock.Advance(TimeSpan.FromDays(1));
+        await sink.WriteAsync(CreateSampleEvent(clock.UtcNow, AuditActions.ConfigCommitted, "concurrent-write"), CancellationToken.None);
+
+        byte[] zipBytes = await exportTask;
+
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        long heapAfter = GC.GetTotalMemory(forceFullCollection: true);
+        long heapGrowthBytes = Math.Max(0, heapAfter - heapBefore);
+
+        Assert.InRange(zipBytes.Length, 1, JsonlAuditSink.MaxExportBundleBytes);
+        Assert.True(
+            heapGrowthBytes < 40L * 1024 * 1024,
+            $"Streaming export retained {heapGrowthBytes / (1024.0 * 1024.0):F2} MiB on heap for a 96 MiB audit file.");
+
+        using var zipMs = new MemoryStream(zipBytes);
+        using var archive = new ZipArchive(zipMs, ZipArchiveMode.Read);
+        ZipArchiveEntry? manifestEntry = archive.GetEntry("manifest.json");
+        Assert.NotNull(manifestEntry);
+
+        await using Stream manifestStream = manifestEntry.Open();
+        AuditExportManifest? manifest = await JsonSerializer.DeserializeAsync<AuditExportManifest>(manifestStream, TunnelJsonOptions.Default);
+        Assert.NotNull(manifest);
+        Assert.True(manifest.Truncated);
+        Assert.NotEmpty(manifest.Files);
+    }
+
+    [Fact]
     public async Task ExportAuditBundleAsync_CreatesBoundedZipWithJsonlAndManifest_AndAuditsExport()
     {
         var clock = new FakeClock(new DateTimeOffset(2026, 11, 24, 12, 0, 0, TimeSpan.Zero));

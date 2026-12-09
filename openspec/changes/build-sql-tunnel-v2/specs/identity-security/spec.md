@@ -8,7 +8,7 @@ Defines the externally observable behavior and acceptance conditions for identit
 
 ### Requirement: SEC-01 Every remote tunnel
 
-Every remote tunnel SHALL use TLS 1.2 or 1.3 and mutual certificate authentication with strict hostname, chain, EKU, validity and configured revocation checks. Release tier: P0.
+Every remote tunnel SHALL use TLS 1.2 or 1.3 and mutual certificate authentication with strict hostname, forwarded chain intermediates, EKU, validity, continuous active session revalidation, and configured revocation checks isolated appropriately for service context. Release tier: P0.
 
 #### Scenario: SEC-01-T01 Invalid identity
 - **WHEN** an expired, untrusted or hostname-mismatched certificate is presented
@@ -84,7 +84,7 @@ The local listener trust boundary SHALL be documented and require an approved de
 
 ### Requirement: SEC-09 Management
 
-Management SHALL require authenticated local Windows administrators or operators; operators have read and approved diagnostic access only. Release tier: P0.
+Management SHALL require authenticated local Windows administrators or operators with per-actor write rate limiting (`10/min` per `ActorSid`); operators have read and approved diagnostic access only. Release tier: P0.
 
 #### Scenario: SEC-09-T01 Unauthorized management
 - **WHEN** a nonmember or cross-origin request attempts mutation

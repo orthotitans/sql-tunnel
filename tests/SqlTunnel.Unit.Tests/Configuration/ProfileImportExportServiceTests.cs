@@ -229,6 +229,33 @@ public sealed class ProfileImportExportServiceTests
         Assert.Contains(preview.Warnings, w => w.Contains("sql-a", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void PreviewImport_SynchronousWithoutCertInventory_HandlesValidAndInvalidPayloads()
+    {
+        ClientConfig current = LoadClientExample();
+        ClientConfig incoming = current with
+        {
+            LocalTrustAccepted = false,
+            Mappings = [current.Mappings[0] with { Label = "Updated Sync Label" }]
+        };
+
+        var service = new ProfileImportExportService(_validator);
+        ImportPreview validPreview = service.PreviewImport(
+            JsonSerializer.SerializeToUtf8Bytes<TunnelConfig>(incoming, TunnelJsonOptions.Default),
+            current,
+            new ConfigValidationContext(FeaturesConfig.DefaultP0 with { ProfileImportExport = true }, RequireLocalTrustAccepted: false));
+
+        Assert.True(validPreview.Valid);
+        Assert.Equal(["sql-a"], validPreview.UpdatedMappingIds);
+        Assert.Contains(validPreview.Warnings, w => w.Contains("localTrustAccepted is false", StringComparison.Ordinal));
+
+        ImportPreview invalidPreview = service.PreviewImport("{\"role\":\"client\""u8, current);
+        Assert.False(invalidPreview.Valid);
+        Assert.Null(invalidPreview.Candidate);
+        Assert.NotEmpty(invalidPreview.FieldErrors);
+        Assert.Contains(invalidPreview.Conflicts, c => c.Code == "VALIDATION_ERROR");
+    }
+
     private static ClientConfig LoadClientExample()
     {
         string json = File.ReadAllText(Path.Combine(FindRepoRoot(), "config", "client.example.json"));

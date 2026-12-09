@@ -265,7 +265,8 @@ public sealed class TlsTransportListener : ITransportListener
             }
 
             Guid connectionId = Guid.NewGuid();
-            Task connectionTask = HandleAcceptedSocketAsync(
+            _activeConnections.TryAdd(connectionId, Task.CompletedTask);
+            Task connectionTask = RunTrackedConnectionAsync(
                 connectionId,
                 clientSocket,
                 serverCert,
@@ -274,21 +275,38 @@ public sealed class TlsTransportListener : ITransportListener
                 clock,
                 acceptedTimestamp,
                 stopToken);
-            _activeConnections[connectionId] = connectionTask;
-            _ = connectionTask.ContinueWith(
-                static (t, state) =>
-                {
-                    var (dict, id) = ((ConcurrentDictionary<Guid, Task>, Guid))state!;
-                    dict.TryRemove(id, out _);
-                },
-                (_activeConnections, connectionId),
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-            if (connectionTask.IsCompleted)
+            if (!connectionTask.IsCompleted)
             {
-                _activeConnections.TryRemove(connectionId, out _);
+                _activeConnections.TryUpdate(connectionId, connectionTask, Task.CompletedTask);
             }
+        }
+    }
+
+    private async Task RunTrackedConnectionAsync(
+        Guid connectionId,
+        Socket clientSocket,
+        X509Certificate2 serverCert,
+        Func<IAuthenticatedDuplex, CancellationToken, Task> onAccepted,
+        IDisposable? pendingLease,
+        IClock clock,
+        long acceptedTimestamp,
+        CancellationToken stopToken)
+    {
+        try
+        {
+            await HandleAcceptedSocketAsync(
+                connectionId,
+                clientSocket,
+                serverCert,
+                onAccepted,
+                pendingLease,
+                clock,
+                acceptedTimestamp,
+                stopToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _activeConnections.TryRemove(connectionId, out _);
         }
     }
 

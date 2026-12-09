@@ -123,7 +123,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _notifyIcon.Icon = snapshot.HealthState switch
         {
             TrayHealthState.Connected => _connectedIcon,
-            TrayHealthState.Degraded => _degradedIcon,
+            TrayHealthState.Draining or TrayHealthState.Degraded => _degradedIcon,
             _ => _offlineIcon
         };
         _notifyIcon.Text = snapshot.NotifyIconText;
@@ -182,9 +182,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
         else
         {
             bool connectionStringsEnabled = snapshot.Status?.Features.ConnectionStrings == true;
+            DateTimeOffset observedAt = snapshot.LastUpdatedUtc ?? DateTimeOffset.UtcNow;
             foreach (RouteSummaryDto route in snapshot.Routes)
             {
-                _menuStrip.Items.Add(BuildRouteSubmenu(route, connectionStringsEnabled));
+                _menuStrip.Items.Add(BuildRouteSubmenu(route, connectionStringsEnabled, observedAt));
             }
         }
 
@@ -208,14 +209,18 @@ internal sealed class TrayApplicationContext : ApplicationContext
                ConnectionEndpoint.TryParse(route.LocalEndpoint, out _);
     }
 
-    private ToolStripMenuItem BuildRouteSubmenu(RouteSummaryDto route, bool connectionStringsEnabled)
+    private ToolStripMenuItem BuildRouteSubmenu(
+        RouteSummaryDto route,
+        bool connectionStringsEnabled,
+        DateTimeOffset observedAtUtc)
     {
         bool hasEndpoint = ConnectionEndpoint.TryParse(route.LocalEndpoint, out ConnectionEndpoint? endpoint) && endpoint is not null;
+        bool isDraining = TrayController.IsRouteActivelyDraining(route, observedAtUtc);
         string stateTag = !route.Enabled
             ? "disabled"
             : hasEndpoint
-                ? endpoint!.SsmsAddress
-                : "no endpoint";
+                ? (isDraining ? $"{endpoint!.SsmsAddress} - draining" : endpoint!.SsmsAddress)
+                : (isDraining ? "draining" : "no endpoint");
 
         ToolStripMenuItem routeMenu = new($"{route.Label} ({stateTag})");
 

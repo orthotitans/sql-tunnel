@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Zero-Trust SQL Tunnel Topology · Architecture</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&family=Noto+Sans+KR:wght@400;500;600&family=Noto+Serif+KR:wght@400&family=Noto+Sans+TC:wght@400;500;600&family=Noto+Serif+TC:wght@400&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #f4f6f9;
+      --color-ink:     #0f172a;
+      --color-muted:   #334155;
+      --color-soft:    #475569;
+      --color-accent:  #0b57d0;
+      --color-link:    #1e7e34;
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1200px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+
+    svg { width: 100%; min-width: 960px; display: block; }
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Architecture · Secure Paved Road</p>
+    <h1>Zero-Trust SQL Tunnel Topology</h1>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 960 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="sqltunnel-arch-title sqltunnel-arch-desc">
+        <title id="sqltunnel-arch-title">Zero-Trust SQL Tunnel Topology</title>
+        <desc id="sqltunnel-arch-desc">Trust-boundary architecture showing SSMS connecting on loopback to SqlTunnel.Client, mutual TLS STG1 transport to SqlTunnel.Gateway, CIDR and identity allowlist enforcement, approved egress to SQL Server, loopback-only management UIs, and blocked P2 or legacy bypass paths.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#334155"/>
+          </marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#0b57d0"/>
+          </marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#1e7e34"/>
+          </marker>
+        </defs>
+
+        <!-- Clean paper ground -->
+        <rect width="100%" height="100%" fill="#f4f6f9"/>
+
+        <!-- ZONES (drawn before arrows and nodes) -->
+        <!-- Zone 1: Workstation -->
+        <rect x="24" y="88" width="264" height="360" rx="8"
+              fill="rgba(15,23,42,0.02)" stroke="rgba(15,23,42,0.12)" stroke-width="0.8"/>
+        <rect x="68" y="92" width="176" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="156" y="101" fill="rgba(15,23,42,0.48)" font-size="7" font-family="'Geist Mono', monospace"
+              text-anchor="middle" letter-spacing="0.14em">WORKSTATION · 127.0.0.1</text>
+
+        <!-- Zone 2: Gateway Host -->
+        <rect x="348" y="88" width="264" height="360" rx="8"
+              fill="rgba(15,23,42,0.02)" stroke="rgba(15,23,42,0.12)" stroke-width="0.8"/>
+        <rect x="404" y="92" width="152" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="480" y="101" fill="rgba(15,23,42,0.48)" font-size="7" font-family="'Geist Mono', monospace"
+              text-anchor="middle" letter-spacing="0.14em">GATEWAY HOST · DMZ</text>
+
+        <!-- Zone 3: Private SQL Subnet -->
+        <rect x="672" y="88" width="264" height="360" rx="8"
+              fill="rgba(15,23,42,0.02)" stroke="rgba(15,23,42,0.12)" stroke-width="0.8"/>
+        <rect x="732" y="92" width="144" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="804" y="101" fill="rgba(15,23,42,0.48)" font-size="7" font-family="'Geist Mono', monospace"
+              text-anchor="middle" letter-spacing="0.14em">SQL TARGET SUBNET</text>
+
+        <!-- ARROWS (drawn before nodes) -->
+        <!-- 1. SSMS -> Client (vertical loopback) -->
+        <line x1="156" y1="188" x2="156" y2="236" stroke="#334155" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 2. Client -> Gateway (Focal mTLS 1.3 STG1) -->
+        <line x1="264" y1="272" x2="372" y2="272" stroke="#0b57d0" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+
+        <!-- 3. Gateway <-> Policy/CRL Gate (dashed verification) -->
+        <line x1="480" y1="232" x2="480" y2="188" stroke="#334155" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+        <!-- 4. Gateway -> SQL Target (Approved CIDR egress, upper fanned port y=260) -->
+        <line x1="588" y1="260" x2="696" y2="260" stroke="#1e7e34" stroke-width="1.4" marker-end="url(#arrow-link)"/>
+
+        <!-- 5. Blocked P2 / Legacy bypass path (lower fanned port y=288 -> stops cleanly 12px before Zone 3 boundary x=672) -->
+        <path d="M 588,288 H 628 Q 636,288 636,296 V 380 Q 636,388 644,388 H 656"
+              fill="none" stroke="#475569" stroke-width="1" stroke-dasharray="4,3"/>
+        <line x1="656" y1="376" x2="656" y2="400" stroke="#0f172a" stroke-width="2"/>
+        <path d="M 660,384 L 666,392 M 666,384 L 660,392" fill="none" stroke="#0f172a" stroke-width="1.4"/>
+
+        <!-- 6. Client -> Client Admin UI (dashed local only) -->
+        <line x1="156" y1="308" x2="156" y2="356" stroke="#334155" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+        <!-- 7. Gateway -> Gateway Admin UI (dashed local only) -->
+        <line x1="480" y1="312" x2="480" y2="356" stroke="#334155" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+        <!-- ARROW LABELS (opaque paper masks with >=6px gap from lines & nodes) -->
+        <rect x="168" y="206" width="84" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="210" y="215" fill="#334155" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">TDS :14331</text>
+
+        <rect x="272" y="248" width="92" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="318" y="257" fill="#0b57d0" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">MTLS 1.3 · STG1</text>
+
+        <rect x="492" y="204" width="76" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="530" y="213" fill="#334155" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">ALLOWLIST</text>
+
+        <rect x="596" y="236" width="92" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="642" y="245" fill="#1e7e34" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">CIDR OK :1433</text>
+
+        <rect x="592" y="400" width="68" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="626" y="409" fill="#0f172a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">DENY / P2</text>
+
+        <rect x="168" y="326" width="68" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="202" y="335" fill="#475569" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">LOOPBACK</text>
+
+        <rect x="492" y="328" width="68" height="12" rx="2" fill="#f4f6f9"/>
+        <text x="526" y="337" fill="#475569" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">NAMED PIPE</text>
+
+        <!-- NODES (drawn after arrows) -->
+        <!-- N1: SSMS / SQL Driver (EXT) -->
+        <rect x="48" y="124" width="216" height="64" rx="6" fill="#f4f6f9"/>
+        <rect x="48" y="124" width="216" height="64" rx="6" fill="rgba(51,65,85,0.08)" stroke="#475569" stroke-width="1"/>
+        <rect x="56" y="132" width="28" height="12" rx="2" fill="none" stroke="rgba(71,85,105,0.45)" stroke-width="0.8"/>
+        <text x="70" y="141" fill="#475569" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EXT</text>
+        <text x="156" y="160" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">SSMS / SQL Driver</text>
+        <text x="156" y="176" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">tcp:127.0.0.1,14331</text>
+
+        <!-- N2: SqlTunnel.Client (CLI / Backend) -->
+        <rect x="48" y="236" width="216" height="72" rx="6" fill="#f4f6f9"/>
+        <rect x="48" y="236" width="216" height="72" rx="6" fill="#ffffff" stroke="#0f172a" stroke-width="1"/>
+        <rect x="56" y="244" width="28" height="12" rx="2" fill="none" stroke="rgba(15,23,42,0.35)" stroke-width="0.8"/>
+        <text x="70" y="253" fill="#0f172a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">CLI</text>
+        <text x="256" y="256" fill="rgba(15,23,42,0.06)" font-size="20" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="end">01</text>
+        <text x="156" y="274" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">SqlTunnel.Client</text>
+        <text x="156" y="290" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">TcpTls / WSS · Service or --portable</text>
+
+        <!-- N3: Client Loopback Admin UI (optional/soft) -->
+        <rect x="48" y="356" width="216" height="64" rx="6" fill="#f4f6f9"/>
+        <rect x="48" y="356" width="216" height="64" rx="6" fill="rgba(15,23,42,0.03)" stroke="rgba(15,23,42,0.28)" stroke-width="1"/>
+        <rect x="56" y="364" width="24" height="12" rx="2" fill="none" stroke="rgba(15,23,42,0.25)" stroke-width="0.8"/>
+        <text x="68" y="373" fill="#475569" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">UI</text>
+        <text x="156" y="392" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Client Admin &amp; Tray</text>
+        <text x="156" y="408" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">127.0.0.1:8788 · RBAC + CSRF</text>
+
+        <!-- N5: Policy & CRL Gate (Store/Policy) -->
+        <rect x="372" y="124" width="216" height="64" rx="6" fill="#f4f6f9"/>
+        <rect x="372" y="124" width="216" height="64" rx="6" fill="rgba(15,23,42,0.05)" stroke="#334155" stroke-width="1"/>
+        <rect x="380" y="132" width="28" height="12" rx="2" fill="none" stroke="rgba(51,65,85,0.45)" stroke-width="0.8"/>
+        <text x="394" y="141" fill="#334155" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PKI</text>
+        <text x="480" y="160" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Policy &amp; Revocation Gate</text>
+        <text x="480" y="176" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Source CIDR · Allowlist · Online CRL</text>
+
+        <!-- N4: SqlTunnel.Gateway (FOCAL ACCENT) -->
+        <rect x="372" y="232" width="216" height="80" rx="6" fill="#f4f6f9"/>
+        <rect x="372" y="232" width="216" height="80" rx="6" fill="rgba(11,87,208,0.08)" stroke="#0b57d0" stroke-width="1.2"/>
+        <rect x="380" y="240" width="24" height="12" rx="2" fill="none" stroke="rgba(11,87,208,0.55)" stroke-width="0.8"/>
+        <text x="392" y="249" fill="#0b57d0" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">GW</text>
+        <text x="580" y="256" fill="rgba(11,87,208,0.12)" font-size="20" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="end">02</text>
+        <text x="480" y="274" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">SqlTunnel.Gateway</text>
+        <text x="480" y="290" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">10.20.0.10:7443 · ALPN sqltunnel/1</text>
+
+        <!-- N6: Gateway Loopback Admin UI -->
+        <rect x="372" y="356" width="216" height="64" rx="6" fill="#f4f6f9"/>
+        <rect x="372" y="356" width="216" height="64" rx="6" fill="rgba(15,23,42,0.03)" stroke="rgba(15,23,42,0.28)" stroke-width="1"/>
+        <rect x="380" y="364" width="24" height="12" rx="2" fill="none" stroke="rgba(15,23,42,0.25)" stroke-width="0.8"/>
+        <text x="392" y="373" fill="#475569" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">UI</text>
+        <text x="480" y="392" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Gateway Admin UI &amp; Audit</text>
+        <text x="480" y="408" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">127.0.0.1:8787 · JSONL Hash Chain</text>
+
+        <!-- N7: SQL Server Target (#ffffff backend) -->
+        <rect x="696" y="236" width="216" height="72" rx="6" fill="#f4f6f9"/>
+        <rect x="696" y="236" width="216" height="72" rx="6" fill="#ffffff" stroke="#0f172a" stroke-width="1"/>
+        <rect x="704" y="244" width="28" height="12" rx="2" fill="none" stroke="rgba(15,23,42,0.35)" stroke-width="0.8"/>
+        <text x="718" y="253" fill="#0f172a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SQL</text>
+        <text x="904" y="256" fill="rgba(15,23,42,0.06)" font-size="20" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="end">03</text>
+        <text x="804" y="274" fill="#0f172a" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">SQL Server Target</text>
+        <text x="804" y="290" fill="#334155" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">sql-prod-01:1433 · Encrypt=True</text>
+
+        <!-- N8: Blocked P2 / Legacy (optional/dashed stopped) -->
+        <rect x="696" y="356" width="216" height="64" rx="6" fill="#f4f6f9"/>
+        <rect x="696" y="356" width="216" height="64" rx="6" fill="rgba(15,23,42,0.02)" stroke="rgba(15,23,42,0.28)" stroke-width="1" stroke-dasharray="4,3"/>
+        <rect x="704" y="364" width="32" height="12" rx="2" fill="none" stroke="rgba(15,23,42,0.28)" stroke-width="0.8"/>
+        <text x="720" y="373" fill="#475569" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DENY</text>
+        <text x="804" y="392" fill="#475569" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Blocked P2 &amp; Fallbacks</text>
+        <text x="804" y="408" fill="#475569" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">3389 · Failover · AG Redirect</text>
+
+        <!-- EDITORIAL CALLOUT (max 1, placed in open upper space inside Zone 3) -->
+        <text x="920" y="148" fill="#0f172a" font-size="14" font-style="italic"
+              font-family="'Instrument Serif', serif" text-anchor="end">verified end-to-end TLS;</text>
+        <text x="920" y="164" fill="#0f172a" font-size="14" font-style="italic"
+              font-family="'Instrument Serif', serif" text-anchor="end">tunnel never sees SQL logins</text>
+        <path d="M 852,172 Q 824,196 804,232" fill="none" stroke="rgba(15,23,42,0.40)" stroke-width="1" stroke-dasharray="4,3"/>
+        <circle cx="804" cy="232" r="2.2" fill="#0f172a"/>
+
+        <!-- LEGEND STRIP -->
+        <line x1="24" y1="484" x2="936" y2="484" stroke="rgba(15,23,42,0.12)" stroke-width="0.8"/>
+        <text x="24" y="504" fill="#334155" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+
+        <rect x="24" y="520" width="16" height="12" rx="2" fill="rgba(11,87,208,0.08)" stroke="#0b57d0" stroke-width="1"/>
+        <text x="48" y="529" fill="#334155" font-size="9" font-family="'Geist', sans-serif">Focal gateway proxy</text>
+
+        <rect x="184" y="520" width="16" height="12" rx="2" fill="#ffffff" stroke="#0f172a" stroke-width="1"/>
+        <text x="208" y="529" fill="#334155" font-size="9" font-family="'Geist', sans-serif">Tunnel endpoint / SQL host</text>
+
+        <rect x="372" y="520" width="16" height="12" rx="2" fill="rgba(15,23,42,0.02)" stroke="rgba(15,23,42,0.28)" stroke-width="1" stroke-dasharray="4,3"/>
+        <text x="396" y="529" fill="#334155" font-size="9" font-family="'Geist', sans-serif">Blocked (P2 not authorized)</text>
+
+        <line x1="564" y1="526" x2="592" y2="526" stroke="#0b57d0" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <text x="600" y="529" fill="#334155" font-size="9" font-family="'Geist', sans-serif">mTLS 1.3 tunnel</text>
+
+        <line x1="704" y1="526" x2="732" y2="526" stroke="#1e7e34" stroke-width="1.4" marker-end="url(#arrow-link)"/>
+        <text x="740" y="529" fill="#334155" font-size="9" font-family="'Geist', sans-serif">Approved SQL egress</text>
+
+        <line x1="24" y1="554" x2="52" y2="554" stroke="#475569" stroke-width="1" stroke-dasharray="4,3"/>
+        <line x1="52" y1="548" x2="52" y2="560" stroke="#0f172a" stroke-width="2"/>
+        <text x="60" y="557" fill="#334155" font-size="9" font-family="'Geist', sans-serif">Hard policy stop (no automatic fallback or credential capture)</text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>

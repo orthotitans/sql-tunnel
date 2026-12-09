@@ -1,7 +1,10 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { ApiProblemError, type SqlTunnelApiClient } from '../../api/client';
 import type { Config, ImportPreview, Problem } from '../../api/generated';
-import { computeConfigDiff } from './configMetadata';
+import { formatBytes, triggerBlobDownload } from '../../shared/formatters';
+import { computeConfigDiff, hasProtectedRouteChanges } from './configMetadata';
+
+export const MAX_PROFILE_IMPORT_BYTES = 1024 * 1024; // 1 MiB
 
 export interface ProfileImportExportTabProps {
   apiClient: SqlTunnelApiClient;
@@ -35,6 +38,11 @@ export function ProfileImportExportTab({
   const [exportError, setExportError] = useState<Problem | string | null>(null);
 
   const [importText, setImportText] = useState<string>('');
+  const [selectedFileMeta, setSelectedFileMeta] = useState<{ name: string; size: number } | null>(
+    null,
+  );
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [isDragActive, setIsDragActive] = useState<boolean>(false);
   const [parseError, setParseError] = useState<string | null>(null);
   const [previewing, setPreviewing] = useState<boolean>(false);
   const [previewResult, setPreviewResult] = useState<ImportPreview | null>(null);
@@ -43,6 +51,7 @@ export function ProfileImportExportTab({
   const [confirmProduction, setConfirmProduction] = useState<boolean>(false);
   const [applying, setApplying] = useState<boolean>(false);
   const [applyNotice, setApplyNotice] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleExport = async () => {
     setExporting(true);
@@ -52,20 +61,8 @@ export function ProfileImportExportTab({
       const formatted = JSON.stringify(exported, null, 2);
       setExportedJson(formatted);
 
-      if (typeof URL.createObjectURL === 'function') {
-        const blob = new Blob([formatted], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = `sqltunnel-${exported.role}-profile-export.json`;
-        link.style.display = 'none';
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        if (typeof URL.revokeObjectURL === 'function') {
-          URL.revokeObjectURL(url);
-        }
-      }
+      const blob = new Blob([formatted], { type: 'application/json' });
+      triggerBlobDownload(blob, `sqltunnel-${exported.role}-profile-export.json`);
     } catch (err) {
       if (err instanceof ApiProblemError) {
         setExportError(err.problem);
@@ -77,16 +74,36 @@ export function ProfileImportExportTab({
     }
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const processImportFile = async (file: File) => {
+    if (file.size > MAX_PROFILE_IMPORT_BYTES) {
+      setSelectedFileMeta(null);
+      setFileError(
+        `File "${file.name}" (${formatBytes(file.size)}) exceeds the ${formatBytes(MAX_PROFILE_IMPORT_BYTES)} (1 MiB) maximum file size limit.`,
+      );
+      setParseError(null);
+      setPreviewResult(null);
+      setPreviewError(null);
+      setConfirmedImport(false);
+      setApplyNotice(null);
+      return;
+    }
+
     const text = await file.text();
+    setSelectedFileMeta({ name: file.name, size: file.size });
+    setFileError(null);
     setImportText(text);
     setParseError(null);
     setPreviewResult(null);
     setPreviewError(null);
     setConfirmedImport(false);
     setApplyNotice(null);
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await processImportFile(file);
+    e.target.value = '';
   };
 
   const handlePreviewImport = async () => {
@@ -170,6 +187,9 @@ export function ProfileImportExportTab({
       previewResult.candidate &&
       (savedConfig?.features.productionProtection ||
         previewResult.candidate.features.productionProtection ||
+        hasProtectedRouteChanges(savedConfig, previewResult.candidate) ||
+        (savedConfig?.role === 'gateway' &&
+          savedConfig.routes.some((r) => r.protected || r.environment === 'prod')) ||
         (previewResult.candidate.role === 'gateway' &&
           previewResult.candidate.routes.some((r) => r.protected || r.environment === 'prod')) ||
         (previewResult.candidate.role === 'client' &&
@@ -224,12 +244,60 @@ export function ProfileImportExportTab({
           <label htmlFor="profile-import-file" className="settings-label">
             Upload Profile JSON File
           </label>
-          <input
-            id="profile-import-file"
-            type="file"
-            accept=".json,application/json"
-            onChange={(e) => void handleFileUpload(e)}
-          />
+          <div
+            className={`settings-dropzone ${isDragActive ? 'settings-dropzone-active' : ''}`}
+            onDragEnter={(e) => {
+              e.preventDefault();
+              setIsDragActive(true);
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragActive(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              setIsDragActive(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDragActive(false);
+              const droppedFile = e.dataTransfer.files?.[0];
+              if (droppedFile) {
+                void processImportFile(droppedFile);
+              }
+            }}
+          >
+            <input
+              ref={fileInputRef}
+              id="profile-import-file"
+              type="file"
+              accept=".json,application/json"
+              className="settings-file-input"
+              tabIndex={-1}
+              onChange={(e) => void handleFileUpload(e)}
+            />
+            <button
+              type="button"
+              className="settings-btn"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              Choose JSON File
+            </button>
+            <span className="settings-hint">
+              {selectedFileMeta
+                ? `Loaded: ${selectedFileMeta.name} (${formatBytes(selectedFileMeta.size)})`
+                : `Select or drop a .json profile (max ${formatBytes(MAX_PROFILE_IMPORT_BYTES)}).`}
+            </span>
+          </div>
+          {fileError && (
+            <div
+              className="settings-banner settings-banner-error"
+              role="alert"
+              data-testid="profile-import-file-error"
+            >
+              {fileError}
+            </div>
+          )}
         </div>
 
         <div className="settings-field">

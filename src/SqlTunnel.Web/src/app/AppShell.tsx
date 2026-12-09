@@ -89,9 +89,11 @@ function AppShellInner({
   const navRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const pollingEnabled = statusOverride === undefined;
+  const statusFetcher = useCallback((signal: AbortSignal) => client.getStatus(signal), [client]);
   const poll = useAdaptivePolling<Status>({
-    fetcher: (signal) => client.getStatus(signal),
+    fetcher: statusFetcher,
     enabled: pollingEnabled,
+    pauseWhenHidden: true,
   });
 
   const effectiveStatus = statusOverride !== undefined ? statusOverride : poll.data;

@@ -11,9 +11,9 @@ using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Core.Policy;
 using SqlTunnel.Core.Protocol;
+using SqlTunnel.Core.Security;
 using SqlTunnel.Core.Sessions;
 using SqlTunnel.TestFixtures;
-using SqlTunnel.Transport.Protocol;
 using SqlTunnel.Transport.Relay;
 using SqlTunnel.Transport.Tls;
 using Xunit;
@@ -34,7 +34,7 @@ public sealed class TlsTransportTests
         var serverOptions = CreateServerOptions(pki, pki.GatewayServerCert);
         var clientOptions = CreateClientOptions(pki, pki.ClientAuthCert);
 
-        ListenerConfig listenerConfig = CreateListenerConfig(pki.GatewayServerFingerprintSha256);
+        ListenerConfig listenerConfig = CreateListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256);
         await using var listener = new TlsTransportListener("tls-main", listenerConfig, DefaultLimits, serverOptions);
 
         var serverTcs = new TaskCompletionSource<TlsAuthenticatedDuplex>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -45,9 +45,13 @@ public sealed class TlsTransportTests
             var tlsDuplex = Assert.IsType<TlsAuthenticatedDuplex>(duplex);
             serverTcs.TrySetResult(tlsDuplex);
 
-            Stg1Request req = await Stg1Codec.ReadRequestAsync(tlsDuplex.Stream, TimeSpan.FromSeconds(2), ct);
-            Assert.Equal("sql-a", req.RouteId);
-            await Stg1Codec.WriteResponseAsync(tlsDuplex.Stream, Stg1Response.Ack, ct);
+            Stg1ReadResult req = await Stg1WireCodec.ReadRequestAsync(tlsDuplex.Stream, ct);
+            Assert.Equal(Stg1ReadOutcome.Success, req.Outcome);
+            Assert.Equal("sql-a", req.Request!.RouteId);
+            byte[] ack = new byte[Stg1Constants.ResponseLength];
+            Stg1WireCodec.EncodeResponse((byte)Stg1Status.Ok, (byte)Stg1Reason.Ok, ack);
+            await tlsDuplex.Stream.WriteAsync(ack, ct);
+            await tlsDuplex.Stream.FlushAsync(ct);
 
             // Read until client calls CompleteWritesAsync (half-close EOF)
             byte[] buf = new byte[64];
@@ -92,9 +96,11 @@ public sealed class TlsTransportTests
         Assert.Equal(IPAddress.Loopback, clientDuplex.RemoteAddress);
         Assert.Equal(listener.BoundEndpoint.Port, clientDuplex.RemotePort);
 
-        await Stg1Codec.WriteRequestAsync(clientDuplex.Stream, new Stg1Request("sql-a", Stg1GoldenVectors.SampleCorrelationId));
-        Stg1Response resp = await Stg1Codec.ReadResponseAsync(clientDuplex.Stream);
-        Assert.True(resp.IsAck);
+        await clientDuplex.Stream.WriteAsync(Stg1WireCodec.EncodeRequest("sql-a", Stg1GoldenVectors.SampleCorrelationId));
+        await clientDuplex.Stream.FlushAsync();
+        (bool respOk, byte respStatus, byte respReason) = await Stg1WireCodec.ReadResponseAsync(clientDuplex.Stream, CancellationToken.None);
+        Assert.True(respOk);
+        Assert.True(Stg1Constants.IsAck(respStatus, respReason));
 
         await clientDuplex.Stream.WriteAsync("PING-SQL"u8.ToArray());
         await clientDuplex.Stream.FlushAsync();
@@ -130,7 +136,7 @@ public sealed class TlsTransportTests
         var serverOptions = CreateServerOptions(pki, pki.GatewayServerCert);
         await using var listener = new TlsTransportListener(
             "tls-missing-cert",
-            CreateListenerConfig(pki.GatewayServerFingerprintSha256),
+            CreateListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256),
             DefaultLimits,
             serverOptions);
 
@@ -174,7 +180,7 @@ public sealed class TlsTransportTests
         var serverOptions = CreateServerOptions(pki, pki.GatewayServerCert);
         await using var listener = new TlsTransportListener(
             "tls-bad-certs",
-            CreateListenerConfig(pki.GatewayServerFingerprintSha256),
+            CreateListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256),
             DefaultLimits,
             serverOptions);
 
@@ -224,7 +230,7 @@ public sealed class TlsTransportTests
         var serverOptions = CreateServerOptions(pki, pki.GatewayServerCert);
         await using var listener = new TlsTransportListener(
             "tls-alpn",
-            CreateListenerConfig(pki.GatewayServerFingerprintSha256),
+            CreateListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256),
             DefaultLimits,
             serverOptions);
 
@@ -268,13 +274,14 @@ public sealed class TlsTransportTests
         int validatorCalls = 0;
         var rejectedIps = new List<IPAddress>();
 
+        PeerCertificateValidationCallback baseValidator = TransportTestCertValidator.CreateCallback(pki);
         var serverOptions = new TlsTransportServerOptions
         {
             CertificateResolver = _ => pki.GatewayServerCert,
             PeerCertificateValidator = (cert, chain, errors, ctx) =>
             {
                 Interlocked.Increment(ref validatorCalls);
-                return StrictCertificateValidator.Validate(cert, ctx, [pki.RootCa], c => !pki.IsRevokedInTestCrl(c));
+                return baseValidator(cert, chain, errors, ctx);
             },
             OnPreTlsRejected = ip => rejectedIps.Add(ip)
         };
@@ -307,13 +314,13 @@ public sealed class TlsTransportTests
         var serverOptions = new TlsTransportServerOptions
         {
             CertificateResolver = _ => pki.GatewayServerCert,
-            PeerCertificateValidator = StrictCertificateValidator.Create([pki.RootCa]),
+            PeerCertificateValidator = TransportTestCertValidator.CreateCallback(pki),
             HandshakeTimeout = TimeSpan.FromMilliseconds(150)
         };
 
         await using var listener = new TlsTransportListener(
             "tls-timeout",
-            CreateListenerConfig(pki.GatewayServerFingerprintSha256),
+            CreateListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256),
             DefaultLimits,
             serverOptions);
 
@@ -336,39 +343,27 @@ public sealed class TlsTransportTests
     }
 
     [Fact]
-    public void StrictCertificateValidator_ValidatesGatewayAndClientCerts()
+    public void TunnelCertificateValidator_ValidatesGatewayAndClientCerts()
     {
         using var pki = new FakePkiFixture();
         TrustConfig trust = CreateTrust(pki);
-
-        var serverCtx = new PeerCertificateValidationContext(
-            IsServerSide: false,
-            ExpectedServerName: "gateway.internal.example",
-            Trust: trust,
-            RemoteAddress: IPAddress.Loopback,
-            RemotePort: 7443,
-            Transport: TransportKind.TcpTls);
+        TunnelCertificateValidator validator = pki.CreateCertificateValidator();
 
         Assert.True(pki.GatewayServerCert.MatchesHostname("gateway.internal.example", allowWildcards: false, allowCommonName: false));
-        Assert.True(StrictCertificateValidator.Validate(
-            pki.GatewayServerCert,
-            serverCtx,
-            [pki.RootCa],
-            c => !pki.IsRevokedInTestCrl(c)));
-
-        var clientCtx = new PeerCertificateValidationContext(
-            IsServerSide: true,
-            ExpectedServerName: null,
+        CertificateValidationResult serverResult = validator.Validate(new CertificateValidationRequest(
+            Certificate: pki.GatewayServerCert,
+            Role: CertificateValidationRole.Server,
             Trust: trust,
-            RemoteAddress: IPAddress.Loopback,
-            RemotePort: 50000,
-            Transport: TransportKind.TcpTls);
+            ExpectedServerName: "gateway.internal.example",
+            TrustedRootCertificatesOverride: [pki.RootCa]));
+        Assert.True(serverResult.IsValid, serverResult.FailureReason);
 
-        Assert.True(StrictCertificateValidator.Validate(
-            pki.ClientAuthCert,
-            clientCtx,
-            [pki.RootCa],
-            c => !pki.IsRevokedInTestCrl(c)));
+        CertificateValidationResult clientResult = validator.Validate(new CertificateValidationRequest(
+            Certificate: pki.ClientAuthCert,
+            Role: CertificateValidationRole.Client,
+            Trust: trust,
+            TrustedRootCertificatesOverride: [pki.RootCa]));
+        Assert.True(clientResult.IsValid, clientResult.FailureReason);
     }
 
     [Fact]
@@ -381,7 +376,7 @@ public sealed class TlsTransportTests
 
         await using var listener = new TlsTransportListener(
             "tls-sni",
-            CreateListenerConfig(pki.GatewayServerFingerprintSha256),
+            CreateListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256),
             DefaultLimits,
             serverOptions);
         await listener.StartAsync((_, _) => Task.CompletedTask, CancellationToken.None);
@@ -427,7 +422,7 @@ public sealed class TlsTransportTests
 
         await using var first = new TlsTransportListener(
             "first",
-            CreateListenerConfig(pki.GatewayServerFingerprintSha256),
+            CreateListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256),
             DefaultLimits,
             serverOptions);
         await first.StartAsync((_, _) => Task.CompletedTask, CancellationToken.None);
@@ -435,7 +430,7 @@ public sealed class TlsTransportTests
         int occupiedPort = first.BoundEndpoint!.Port;
         await using var second = new TlsTransportListener(
             "second",
-            CreateListenerConfig(pki.GatewayServerFingerprintSha256, port: occupiedPort),
+            CreateListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256, port: occupiedPort),
             DefaultLimits,
             serverOptions);
 
@@ -457,6 +452,7 @@ public sealed class TlsTransportTests
 
         int validatorCalls = 0;
         var pendingRejected = new List<IPAddress>();
+        PeerCertificateValidationCallback baseValidator = TransportTestCertValidator.CreateCallback(pki);
 
         var serverOptions = new TlsTransportServerOptions
         {
@@ -464,7 +460,7 @@ public sealed class TlsTransportTests
             PeerCertificateValidator = (cert, chain, errors, ctx) =>
             {
                 Interlocked.Increment(ref validatorCalls);
-                return StrictCertificateValidator.Validate(cert, ctx, [pki.RootCa], c => !pki.IsRevokedInTestCrl(c));
+                return baseValidator(cert, chain, errors, ctx);
             },
             HandshakeTimeout = TimeSpan.FromSeconds(5),
             TryAdmitPendingConnection = ip => sessionRegistry.TryReservePending(ip, out IDisposable? lease) ? lease : null,
@@ -473,7 +469,7 @@ public sealed class TlsTransportTests
 
         await using var listener = new TlsTransportListener(
             "tls-pending",
-            CreateListenerConfig(pki.GatewayServerFingerprintSha256),
+            CreateListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256),
             DefaultLimits,
             serverOptions);
 
@@ -547,7 +543,7 @@ public sealed class TlsTransportTests
         var serverOptions = new TlsTransportServerOptions
         {
             CertificateResolver = _ => pki.GatewayServerCert,
-            PeerCertificateValidator = StrictCertificateValidator.Create([pki.RootCa]),
+            PeerCertificateValidator = TransportTestCertValidator.CreateCallback(pki),
             TryAdmitPendingConnection = _ =>
             {
                 enteredAdmission.Set();
@@ -558,7 +554,7 @@ public sealed class TlsTransportTests
 
         var listener = new TlsTransportListener(
             "tls-double-drain",
-            CreateListenerConfig(pki.GatewayServerFingerprintSha256),
+            CreateListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256),
             limits,
             serverOptions);
 
@@ -616,6 +612,72 @@ public sealed class TlsTransportTests
     }
 
     [Fact]
+    public async Task TlsAuthenticatedDuplex_ConcurrentAbortDisposeAndActiveRelay_CompletesWithoutDoubleDisposeOrRace()
+    {
+        using var pki = new FakePkiFixture();
+
+        for (int iteration = 0; iteration < 30; iteration++)
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+            using var clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            Task connectTask = clientSocket.ConnectAsync(IPAddress.Loopback, port);
+            using Socket serverSocket = await listener.AcceptSocketAsync();
+            await connectTask;
+
+            var trackingStream = new DisposalTrackingNetworkStream(serverSocket);
+            int pendingDisposed = 0;
+            var certCopy = new X509Certificate2(pki.ClientAuthCert);
+
+            var duplex = new TlsAuthenticatedDuplex(
+                Guid.NewGuid(),
+                serverSocket,
+                trackingStream,
+                certCopy,
+                "id-stress",
+                IPAddress.Loopback,
+                port,
+                TransportKind.TcpTls,
+                SslProtocols.Tls13,
+                Stg1Constants.DirectTlsAlpn,
+                pendingLease: new CallbackDisposable(() => Interlocked.Increment(ref pendingDisposed)));
+
+            using var peerSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            using var peerListener = new TcpListener(IPAddress.Loopback, 0);
+            peerListener.Start();
+            Task peerConnect = peerSocket.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)peerListener.LocalEndpoint).Port);
+            using Socket targetSocket = await peerListener.AcceptSocketAsync();
+            await peerConnect;
+
+            var relay = new BoundedDuplexRelay();
+            Task<RelayResult> relayTask = relay.RelayAsync(duplex, targetSocket, cancellationToken: CancellationToken.None);
+
+            // Send active traffic while racing Abort, CompleteWritesAsync, and DisposeAsync across threads.
+            await clientSocket.SendAsync("PING"u8.ToArray());
+
+            using var startGate = new ManualResetEventSlim(false);
+            Task[] racers =
+            [
+                Task.Run(() => { startGate.Wait(); duplex.Abort(); }),
+                Task.Run(() => { startGate.Wait(); duplex.Abort(); }),
+                Task.Run(async () => { startGate.Wait(); await duplex.CompleteWritesAsync(CancellationToken.None); }),
+                Task.Run(async () => { startGate.Wait(); await duplex.DisposeAsync(); }),
+                Task.Run(async () => { startGate.Wait(); await duplex.DisposeAsync(); })
+            ];
+
+            startGate.Set();
+            await Task.WhenAll(racers).WaitAsync(TimeSpan.FromSeconds(5));
+            await relayTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(1, trackingStream.DisposeCount);
+            Assert.Equal(1, pendingDisposed);
+            Assert.Throws<System.Security.Cryptography.CryptographicException>(() => _ = certCopy.Thumbprint);
+        }
+    }
+
+    [Fact]
     public async Task GatewayForwardingEngine_IncludesTlsHandshakeElapsedInGatewaySetupBudget()
     {
         using var pki = new FakePkiFixture();
@@ -634,7 +696,7 @@ public sealed class TlsTransportTests
             Limits = new LimitsConfig(GatewaySetupSeconds: 18, RequestSeconds: 10),
             Logging = new LoggingConfig(),
             Features = FeaturesConfig.DefaultP0,
-            Listener = CreateListenerConfig(pki.GatewayServerFingerprintSha256),
+            Listener = CreateListenerConfig(pki.GatewayServerFingerprintSha256, pki.RootCaFingerprintSha256),
             Routes = [new RouteConfig("sql-a", "SQL A", RouteEnvironment.Test, "127.0.0.1", 1433, ["127.0.0.1/32"], true, false)],
             Identities = [new IdentityConfig("id-1", true, [pki.ClientAuthFingerprintSha256], ["sql-a"])],
             ProbeIntervalSeconds = 60
@@ -672,6 +734,22 @@ public sealed class TlsTransportTests
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1), $"Expected immediate setup deadline expiry, took {sw.Elapsed}.");
     }
 
+    private sealed class DisposalTrackingNetworkStream(Socket socket) : NetworkStream(socket, ownsSocket: false)
+    {
+        private int _disposeCount;
+        public int DisposeCount => Volatile.Read(ref _disposeCount);
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Interlocked.Increment(ref _disposeCount);
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
     private sealed class NeverCompletingReadStream : Stream
     {
         public override bool CanRead => true;
@@ -702,32 +780,16 @@ public sealed class TlsTransportTests
         new([pki.RootCaFingerprintSha256], RevocationModeSetting.Online);
 
     private static RemoteCertificateValidationCallback ValidateTestServerCert(FakePkiFixture pki) =>
-        (_, cert, _, _) =>
-        {
-            if (cert is null)
-            {
-                return false;
-            }
+        TransportTestCertValidator.CreateRemoteCertificateCallback(pki);
 
-            using var x509 = new X509Certificate2(cert);
-            var ctx = new PeerCertificateValidationContext(
-                IsServerSide: false,
-                ExpectedServerName: "gateway.internal.example",
-                Trust: CreateTrust(pki),
-                RemoteAddress: IPAddress.Loopback,
-                RemotePort: 0,
-                Transport: TransportKind.TcpTls);
-            return StrictCertificateValidator.Validate(x509, ctx, [pki.RootCa], c => !pki.IsRevokedInTestCrl(c));
-        };
-
-    private static ListenerConfig CreateListenerConfig(string certFingerprint, int port = 0) =>
+    private static ListenerConfig CreateListenerConfig(string certFingerprint, string rootFingerprint, int port = 0) =>
         new(
             BindAddress: "127.0.0.1",
             Port: port,
             Transport: TransportKind.TcpTls,
             AllowedSourceCidrs: ["127.0.0.1/32"],
             Certificate: new CertificateRef(CertificateStoreLocation.CurrentUser, certFingerprint),
-            Trust: new TrustConfig([], RevocationModeSetting.Online));
+            Trust: new TrustConfig([rootFingerprint], RevocationModeSetting.Online));
 
     private static ProfileConfig CreateProfileConfig(int port, string certFingerprint, TrustConfig trust) =>
         new(
@@ -744,17 +806,95 @@ public sealed class TlsTransportTests
         new()
         {
             CertificateResolver = _ => serverCert,
-            PeerCertificateValidator = StrictCertificateValidator.Create(
-                [pki.RootCa],
-                cert => !pki.IsRevokedInTestCrl(cert))
+            PeerCertificateValidator = TransportTestCertValidator.CreateCallback(pki)
         };
 
     private static TlsTransportClientOptions CreateClientOptions(FakePkiFixture pki, X509Certificate2 clientCert) =>
         new()
         {
             CertificateResolver = _ => clientCert,
-            PeerCertificateValidator = StrictCertificateValidator.Create(
-                [pki.RootCa],
-                cert => !pki.IsRevokedInTestCrl(cert))
+            PeerCertificateValidator = TransportTestCertValidator.CreateCallback(pki)
         };
+}
+
+internal static class TransportTestCertValidator
+{
+    public static PeerCertificateValidationCallback CreateCallback(
+        FakePkiFixture pki,
+        IReadOnlyList<byte[]>? additionalCrls = null)
+    {
+        TunnelCertificateValidator validator = pki.CreateCertificateValidator(additionalCrls: additionalCrls);
+        return (cert, chain, _, ctx) =>
+        {
+            IReadOnlyList<X509Certificate2>? intermediates = ExtractIntermediates(cert, chain);
+            CertificateValidationResult result = validator.Validate(new CertificateValidationRequest(
+                Certificate: cert,
+                Role: ctx.IsServerSide ? CertificateValidationRole.Client : CertificateValidationRole.Server,
+                Trust: ctx.Trust,
+                ExpectedServerName: ctx.ExpectedServerName,
+                IntermediateCertificates: intermediates,
+                TrustedRootCertificatesOverride: [pki.RootCa]));
+            return result.IsValid;
+        };
+    }
+
+    public static RemoteCertificateValidationCallback CreateRemoteCertificateCallback(
+        FakePkiFixture pki,
+        TransportKind transport = TransportKind.TcpTls,
+        IReadOnlyList<byte[]>? additionalCrls = null,
+        bool isServerSide = false)
+    {
+        PeerCertificateValidationCallback callback = CreateCallback(pki, additionalCrls);
+        return (_, cert, chain, errors) =>
+        {
+            if (cert is null)
+            {
+                return false;
+            }
+
+            using var x509 = new X509Certificate2(cert);
+            var ctx = new PeerCertificateValidationContext(
+                IsServerSide: isServerSide,
+                ExpectedServerName: isServerSide ? null : "gateway.internal.example",
+                Trust: new TrustConfig([pki.RootCaFingerprintSha256], RevocationModeSetting.Online),
+                RemoteAddress: IPAddress.Loopback,
+                RemotePort: 0,
+                Transport: transport);
+            return callback(x509, chain, errors, ctx);
+        };
+    }
+
+    private static List<X509Certificate2>? ExtractIntermediates(X509Certificate2? leafCertificate, X509Chain? chain)
+    {
+        if (leafCertificate is null || chain is null)
+        {
+            return null;
+        }
+
+        string leafFingerprint = TunnelCertificateValidator.GetNormalizedSha256Fingerprint(leafCertificate);
+        var seen = new HashSet<string>(StringComparer.Ordinal) { leafFingerprint };
+        List<X509Certificate2>? intermediates = null;
+
+        void TryAdd(X509Certificate2 candidate)
+        {
+            string fp = TunnelCertificateValidator.GetNormalizedSha256Fingerprint(candidate);
+            if (seen.Add(fp))
+            {
+                intermediates ??= [];
+                intermediates.Add(candidate);
+            }
+        }
+
+        foreach (X509Certificate2 extra in chain.ChainPolicy.ExtraStore)
+        {
+            TryAdd(extra);
+        }
+
+        for (int i = 0; i < chain.ChainElements.Count; i++)
+        {
+            TryAdd(chain.ChainElements[i].Certificate);
+        }
+
+        return intermediates;
+    }
 }

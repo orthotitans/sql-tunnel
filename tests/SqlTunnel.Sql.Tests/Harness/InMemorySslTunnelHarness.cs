@@ -13,6 +13,7 @@ using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Observability;
 using SqlTunnel.Core.Policy;
 using SqlTunnel.Core.Protocol;
+using SqlTunnel.Core.Security;
 using SqlTunnel.Core.Sessions;
 using SqlTunnel.TestFixtures;
 using SqlTunnel.Transport.Relay;
@@ -270,13 +271,8 @@ internal sealed class SqlTunnelLoopbackHarness : IAsyncDisposable
         Interlocked.Increment(ref _tunnelConnectionsOpened);
         (ConnectedDuplexStream clientPipe, ConnectedDuplexStream serverPipe) = ConnectedDuplexStream.CreatePair();
 
-        PeerCertificateValidationCallback serverValidator = StrictCertificateValidator.Create(
-            [_pki.RootCa],
-            cert => !_pki.IsRevokedInTestCrl(cert));
-
-        PeerCertificateValidationCallback clientValidator = StrictCertificateValidator.Create(
-            [_pki.RootCa],
-            cert => !_pki.IsRevokedInTestCrl(cert));
+        var tunnelValidator = new TunnelCertificateValidator(
+            revocationChecker: new FakePkiRevocationChecker(_pki));
 
         var remoteEndpoint = new IPEndPoint(IPAddress.Loopback, profile.Port);
         var alpn = new SslApplicationProtocol(Stg1Constants.DirectTlsAlpn);
@@ -284,13 +280,17 @@ internal sealed class SqlTunnelLoopbackHarness : IAsyncDisposable
         var serverSsl = new SslStream(
             serverPipe,
             leaveInnerStreamOpen: false,
-            (_, cert, chain, errors) =>
+            (_, cert, chain, _) =>
             {
                 X509Certificate2? typed = cert as X509Certificate2 ?? (cert is not null ? new X509Certificate2(cert) : null);
                 try
                 {
-                    var ctx = new PeerCertificateValidationContext(true, null, trust, remoteEndpoint.Address, remoteEndpoint.Port, TransportKind.TcpTls);
-                    return serverValidator(typed, chain, errors, ctx);
+                    var req = new CertificateValidationRequest(
+                        typed,
+                        CertificateValidationRole.Client,
+                        trust,
+                        TrustedRootCertificatesOverride: [_pki.RootCa]);
+                    return tunnelValidator.Validate(req).IsValid;
                 }
                 finally
                 {
@@ -304,13 +304,18 @@ internal sealed class SqlTunnelLoopbackHarness : IAsyncDisposable
         var clientSsl = new SslStream(
             clientPipe,
             leaveInnerStreamOpen: false,
-            (_, cert, chain, errors) =>
+            (_, cert, chain, _) =>
             {
                 X509Certificate2? typed = cert as X509Certificate2 ?? (cert is not null ? new X509Certificate2(cert) : null);
                 try
                 {
-                    var ctx = new PeerCertificateValidationContext(false, profile.ExpectedServerName, trust, remoteEndpoint.Address, remoteEndpoint.Port, TransportKind.TcpTls);
-                    return clientValidator(typed, chain, errors, ctx);
+                    var req = new CertificateValidationRequest(
+                        typed,
+                        CertificateValidationRole.Server,
+                        trust,
+                        ExpectedServerName: profile.ExpectedServerName,
+                        TrustedRootCertificatesOverride: [_pki.RootCa]);
+                    return tunnelValidator.Validate(req).IsValid;
                 }
                 finally
                 {
@@ -328,7 +333,7 @@ internal sealed class SqlTunnelLoopbackHarness : IAsyncDisposable
             ServerCertificateContext = SslStreamCertificateContext.Create(_pki.GatewayServerCert, null, offline: true),
             ClientCertificateRequired = true,
             EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-            CertificateRevocationCheckMode = X509RevocationMode.NoCheck, // Custom CRL check executed in StrictCertificateValidator
+            CertificateRevocationCheckMode = X509RevocationMode.NoCheck, // Custom CRL check executed in TunnelCertificateValidator
             ApplicationProtocols = [alpn]
         };
 
@@ -337,7 +342,7 @@ internal sealed class SqlTunnelLoopbackHarness : IAsyncDisposable
             TargetHost = profile.ExpectedServerName,
             ClientCertificates = [selectedClientCert],
             EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-            CertificateRevocationCheckMode = X509RevocationMode.NoCheck, // Custom CRL check executed in StrictCertificateValidator
+            CertificateRevocationCheckMode = X509RevocationMode.NoCheck, // Custom CRL check executed in TunnelCertificateValidator
             ApplicationProtocols = [alpn],
             LocalCertificateSelectionCallback = (_, _, _, _, _) => selectedClientCert
         };
@@ -564,7 +569,7 @@ internal sealed class SqlTunnelLoopbackHarness : IAsyncDisposable
             _rawStream = rawStream;
             _peerCert = peerCert;
             PeerIdentityId = peerIdentityId;
-            PeerFingerprintSha256 = StrictCertificateValidator.GetSha256Fingerprint(peerCert);
+            PeerFingerprintSha256 = TunnelCertificateValidator.GetNormalizedSha256Fingerprint(peerCert);
             RemoteAddress = remoteEndPoint.Address;
             RemotePort = remoteEndPoint.Port;
             Transport = TransportKind.TcpTls;
@@ -739,6 +744,21 @@ internal sealed class SqlTunnelLoopbackHarness : IAsyncDisposable
             }
 
             await base.DisposeAsync();
+        }
+    }
+
+    private sealed class FakePkiRevocationChecker(FakePkiFixture pki) : ICertificateRevocationChecker
+    {
+        public RevocationCheckResult CheckRevocation(
+            X509Certificate2 leafCertificate,
+            IReadOnlyList<X509Certificate2> chainCertificates,
+            TrustConfig trustConfig)
+        {
+            _ = chainCertificates;
+            _ = trustConfig;
+            return pki.IsRevokedInTestCrl(leafCertificate)
+                ? new RevocationCheckResult(RevocationCheckOutcome.Revoked, "Certificate is revoked in fake PKI CRL.")
+                : new RevocationCheckResult(RevocationCheckOutcome.Good);
         }
     }
 }

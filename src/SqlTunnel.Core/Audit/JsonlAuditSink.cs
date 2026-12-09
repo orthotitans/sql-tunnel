@@ -1,5 +1,6 @@
 namespace SqlTunnel.Core.Audit;
 
+using System.Buffers;
 using System.Globalization;
 using System.IO.Compression;
 using System.Security;
@@ -97,10 +98,16 @@ public sealed class JsonlAuditSink : IAuditSink, IDisposable
 
         long effectiveMaxBytes = Math.Min(maxBytes, MaxExportBundleBytes);
 
+        List<string> auditFiles;
+        string? activeSnapshotPath;
+        long activeSnapshotLength;
+        DateTimeOffset generatedAtUtc;
+
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            // Record the export action itself before snapshotting so the export event is included and audited.
+            // Record the export action itself before snapshotting so the export event is included and audited,
+            // then immediately release _gate so concurrent WriteAsync calls are never blocked by multi-file ZIP I/O.
             var exportAudit = new AuditEvent(
                 EventId: Guid.NewGuid(),
                 CorrelationId: correlationId ?? Guid.NewGuid(),
@@ -113,74 +120,125 @@ public sealed class JsonlAuditSink : IAuditSink, IDisposable
 
             await WriteInternalAsync(exportAudit, cancellationToken).ConfigureAwait(false);
 
-            List<string> auditFiles = GetAuditFilesOrderedNewestFirst();
-            List<PreparedExportFile> candidates = [];
-            bool truncated = false;
-
-            foreach (string filePath in auditFiles)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                string[] lines = await File.ReadAllLinesAsync(filePath, Utf8NoBom, cancellationToken).ConfigureAwait(false);
-                List<string> filteredLines = FilterLinesByTimeRange(lines, fromUtc, toUtc, out int matchedEntries, out string? firstHash, out string? lastHash);
-                if (filteredLines.Count == 0)
-                {
-                    continue;
-                }
-
-                string fileName = Path.GetFileName(filePath);
-                byte[] contentBytes = Utf8NoBom.GetBytes(string.Join("\n", filteredLines) + "\n");
-                candidates.Add(new PreparedExportFile(
-                    fileName,
-                    contentBytes,
-                    filteredLines,
-                    matchedEntries,
-                    firstHash,
-                    lastHash));
-            }
-
-            // Include newest files first up to budget, then emit them in chronological order inside the ZIP.
-            List<PreparedExportFile> selected = [];
-            foreach (PreparedExportFile file in candidates)
-            {
-                List<PreparedExportFile> trial = [.. selected, file];
-                byte[] trialZip = BuildZipBundle(trial, truncated, _clock.UtcNow);
-                if (trialZip.Length <= effectiveMaxBytes)
-                {
-                    selected.Add(file);
-                }
-                else
-                {
-                    truncated = true;
-                    // Try trimming oldest lines from this file so the newest records still fit.
-                    PreparedExportFile? trimmed = TryFitFileSuffix(selected, file, effectiveMaxBytes, _clock.UtcNow);
-                    if (trimmed is not null)
-                    {
-                        selected.Add(trimmed);
-                    }
-
-                    break;
-                }
-            }
-
-            if (selected.Count < candidates.Count && !truncated)
-            {
-                truncated = true;
-            }
-
-            selected.Reverse();
-            byte[] finalZip = BuildZipBundle(selected, truncated, _clock.UtcNow);
-            if (finalZip.Length > effectiveMaxBytes)
-            {
-                throw new InvalidOperationException(
-                    $"Requested export byte budget ({effectiveMaxBytes} bytes) is too small for the audit manifest.");
-            }
-
-            return finalZip;
+            auditFiles = GetAuditFilesOrderedNewestFirst();
+            activeSnapshotPath = _activeFilePath;
+            activeSnapshotLength = activeSnapshotPath is not null && File.Exists(activeSnapshotPath)
+                ? new FileInfo(activeSnapshotPath).Length
+                : 0;
+            generatedAtUtc = _clock.UtcNow;
         }
         finally
         {
             _gate.Release();
         }
+
+        DateTimeOffset? normalizedFromUtc = fromUtc?.ToUniversalTime();
+        DateTimeOffset? normalizedToUtc = toUtc?.ToUniversalTime();
+        bool hasTimeFilter = normalizedFromUtc.HasValue || normalizedToUtc.HasValue;
+
+        List<ExportSliceSpec> candidates = [];
+        foreach (string filePath in auditFiles)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!TryGetReadableLength(filePath, activeSnapshotPath, activeSnapshotLength, out long endOffset) ||
+                endOffset <= 0)
+            {
+                continue;
+            }
+
+            if (hasTimeFilter)
+            {
+                bool hasMatches = await FileHasTimeFilterMatchesAsync(
+                    filePath,
+                    endOffset,
+                    normalizedFromUtc,
+                    normalizedToUtc,
+                    cancellationToken).ConfigureAwait(false);
+                if (!hasMatches)
+                {
+                    continue;
+                }
+            }
+
+            candidates.Add(new ExportSliceSpec(
+                filePath,
+                Path.GetFileName(filePath),
+                StartOffset: 0,
+                EndOffset: endOffset,
+                normalizedFromUtc,
+                normalizedToUtc));
+        }
+
+        // Select newest files first up to budget, streaming directly into bounded ZIP memory without loading whole files into RAM.
+        List<ExportSliceSpec> selected = [];
+        bool truncated = false;
+        byte[]? cachedFinalZip = null;
+
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ExportSliceSpec candidate = candidates[i];
+            List<ExportSliceSpec> trial = [.. selected, candidate];
+            bool trialTruncated = truncated || i < candidates.Count - 1;
+
+            byte[]? trialZip = await TryBuildZipBundleStreamingAsync(
+                trial,
+                trialTruncated,
+                effectiveMaxBytes,
+                generatedAtUtc,
+                cancellationToken).ConfigureAwait(false);
+
+            if (trialZip is not null)
+            {
+                selected.Add(candidate);
+                cachedFinalZip = trialZip;
+            }
+            else
+            {
+                truncated = true;
+                (ExportSliceSpec? trimmed, byte[]? trimmedZip) = await TryFitFileSuffixStreamingAsync(
+                    selected,
+                    candidate,
+                    effectiveMaxBytes,
+                    generatedAtUtc,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (trimmed is not null && trimmedZip is not null)
+                {
+                    selected.Add(trimmed);
+                    cachedFinalZip = trimmedZip;
+                }
+
+                break;
+            }
+        }
+
+        if (selected.Count < candidates.Count && !truncated)
+        {
+            truncated = true;
+            cachedFinalZip = null;
+        }
+
+        if (cachedFinalZip is not null && selected.Count <= 1)
+        {
+            return cachedFinalZip;
+        }
+
+        selected.Reverse();
+        byte[]? finalZip = await TryBuildZipBundleStreamingAsync(
+            selected,
+            truncated,
+            effectiveMaxBytes,
+            generatedAtUtc,
+            cancellationToken).ConfigureAwait(false);
+
+        if (finalZip is null)
+        {
+            throw new InvalidOperationException(
+                $"Requested export byte budget ({effectiveMaxBytes} bytes) is too small for the audit manifest.");
+        }
+
+        return finalZip;
     }
 
     public static AuditChainVerificationResult VerifyFileChain(string filePath)
@@ -527,141 +585,288 @@ public sealed class JsonlAuditSink : IAuditSink, IDisposable
             .ToList();
     }
 
-    private static List<string> FilterLinesByTimeRange(
-        string[] lines,
+    private static bool TryGetReadableLength(
+        string filePath,
+        string? activeSnapshotPath,
+        long activeSnapshotLength,
+        out long endOffset)
+    {
+        try
+        {
+            var info = new FileInfo(filePath);
+            if (!info.Exists)
+            {
+                endOffset = 0;
+                return false;
+            }
+
+            endOffset = activeSnapshotPath is not null &&
+                        string.Equals(filePath, activeSnapshotPath, StringComparison.OrdinalIgnoreCase)
+                ? Math.Min(info.Length, activeSnapshotLength)
+                : info.Length;
+            return endOffset > 0;
+        }
+        catch (IOException)
+        {
+            endOffset = 0;
+            return false;
+        }
+    }
+
+    private static FileStream OpenReadShared(string filePath) =>
+        new(
+            filePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 64 * 1024,
+            useAsync: true);
+
+    private static async Task<bool> FileHasTimeFilterMatchesAsync(
+        string filePath,
+        long endOffset,
         DateTimeOffset? fromUtc,
         DateTimeOffset? toUtc,
-        out int entryCount,
-        out string? firstHash,
-        out string? lastHash)
+        CancellationToken cancellationToken)
     {
-        List<string> result = [];
-        entryCount = 0;
-        firstHash = null;
-        lastHash = null;
-
-        foreach (string line in lines)
+        try
         {
-            if (string.IsNullOrWhiteSpace(line))
+            await using FileStream fs = OpenReadShared(filePath);
+            using var bounded = new BoundedReadStream(fs, endOffset);
+            using var reader = new StreamReader(bounded, Utf8NoBom, detectEncodingFromByteOrderMarks: false, bufferSize: 64 * 1024, leaveOpen: true);
+
+            while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
             {
-                continue;
-            }
-
-            AuditJournalEntry? entry;
-            try
-            {
-                entry = JsonSerializer.Deserialize<AuditJournalEntry>(line, TunnelJsonOptions.Default);
-            }
-            catch (JsonException)
-            {
-                continue;
-            }
-
-            if (entry is null)
-            {
-                continue;
-            }
-
-            DateTimeOffset ts = entry.TimestampUtc.ToUniversalTime();
-            if (fromUtc.HasValue && ts < fromUtc.Value.ToUniversalTime())
-            {
-                continue;
-            }
-
-            if (toUtc.HasValue && ts > toUtc.Value.ToUniversalTime())
-            {
-                continue;
-            }
-
-            result.Add(line);
-            entryCount++;
-            firstHash ??= entry.EntryHashSha256;
-            lastHash = entry.EntryHashSha256;
-        }
-
-        return result;
-    }
-
-    private static PreparedExportFile? TryFitFileSuffix(
-        List<PreparedExportFile> alreadySelected,
-        PreparedExportFile candidate,
-        long maxBytes,
-        DateTimeOffset generatedAtUtc)
-    {
-        int totalLines = candidate.Lines.Count;
-        if (totalLines <= 1)
-        {
-            return null;
-        }
-
-        int low = 1;
-        int high = totalLines - 1;
-        PreparedExportFile? best = null;
-
-        while (low <= high)
-        {
-            int takeCount = low + ((high - low) / 2);
-            List<string> suffixLines = candidate.Lines.Skip(totalLines - takeCount).ToList();
-            byte[] suffixBytes = Utf8NoBom.GetBytes(string.Join("\n", suffixLines) + "\n");
-
-            string? firstHash = null;
-            string? lastHash = null;
-            if (suffixLines.Count > 0)
-            {
-                firstHash = JsonSerializer.Deserialize<AuditJournalEntry>(suffixLines[0], TunnelJsonOptions.Default)?.EntryHashSha256;
-                lastHash = JsonSerializer.Deserialize<AuditJournalEntry>(suffixLines[^1], TunnelJsonOptions.Default)?.EntryHashSha256;
-            }
-
-            var partial = new PreparedExportFile(
-                candidate.FileName,
-                suffixBytes,
-                suffixLines,
-                suffixLines.Count,
-                firstHash,
-                lastHash);
-
-            List<PreparedExportFile> trial = [.. alreadySelected, partial];
-            byte[] trialZip = BuildZipBundle(trial, truncated: true, generatedAtUtc);
-            if (trialZip.Length <= maxBytes)
-            {
-                best = partial;
-                low = takeCount + 1;
-            }
-            else
-            {
-                high = takeCount - 1;
-            }
-        }
-
-        return best;
-    }
-
-    private static byte[] BuildZipBundle(
-        IReadOnlyList<PreparedExportFile> files,
-        bool truncated,
-        DateTimeOffset generatedAtUtc)
-    {
-        using var ms = new MemoryStream();
-        using (var archive = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
-        {
-            List<AuditExportFileEntry> manifestFiles = new(files.Count);
-
-            foreach (PreparedExportFile file in files)
-            {
-                string entryPath = $"audit/{file.FileName}";
-                ZipArchiveEntry zipEntry = archive.CreateEntry(entryPath, CompressionLevel.Optimal);
-                using (Stream entryStream = zipEntry.Open())
+                if (TryParseEntryInTimeRange(line, fromUtc, toUtc, out _))
                 {
-                    entryStream.Write(file.ContentBytes, 0, file.ContentBytes.Length);
+                    return true;
+                }
+            }
+        }
+        catch (FileNotFoundException)
+        {
+        }
+
+        return false;
+    }
+
+    private static async Task<(ExportSliceSpec? Slice, byte[]? ZipBytes)> TryFitFileSuffixStreamingAsync(
+        List<ExportSliceSpec> alreadySelected,
+        ExportSliceSpec candidate,
+        long maxBytes,
+        DateTimeOffset generatedAtUtc,
+        CancellationToken cancellationToken)
+    {
+        if (candidate.EndOffset <= 0)
+        {
+            return (null, null);
+        }
+
+        try
+        {
+            await using FileStream fs = OpenReadShared(candidate.FilePath);
+            long effectiveEnd = Math.Min(fs.Length, candidate.EndOffset);
+            if (effectiveEnd <= 0)
+            {
+                return (null, null);
+            }
+
+            long low = 0;
+            long high = effectiveEnd - 1;
+            ExportSliceSpec? bestSlice = null;
+            byte[]? bestZip = null;
+
+            // Fast narrowing jump for huge files so typical JSONL exports skip unnecessary early-file probes
+            // without assuming any hard compression limit.
+            long heuristicTail = effectiveEnd - (maxBytes * 8);
+            if (heuristicTail > 0 && heuristicTail < effectiveEnd)
+            {
+                long alignedStart = await AlignToLineStartBackwardAsync(fs, heuristicTail, cancellationToken).ConfigureAwait(false);
+                long lineEnd = await FindLineEndForwardAsync(fs, alignedStart, effectiveEnd, cancellationToken).ConfigureAwait(false);
+                ExportSliceSpec jumpProbe = candidate with { StartOffset = alignedStart, EndOffset = effectiveEnd };
+                byte[]? jumpZip = await TryBuildZipBundleStreamingAsync(
+                    [.. alreadySelected, jumpProbe],
+                    truncated: true,
+                    maxBytes,
+                    generatedAtUtc,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (jumpZip is not null)
+                {
+                    bestSlice = jumpProbe;
+                    bestZip = jumpZip;
+                    high = alignedStart - 1;
+                }
+                else
+                {
+                    low = lineEnd;
+                }
+            }
+
+            while (low <= high)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                long mid = low + ((high - low) / 2);
+
+                // Invariant: [alignedStart, mid - 1] contains zero '\n', so alignedStart <= mid < lineEnd.
+                long alignedStart = await AlignToLineStartBackwardAsync(fs, mid, cancellationToken).ConfigureAwait(false);
+                long lineEnd = await FindLineEndForwardAsync(fs, alignedStart, effectiveEnd, cancellationToken).ConfigureAwait(false);
+
+                ExportSliceSpec probeSlice = candidate with { StartOffset = alignedStart, EndOffset = effectiveEnd };
+                List<ExportSliceSpec> trial = [.. alreadySelected, probeSlice];
+                byte[]? trialZip = await TryBuildZipBundleStreamingAsync(
+                    trial,
+                    truncated: true,
+                    maxBytes,
+                    generatedAtUtc,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (trialZip is not null)
+                {
+                    bestSlice = probeSlice;
+                    bestZip = trialZip;
+                    high = alignedStart - 1;
+                }
+                else
+                {
+                    low = lineEnd;
+                }
+            }
+
+            return (bestSlice, bestZip);
+        }
+        catch (FileNotFoundException)
+        {
+            return (null, null);
+        }
+    }
+
+    private static async Task<long> AlignToLineStartBackwardAsync(
+        FileStream fs,
+        long position,
+        CancellationToken cancellationToken)
+    {
+        if (position <= 0)
+        {
+            return 0;
+        }
+
+        const int ChunkSize = 8192;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(ChunkSize);
+        try
+        {
+            long cursor = position;
+            while (cursor > 0)
+            {
+                int toRead = (int)Math.Min(ChunkSize, cursor);
+                long start = cursor - toRead;
+                fs.Position = start;
+
+                int totalRead = 0;
+                while (totalRead < toRead)
+                {
+                    int r = await fs.ReadAsync(buffer.AsMemory(totalRead, toRead - totalRead), cancellationToken).ConfigureAwait(false);
+                    if (r == 0)
+                    {
+                        break;
+                    }
+
+                    totalRead += r;
                 }
 
-                manifestFiles.Add(new AuditExportFileEntry(
-                    Path: entryPath,
-                    SizeBytes: file.ContentBytes.LongLength,
-                    Sha256: Convert.ToHexString(SHA256.HashData(file.ContentBytes)),
-                    EntryCount: file.EntryCount,
-                    FirstEntryHashSha256: file.FirstHashSha256,
-                    LastEntryHashSha256: file.LastHashSha256));
+                int newlineIndex = buffer.AsSpan(0, totalRead).LastIndexOf((byte)'\n');
+                if (newlineIndex >= 0)
+                {
+                    return start + newlineIndex + 1;
+                }
+
+                cursor = start;
+            }
+
+            return 0;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static async Task<long> FindLineEndForwardAsync(
+        FileStream fs,
+        long startOffset,
+        long endLimit,
+        CancellationToken cancellationToken)
+    {
+        const int ChunkSize = 8192;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(ChunkSize);
+        try
+        {
+            fs.Position = startOffset;
+            long cursor = startOffset;
+            while (cursor < endLimit)
+            {
+                int toRead = (int)Math.Min(ChunkSize, endLimit - cursor);
+                int r = await fs.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
+                if (r == 0)
+                {
+                    break;
+                }
+
+                int newlineIndex = buffer.AsSpan(0, r).IndexOf((byte)'\n');
+                if (newlineIndex >= 0)
+                {
+                    return cursor + newlineIndex + 1;
+                }
+
+                cursor += r;
+            }
+
+            return endLimit;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static async Task<byte[]?> TryBuildZipBundleStreamingAsync(
+        IReadOnlyList<ExportSliceSpec> slices,
+        bool truncated,
+        long maxBytes,
+        DateTimeOffset generatedAtUtc,
+        CancellationToken cancellationToken)
+    {
+        using var boundedOut = new BoundedZipMemoryStream(maxBytes);
+        using (var archive = new ZipArchive(boundedOut, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            List<AuditExportFileEntry> manifestFiles = new(slices.Count);
+
+            foreach (ExportSliceSpec slice in slices)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string entryPath = $"audit/{slice.FileName}";
+                ZipArchiveEntry zipEntry = archive.CreateEntry(entryPath, CompressionLevel.Optimal);
+
+                AuditExportFileEntry? fileMeta;
+                await using (Stream entryStream = zipEntry.Open())
+                {
+                    fileMeta = await StreamSliceIntoEntryAsync(
+                        slice,
+                        entryPath,
+                        entryStream,
+                        boundedOut,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                if (boundedOut.Exceeded)
+                {
+                    return null;
+                }
+
+                if (fileMeta is not null && fileMeta.EntryCount > 0)
+                {
+                    manifestFiles.Add(fileMeta);
+                }
             }
 
             var manifest = new AuditExportManifest(
@@ -672,11 +877,331 @@ public sealed class JsonlAuditSink : IAuditSink, IDisposable
 
             byte[] manifestBytes = JsonSerializer.SerializeToUtf8Bytes(manifest, TunnelJsonOptions.Indented);
             ZipArchiveEntry manifestEntry = archive.CreateEntry("manifest.json", CompressionLevel.Optimal);
-            using Stream manifestStream = manifestEntry.Open();
-            manifestStream.Write(manifestBytes, 0, manifestBytes.Length);
+            await using (Stream manifestStream = manifestEntry.Open())
+            {
+                await manifestStream.WriteAsync(manifestBytes, cancellationToken).ConfigureAwait(false);
+            }
         }
 
-        return ms.ToArray();
+        if (boundedOut.Exceeded || boundedOut.Length > maxBytes)
+        {
+            return null;
+        }
+
+        return boundedOut.ToArray();
+    }
+
+    private static async Task<AuditExportFileEntry?> StreamSliceIntoEntryAsync(
+        ExportSliceSpec slice,
+        string entryPath,
+        Stream entryStream,
+        BoundedZipMemoryStream boundedOut,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using FileStream fs = OpenReadShared(slice.FilePath);
+            long effectiveEnd = Math.Min(fs.Length, slice.EndOffset);
+            if (slice.StartOffset >= effectiveEnd)
+            {
+                return null;
+            }
+
+            fs.Position = slice.StartOffset;
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+            if (!slice.FromUtc.HasValue && !slice.ToUtc.HasValue)
+            {
+                return await StreamRawSliceAsync(
+                    fs,
+                    slice.StartOffset,
+                    effectiveEnd,
+                    entryPath,
+                    entryStream,
+                    boundedOut,
+                    hasher,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            return await StreamFilteredSliceAsync(
+                fs,
+                effectiveEnd - slice.StartOffset,
+                slice.FromUtc,
+                slice.ToUtc,
+                entryPath,
+                entryStream,
+                boundedOut,
+                hasher,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (FileNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<AuditExportFileEntry?> StreamRawSliceAsync(
+        FileStream fs,
+        long startOffset,
+        long endOffset,
+        string entryPath,
+        Stream entryStream,
+        BoundedZipMemoryStream boundedOut,
+        IncrementalHash hasher,
+        CancellationToken cancellationToken)
+    {
+        const int BufferBytes = 64 * 1024;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferBytes);
+        long sizeBytes = 0;
+        int entryCount = 0;
+        byte lastByte = 0;
+
+        try
+        {
+            long remaining = endOffset - startOffset;
+            while (remaining > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int toRead = (int)Math.Min(BufferBytes, remaining);
+                int read = await fs.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                ReadOnlyMemory<byte> chunk = buffer.AsMemory(0, read);
+                hasher.AppendData(chunk.Span);
+                await entryStream.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
+                if (boundedOut.Exceeded)
+                {
+                    return null;
+                }
+
+                sizeBytes += read;
+                entryCount += chunk.Span.Count((byte)'\n');
+                lastByte = buffer[read - 1];
+                remaining -= read;
+            }
+
+            if (sizeBytes > 0 && lastByte != (byte)'\n')
+            {
+                entryCount++;
+            }
+
+            string? firstHash = null;
+            string? lastHash = null;
+            if (sizeBytes > 0)
+            {
+                firstHash = await ReadEntryHashAtLineStartAsync(fs, startOffset, endOffset, cancellationToken).ConfigureAwait(false);
+                long lastLineStart = await FindLastNonEmptyLineStartAsync(fs, startOffset, endOffset, cancellationToken).ConfigureAwait(false);
+                lastHash = lastLineStart >= startOffset
+                    ? await ReadEntryHashAtLineStartAsync(fs, lastLineStart, endOffset, cancellationToken).ConfigureAwait(false)
+                    : firstHash;
+            }
+
+            return new AuditExportFileEntry(
+                Path: entryPath,
+                SizeBytes: sizeBytes,
+                Sha256: Convert.ToHexString(hasher.GetHashAndReset()),
+                EntryCount: entryCount,
+                FirstEntryHashSha256: firstHash,
+                LastEntryHashSha256: lastHash);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static async Task<AuditExportFileEntry?> StreamFilteredSliceAsync(
+        FileStream fs,
+        long remainingBytes,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc,
+        string entryPath,
+        Stream entryStream,
+        BoundedZipMemoryStream boundedOut,
+        IncrementalHash hasher,
+        CancellationToken cancellationToken)
+    {
+        using var boundedRead = new BoundedReadStream(fs, remainingBytes);
+        using var reader = new StreamReader(boundedRead, Utf8NoBom, detectEncodingFromByteOrderMarks: false, bufferSize: 64 * 1024, leaveOpen: true);
+
+        byte[] lineScratch = ArrayPool<byte>.Shared.Rent(4096);
+        long sizeBytes = 0;
+        int entryCount = 0;
+        string? firstHash = null;
+        string? lastHash = null;
+
+        try
+        {
+            while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+            {
+                if (!TryParseEntryInTimeRange(line, fromUtc, toUtc, out AuditJournalEntry? entry) || entry is null)
+                {
+                    continue;
+                }
+
+                int needed = Utf8NoBom.GetByteCount(line) + 1;
+                if (lineScratch.Length < needed)
+                {
+                    ArrayPool<byte>.Shared.Return(lineScratch);
+                    lineScratch = ArrayPool<byte>.Shared.Rent(needed);
+                }
+
+                int written = Utf8NoBom.GetBytes(line, lineScratch);
+                lineScratch[written] = (byte)'\n';
+                ReadOnlyMemory<byte> lineMem = lineScratch.AsMemory(0, written + 1);
+
+                hasher.AppendData(lineMem.Span);
+                await entryStream.WriteAsync(lineMem, cancellationToken).ConfigureAwait(false);
+                if (boundedOut.Exceeded)
+                {
+                    return null;
+                }
+
+                sizeBytes += lineMem.Length;
+                entryCount++;
+                firstHash ??= entry.EntryHashSha256;
+                lastHash = entry.EntryHashSha256;
+            }
+
+            if (entryCount == 0)
+            {
+                return null;
+            }
+
+            return new AuditExportFileEntry(
+                Path: entryPath,
+                SizeBytes: sizeBytes,
+                Sha256: Convert.ToHexString(hasher.GetHashAndReset()),
+                EntryCount: entryCount,
+                FirstEntryHashSha256: firstHash,
+                LastEntryHashSha256: lastHash);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(lineScratch);
+        }
+    }
+
+    private static bool TryParseEntryInTimeRange(
+        string line,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc,
+        out AuditJournalEntry? entry)
+    {
+        entry = null;
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return false;
+        }
+
+        try
+        {
+            entry = JsonSerializer.Deserialize<AuditJournalEntry>(line, TunnelJsonOptions.Default);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        if (entry is null)
+        {
+            return false;
+        }
+
+        DateTimeOffset ts = entry.TimestampUtc.ToUniversalTime();
+        if (fromUtc.HasValue && ts < fromUtc.Value)
+        {
+            return false;
+        }
+
+        if (toUtc.HasValue && ts > toUtc.Value)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static async Task<long> FindLastNonEmptyLineStartAsync(
+        FileStream fs,
+        long startOffset,
+        long endOffset,
+        CancellationToken cancellationToken)
+    {
+        long end = endOffset;
+        while (end > startOffset)
+        {
+            fs.Position = end - 1;
+            int b = fs.ReadByte();
+            if (b is '\n' or '\r' or ' ' or '\t')
+            {
+                end--;
+                continue;
+            }
+
+            long lineStart = await AlignToLineStartBackwardAsync(fs, end - 1, cancellationToken).ConfigureAwait(false);
+            return Math.Max(startOffset, lineStart);
+        }
+
+        return -1;
+    }
+
+    private static async Task<string?> ReadEntryHashAtLineStartAsync(
+        FileStream fs,
+        long lineStart,
+        long endOffset,
+        CancellationToken cancellationToken)
+    {
+        if (lineStart >= endOffset)
+        {
+            return null;
+        }
+
+        long lineEnd = await FindLineEndForwardAsync(fs, lineStart, endOffset, cancellationToken).ConfigureAwait(false);
+        int byteLen = (int)Math.Min(64 * 1024, lineEnd - lineStart);
+        if (byteLen <= 0)
+        {
+            return null;
+        }
+
+        byte[] buf = ArrayPool<byte>.Shared.Rent(byteLen);
+        try
+        {
+            fs.Position = lineStart;
+            int total = 0;
+            while (total < byteLen)
+            {
+                int r = await fs.ReadAsync(buf.AsMemory(total, byteLen - total), cancellationToken).ConfigureAwait(false);
+                if (r == 0)
+                {
+                    break;
+                }
+
+                total += r;
+            }
+
+            ReadOnlySpan<byte> trimmed = buf.AsSpan(0, total).TrimEnd((byte)'\n').TrimEnd((byte)'\r');
+            if (trimmed.IsEmpty)
+            {
+                return null;
+            }
+
+            try
+            {
+                return JsonSerializer.Deserialize<AuditJournalEntry>(trimmed, TunnelJsonOptions.Default)?.EntryHashSha256;
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
     }
 
     private static int ParseFileSequenceIndex(string filePath, string prefix)
@@ -714,13 +1239,129 @@ public sealed class JsonlAuditSink : IAuditSink, IDisposable
         return false;
     }
 
-    private sealed record PreparedExportFile(
+    private sealed record ExportSliceSpec(
+        string FilePath,
         string FileName,
-        byte[] ContentBytes,
-        List<string> Lines,
-        int EntryCount,
-        string? FirstHashSha256,
-        string? LastHashSha256);
+        long StartOffset,
+        long EndOffset,
+        DateTimeOffset? FromUtc,
+        DateTimeOffset? ToUtc);
+
+    private sealed class BoundedZipMemoryStream(long maxBytes) : Stream
+    {
+        private readonly MemoryStream _inner = new((int)Math.Min(maxBytes, 256 * 1024));
+        private readonly long _maxBytes = maxBytes;
+
+        public bool Exceeded { get; private set; }
+
+        public override bool CanRead => false;
+        public override bool CanSeek => _inner.CanSeek;
+        public override bool CanWrite => true;
+        public override long Length => _inner.Length;
+        public override long Position
+        {
+            get => _inner.Position;
+            set
+            {
+                if (!Exceeded)
+                {
+                    _inner.Position = value;
+                }
+            }
+        }
+
+        public byte[] ToArray() => _inner.ToArray();
+
+        public override void Flush() => _inner.Flush();
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => Exceeded ? _inner.Position : _inner.Seek(offset, origin);
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) =>
+            Write(buffer.AsSpan(offset, count));
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (Exceeded)
+            {
+                return;
+            }
+
+            if (_inner.Length + buffer.Length > _maxBytes)
+            {
+                Exceeded = true;
+                return;
+            }
+
+            _inner.Write(buffer);
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Write(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            Write(buffer.AsSpan(offset, count));
+            return Task.CompletedTask;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class BoundedReadStream(Stream inner, long maxBytes) : Stream
+    {
+        private readonly Stream _inner = inner;
+        private long _remaining = maxBytes;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_remaining <= 0)
+            {
+                return 0;
+            }
+
+            int toRead = (int)Math.Min(count, _remaining);
+            int read = _inner.Read(buffer, offset, toRead);
+            _remaining -= read;
+            return read;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_remaining <= 0)
+            {
+                return 0;
+            }
+
+            int toRead = (int)Math.Min(buffer.Length, _remaining);
+            int read = await _inner.ReadAsync(buffer[..toRead], cancellationToken).ConfigureAwait(false);
+            _remaining -= read;
+            return read;
+        }
+    }
 
     private sealed record AuditHashPayload(
         [property: JsonPropertyName("sequence")] long Sequence,

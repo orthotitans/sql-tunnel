@@ -16,6 +16,7 @@ test.describe('Sessions View (MGT-04)', () => {
 
     try {
       await page.goto(server.baseUrl);
+      await expect(page.getByTestId('connection-pill')).toContainText('Ready');
       await page.locator('button[data-nav-tab="sessions"]').click();
       await expect(page.getByRole('heading', { name: 'Gateway Sessions' })).toBeVisible();
 
@@ -76,6 +77,7 @@ test.describe('Sessions View (MGT-04)', () => {
 
     try {
       await page.goto(server.baseUrl);
+      await expect(page.getByTestId('access-mode-badge')).toContainText('Read-Only Operator');
       await page.locator('button[data-nav-tab="sessions"]').click();
       await expect(page.getByRole('heading', { name: 'Local Sessions' })).toBeVisible();
       await expect(page.getByText(/Operator read-only mode/i)).toBeVisible();

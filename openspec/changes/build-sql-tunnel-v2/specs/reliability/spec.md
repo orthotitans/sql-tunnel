@@ -24,7 +24,7 @@ Automatic listener recovery and background probes SHALL use bounded exponential 
 
 ### Requirement: REL-03 Per-destination circuit breakers
 
-Per-destination circuit breakers SHALL affect only new admissions and SHALL expose their state. Release tier: P1.
+Per-destination circuit breakers SHALL affect only new admissions, SHALL release half-open trial slots cleanly on local cap rejection or cancellation, and SHALL expose their state. Release tier: P1.
 
 #### Scenario: REL-03-T01 Failing route
 - **WHEN** five transient failures occur in the observation window
@@ -48,7 +48,7 @@ Session tracking SHALL reconcile capacity leases and counters exactly once on ev
 
 ### Requirement: REL-06 Health checks
 
-Health checks SHALL be bounded, rate-limited and restricted to configured routes. Release tier: P0.
+Health checks SHALL be bounded, rate-limited, isolated from caller-specific cancellation when coalesced, and restricted to configured routes without misclassifying cancellation as protocol invalidity. Release tier: P0.
 
 #### Scenario: REL-06-T01 Manual probe storm
 - **WHEN** multiple requests target the same route

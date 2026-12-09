@@ -4,7 +4,7 @@ using System.Text;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Core.Protocol;
 using SqlTunnel.TestFixtures;
-using SqlTunnel.Transport.Protocol;
+using SqlTunnel.Transport.Relay;
 using Xunit;
 
 public sealed class Stg1CodecTests
@@ -12,32 +12,41 @@ public sealed class Stg1CodecTests
     [Fact]
     public void EncodeRequest_MatchesGoldenVectorExactly()
     {
-        byte[] encoded = Stg1Codec.EncodeRequest(
+        byte[] encoded = Stg1WireCodec.EncodeRequest(
             Stg1GoldenVectors.SampleRouteId,
             Stg1GoldenVectors.SampleCorrelationId);
 
         Assert.Equal(Stg1GoldenVectors.SampleRequestBytes, encoded);
+
+        Span<byte> spanEncoded = stackalloc byte[Stg1Constants.MaxRequestLength];
+        int written = Stg1WireCodec.EncodeRequest(
+            Stg1GoldenVectors.SampleRouteId,
+            Stg1GoldenVectors.SampleCorrelationId,
+            spanEncoded);
+        Assert.Equal(Stg1GoldenVectors.SampleRequestBytes.Length, written);
+        Assert.Equal(Stg1GoldenVectors.SampleRequestBytes, spanEncoded[..written].ToArray());
     }
 
     [Fact]
-    public void TryDecodeRequest_DecodesGoldenVectorWithoutOverRead()
+    public async Task TryDecodeRequest_DecodesGoldenVectorWithoutOverRead()
     {
         byte[] trailingSql = [0x12, 0x01, 0x00, 0x2F, 0x00, 0x00, 0x01, 0x00];
         byte[] combined = [.. Stg1GoldenVectors.SampleRequestBytes, .. trailingSql];
 
-        bool ok = Stg1Codec.TryDecodeRequest(
-            combined,
-            out Stg1Request? request,
-            out ErrorCode errorCode,
-            out int bytesConsumed);
+        await using var stream = new MemoryStream(combined);
+        Stg1ReadResult result = await Stg1WireCodec.ReadRequestAsync(stream, CancellationToken.None);
 
-        Assert.True(ok);
-        Assert.Equal(default, errorCode);
-        Assert.NotNull(request);
-        Assert.Equal(Stg1GoldenVectors.SampleRouteId, request.RouteId);
-        Assert.Equal(Stg1GoldenVectors.SampleCorrelationId, request.CorrelationId);
-        Assert.Equal(Stg1GoldenVectors.SampleRequestBytes.Length, bytesConsumed);
-        Assert.Equal(trailingSql, combined.AsSpan(bytesConsumed).ToArray());
+        Assert.Equal(Stg1ReadOutcome.Success, result.Outcome);
+        Assert.Null(result.ErrorCode);
+        Assert.NotNull(result.Request);
+        Assert.Equal(Stg1GoldenVectors.SampleRouteId, result.Request.RouteId);
+        Assert.Equal(Stg1GoldenVectors.SampleCorrelationId, result.Request.CorrelationId);
+        Assert.Equal(Stg1GoldenVectors.SampleRequestBytes.Length, stream.Position);
+
+        byte[] remaining = new byte[trailingSql.Length];
+        int read = await stream.ReadAsync(remaining);
+        Assert.Equal(trailingSql.Length, read);
+        Assert.Equal(trailingSql, remaining);
     }
 
     [Fact]
@@ -47,10 +56,13 @@ public sealed class Stg1CodecTests
         byte[] wire = [.. Stg1GoldenVectors.SampleRequestBytes, .. trailingSql];
         await using var stream = new FragmentedReadStream(wire, maxBytesPerRead: 1);
 
-        Stg1Request request = await Stg1Codec.ReadRequestAsync(stream, TimeSpan.FromSeconds(2));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        Stg1ReadResult result = await Stg1WireCodec.ReadRequestAsync(stream, cts.Token);
 
-        Assert.Equal(Stg1GoldenVectors.SampleRouteId, request.RouteId);
-        Assert.Equal(Stg1GoldenVectors.SampleCorrelationId, request.CorrelationId);
+        Assert.Equal(Stg1ReadOutcome.Success, result.Outcome);
+        Assert.NotNull(result.Request);
+        Assert.Equal(Stg1GoldenVectors.SampleRouteId, result.Request.RouteId);
+        Assert.Equal(Stg1GoldenVectors.SampleCorrelationId, result.Request.CorrelationId);
 
         byte[] remaining = new byte[trailingSql.Length];
         int read = await stream.ReadExactlyAvailableAsync(remaining);
@@ -65,11 +77,11 @@ public sealed class Stg1CodecTests
         byte[] ackPlusSql = [.. Stg1GoldenVectors.AckResponseBytes, .. trailingSql];
         await using (var ackStream = new MemoryStream(ackPlusSql))
         {
-            Stg1Response ack = await Stg1Codec.ReadResponseAsync(ackStream);
-            Assert.True(ack.IsAck);
-            Assert.True(ack.IsKnownPair);
-            Assert.Equal((byte)0, ack.Status);
-            Assert.Equal((byte)0, ack.Reason);
+            (bool ok, byte status, byte reason) = await Stg1WireCodec.ReadResponseAsync(ackStream, CancellationToken.None);
+            Assert.True(ok);
+            Assert.True(Stg1Constants.IsAck(status, reason));
+            Assert.Equal((byte)0, status);
+            Assert.Equal((byte)0, reason);
 
             byte[] remaining = new byte[trailingSql.Length];
             int count = await ackStream.ReadAsync(remaining);
@@ -80,27 +92,41 @@ public sealed class Stg1CodecTests
         Assert.Equal(10, Stg1GoldenVectors.ErrorResponseVectors.Count);
         foreach ((byte status, byte reason, ErrorCode expectedError) in Stg1GoldenVectors.ErrorResponseVectors)
         {
-            byte[] encoded = Stg1Codec.EncodeErrorResponse(expectedError);
+            (byte mappedStatus, byte mappedReason) = Stg1Constants.MapErrorCodeToResponse(expectedError);
+            Assert.Equal((status, reason), (mappedStatus, mappedReason));
+
+            byte[] encoded = new byte[Stg1Constants.ResponseLength];
+            Stg1WireCodec.EncodeResponse(mappedStatus, mappedReason, encoded);
             Assert.Equal([status, reason], encoded);
 
             await using var errStream = new MemoryStream(encoded);
-            Stg1Response decoded = await Stg1Codec.ReadResponseAsync(errStream);
-            Assert.False(decoded.IsAck);
-            Assert.True(decoded.IsKnownPair);
-            Assert.Equal(status, decoded.Status);
-            Assert.Equal(reason, decoded.Reason);
-            Assert.Equal(expectedError, decoded.ToErrorCode());
+            (bool ok, byte decodedStatus, byte decodedReason) = await Stg1WireCodec.ReadResponseAsync(errStream, CancellationToken.None);
+            Assert.True(ok);
+            Assert.False(Stg1Constants.IsAck(decodedStatus, decodedReason));
+            Assert.Equal(status, decodedStatus);
+            Assert.Equal(reason, decodedReason);
+            Assert.Equal(expectedError, Stg1Constants.MapResponseToErrorCode(decodedStatus, decodedReason));
         }
     }
 
     [Fact]
-    public void UnrecognizedResponsePair_FailsSafely()
+    public async Task UnrecognizedResponsePair_FailsSafely()
     {
-        Assert.False(Stg1Codec.IsDefinedResponse(99, 99));
-        Assert.True(Stg1Codec.TryDecodeResponse([99, 99], out Stg1Response response));
-        Assert.False(response.IsAck);
-        Assert.False(response.IsKnownPair);
-        Assert.Equal(ErrorCode.ProtocolInvalid, response.ToErrorCode());
+        Assert.False(Stg1Constants.IsAck(99, 99));
+        Assert.Equal(ErrorCode.ProtocolInvalid, Stg1Constants.MapResponseToErrorCode(99, 99));
+
+        await using var unknownStream = new MemoryStream([99, 99]);
+        (bool ok, byte status, byte reason) = await Stg1WireCodec.ReadResponseAsync(unknownStream, CancellationToken.None);
+        Assert.True(ok);
+        Assert.Equal((byte)99, status);
+        Assert.Equal((byte)99, reason);
+        Assert.Equal(ErrorCode.ProtocolInvalid, Stg1Constants.MapResponseToErrorCode(status, reason));
+
+        await using var truncatedStream = new MemoryStream([99]);
+        (bool truncOk, byte truncStatus, byte truncReason) = await Stg1WireCodec.ReadResponseAsync(truncatedStream, CancellationToken.None);
+        Assert.False(truncOk);
+        Assert.Equal((byte)Stg1Status.ProtocolError, truncStatus);
+        Assert.Equal((byte)Stg1Reason.Malformed, truncReason);
     }
 
     [Theory]
@@ -108,17 +134,22 @@ public sealed class Stg1CodecTests
     public async Task ReadRequestAsync_RejectsInvalidAndUnsupportedVectors(byte[] payload, ErrorCode expectedError)
     {
         await using var stream = new MemoryStream(payload);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
 
-        Stg1ProtocolException ex = await Assert.ThrowsAsync<Stg1ProtocolException>(
-            () => Stg1Codec.ReadRequestAsync(stream, TimeSpan.FromSeconds(1)));
+        Stg1ReadResult result = await Stg1WireCodec.ReadRequestAsync(stream, cts.Token);
 
-        Assert.Equal(expectedError, ex.ErrorCode);
+        Stg1ReadOutcome expectedOutcome = payload.Length == 0
+            ? Stg1ReadOutcome.EndOfStream
+            : Stg1ReadOutcome.Invalid;
+        Assert.Equal(expectedOutcome, result.Outcome);
+        Assert.Null(result.Request);
+        Assert.Equal(expectedError, result.ErrorCode);
+        Assert.Equal((byte)Stg1Status.ProtocolError, result.FailureStatus);
 
-        bool tryOk = Stg1Codec.TryDecodeRequest(payload, out Stg1Request? decoded, out ErrorCode tryErr, out int consumed);
-        Assert.False(tryOk);
-        Assert.Null(decoded);
-        Assert.Equal(expectedError, tryErr);
-        Assert.Equal(0, consumed);
+        byte expectedReason = expectedError == ErrorCode.ProtocolUnsupported
+            ? (byte)Stg1Reason.UnsupportedVersion
+            : (byte)Stg1Reason.Malformed;
+        Assert.Equal(expectedReason, result.FailureReason);
     }
 
     public static TheoryData<byte[], ErrorCode> GetInvalidRequestVectors()
@@ -154,22 +185,23 @@ public sealed class Stg1CodecTests
     [InlineData("a/b")]
     public void EncodeRequest_RejectsInvalidRouteId(string invalidRouteId)
     {
-        Assert.Throws<ArgumentException>(() => Stg1Codec.EncodeRequest(invalidRouteId, Guid.NewGuid()));
+        Assert.Throws<ArgumentException>(() => Stg1WireCodec.EncodeRequest(invalidRouteId, Guid.NewGuid()));
     }
 
     [Fact]
     public void EncodeRequest_RejectsAllZeroCorrelationId()
     {
-        Assert.Throws<ArgumentException>(() => Stg1Codec.EncodeRequest("sql-a", Guid.Empty));
+        Assert.Throws<ArgumentException>(() => Stg1WireCodec.EncodeRequest("sql-a", Guid.Empty));
     }
 
     [Fact]
     public async Task ReadRequestAsync_TimesOutOnStalledPeer()
     {
         await using var stalledStream = new StalledAfterPrefixStream(Stg1GoldenVectors.SampleRequestBytes[..6]);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
 
-        await Assert.ThrowsAsync<TimeoutException>(
-            () => Stg1Codec.ReadRequestAsync(stalledStream, TimeSpan.FromMilliseconds(100)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => Stg1WireCodec.ReadRequestAsync(stalledStream, cts.Token).AsTask());
     }
 
     private sealed class FragmentedReadStream(byte[] data, int maxBytesPerRead) : Stream

@@ -3,12 +3,15 @@ namespace SqlTunnel.Transport.Relay;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Core.Protocol;
+using SqlTunnel.Transport.Protocol;
 using SqlTunnel.Transport.Tls;
 
 public sealed record ClientForwardingOptions
@@ -310,6 +313,7 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
             {
                 if (existing.Matches(mapping, profile, config))
                 {
+                    existing.UpdateSnapshot(mapping, profile, config);
                     existing.WakeRetry();
                     continue;
                 }
@@ -327,7 +331,7 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
                 config,
                 _routeRegistry,
                 _options,
-                (socket, token) => AcceptConnection(socket, mapping, profile, config, token));
+                (socket, snapshot, token) => AcceptConnection(socket, snapshot.Mapping, snapshot.Profile, snapshot.Config, token));
 
             if (_supervisors.TryAdd(mapping.Id, supervisor))
             {
@@ -502,7 +506,19 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
             Log(LogSeverity.Warning, eventId, ex.Message, mapping.Id, correlationId, ex.ErrorCode);
             upstream?.Abort();
         }
-        catch (Exception ex) when (ex is IOException or SocketException)
+        catch (Stg1ProtocolException ex)
+        {
+            _routeRegistry.UpdateReachability(mapping.Id, ReachabilityState.Unavailable, ReachabilitySource.Observed, _clock.UtcNow, ex.ErrorCode);
+            Log(LogSeverity.Warning, "CLIENT_PROTOCOL_ERROR", ex.Message, mapping.Id, correlationId, ex.ErrorCode);
+            upstream?.Abort();
+        }
+        catch (Exception ex) when (ex is AuthenticationException or CryptographicException)
+        {
+            _routeRegistry.UpdateReachability(mapping.Id, ReachabilityState.Unavailable, ReachabilitySource.Observed, _clock.UtcNow, ErrorCode.TlsValidationFailed);
+            Log(LogSeverity.Warning, "CLIENT_UPSTREAM_ERROR", "Upstream TLS validation failed.", mapping.Id, correlationId, ErrorCode.TlsValidationFailed);
+            upstream?.Abort();
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or TimeoutException or WebSocketException)
         {
             _routeRegistry.UpdateReachability(mapping.Id, ReachabilityState.Unavailable, ReachabilitySource.Observed, _clock.UtcNow, ErrorCode.GatewayUnreachable);
             Log(LogSeverity.Warning, "CLIENT_CONNECT_FAILED", "Upstream gateway connection failed.", mapping.Id, correlationId, ErrorCode.GatewayUnreachable);
@@ -510,8 +526,8 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
         }
         catch (Exception)
         {
-            _routeRegistry.UpdateReachability(mapping.Id, ReachabilityState.Unavailable, ReachabilitySource.Observed, _clock.UtcNow, ErrorCode.TlsValidationFailed);
-            Log(LogSeverity.Warning, "CLIENT_UPSTREAM_ERROR", "Upstream transport setup failed.", mapping.Id, correlationId, ErrorCode.TlsValidationFailed);
+            _routeRegistry.UpdateReachability(mapping.Id, ReachabilityState.Unavailable, ReachabilitySource.Observed, _clock.UtcNow, ErrorCode.InternalError);
+            Log(LogSeverity.Warning, "CLIENT_UPSTREAM_ERROR", "Upstream transport setup failed.", mapping.Id, correlationId, ErrorCode.InternalError);
             upstream?.Abort();
         }
         finally
@@ -646,18 +662,19 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
             errorCode));
     }
 
+    internal sealed record ListenerSnapshot(MappingConfig Mapping, ProfileConfig Profile, ClientConfig Config);
+
     private sealed class MappingListenerSupervisor : IAsyncDisposable
     {
-        private readonly MappingConfig _mapping;
+        private readonly string _mappingId;
         private readonly IPAddress _bindAddress;
-        private readonly ProfileConfig _profile;
-        private readonly ClientConfig _config;
         private readonly IRouteRegistry _routeRegistry;
         private readonly ClientForwardingOptions _options;
-        private readonly Action<Socket, CancellationToken> _onAccepted;
+        private readonly Action<Socket, ListenerSnapshot, CancellationToken> _onAccepted;
 
         private readonly CancellationTokenSource _stopCts = new();
         private readonly SemaphoreSlim _wakeSignal = new(0, 1);
+        private ListenerSnapshot _snapshot;
         private Task? _loopTask;
         private Socket? _activeSocket;
         private volatile IPEndPoint? _boundEndpoint;
@@ -670,12 +687,11 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
             ClientConfig config,
             IRouteRegistry routeRegistry,
             ClientForwardingOptions options,
-            Action<Socket, CancellationToken> onAccepted)
+            Action<Socket, ListenerSnapshot, CancellationToken> onAccepted)
         {
-            _mapping = mapping;
+            _mappingId = mapping.Id;
             _bindAddress = bindAddress;
-            _profile = profile;
-            _config = config;
+            _snapshot = new ListenerSnapshot(mapping, profile, config);
             _routeRegistry = routeRegistry;
             _options = options;
             _onAccepted = onAccepted;
@@ -683,8 +699,61 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
 
         public IPEndPoint? BoundEndpoint => _boundEndpoint;
 
-        public bool Matches(MappingConfig mapping, ProfileConfig profile, ClientConfig config) =>
-            _mapping == mapping && _profile == profile && _config.Revision == config.Revision;
+        public bool Matches(MappingConfig mapping, ProfileConfig profile, ClientConfig config)
+        {
+            ListenerSnapshot current = Volatile.Read(ref _snapshot);
+            MappingConfig currentMapping = current.Mapping;
+            ProfileConfig currentProfile = current.Profile;
+            ClientConfig currentConfig = current.Config;
+
+            return string.Equals(currentMapping.Id, mapping.Id, StringComparison.Ordinal) &&
+                   string.Equals(currentMapping.RouteId, mapping.RouteId, StringComparison.Ordinal) &&
+                   string.Equals(currentMapping.ProfileId, mapping.ProfileId, StringComparison.Ordinal) &&
+                   string.Equals(currentMapping.SecondaryProfileId, mapping.SecondaryProfileId, StringComparison.Ordinal) &&
+                   BindAddressesEqual(currentMapping.BindAddress, mapping.BindAddress) &&
+                   currentMapping.LocalPort == mapping.LocalPort &&
+                   currentMapping.Enabled == mapping.Enabled &&
+                   string.Equals(currentMapping.SqlExpectedServerName, mapping.SqlExpectedServerName, StringComparison.Ordinal) &&
+                   string.Equals(currentMapping.SqlServerSpn, mapping.SqlServerSpn, StringComparison.Ordinal) &&
+                   string.Equals(currentProfile.Id, profile.Id, StringComparison.Ordinal) &&
+                   string.Equals(currentProfile.Host, profile.Host, StringComparison.OrdinalIgnoreCase) &&
+                   currentProfile.Port == profile.Port &&
+                   currentProfile.Transport == profile.Transport &&
+                   string.Equals(currentProfile.ExpectedServerName, profile.ExpectedServerName, StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(currentProfile.WebSocketPath, profile.WebSocketPath, StringComparison.Ordinal) &&
+                   CertificatesEqual(currentProfile.Certificate, profile.Certificate) &&
+                   TrustConfigsEqual(currentProfile.Trust, profile.Trust) &&
+                   currentConfig.LocalTrustAccepted == config.LocalTrustAccepted &&
+                   currentConfig.Limits == config.Limits &&
+                   currentConfig.Features.Ipv6 == config.Features.Ipv6 &&
+                   currentConfig.Features.WebSocket == config.Features.WebSocket &&
+                   currentConfig.Features.MultipleGateways == config.Features.MultipleGateways &&
+                   currentConfig.Features.SecondaryGateway == config.Features.SecondaryGateway;
+        }
+
+        public void UpdateSnapshot(MappingConfig mapping, ProfileConfig profile, ClientConfig config) =>
+            Volatile.Write(ref _snapshot, new ListenerSnapshot(mapping, profile, config));
+
+        private static bool BindAddressesEqual(string left, string right)
+        {
+            if (string.Equals(left, right, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return IPAddress.TryParse(left, out IPAddress? leftIp) &&
+                   IPAddress.TryParse(right, out IPAddress? rightIp) &&
+                   leftIp.Equals(rightIp);
+        }
+
+        private static bool CertificatesEqual(CertificateRef left, CertificateRef right) =>
+            left.Store == right.Store &&
+            string.Equals(left.FingerprintSha256, right.FingerprintSha256, StringComparison.OrdinalIgnoreCase);
+
+        private static bool TrustConfigsEqual(TrustConfig left, TrustConfig right) =>
+            left.RevocationMode == right.RevocationMode &&
+            left.TrustedRootFingerprints.Count == right.TrustedRootFingerprints.Count &&
+            left.TrustedRootFingerprints.SequenceEqual(right.TrustedRootFingerprints, StringComparer.OrdinalIgnoreCase);
 
         public void Start(CancellationToken engineToken)
         {
@@ -749,7 +818,8 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
                 Socket? listenerSocket = null;
                 try
                 {
-                    _routeRegistry.UpdateListenerState(_mapping.Id, ListenerState.Starting, null, null);
+                    ListenerSnapshot bindSnapshot = Volatile.Read(ref _snapshot);
+                    _routeRegistry.UpdateListenerState(_mappingId, ListenerState.Starting, null, null);
 
                     listenerSocket = new Socket(_bindAddress.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
                     if (_bindAddress.AddressFamily == AddressFamily.InterNetworkV6)
@@ -758,8 +828,8 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
                     }
 
                     listenerSocket.ExclusiveAddressUse = true;
-                    listenerSocket.Bind(new IPEndPoint(_bindAddress, _mapping.LocalPort));
-                    listenerSocket.Listen(_config.Limits.AcceptBacklog);
+                    listenerSocket.Bind(new IPEndPoint(_bindAddress, bindSnapshot.Mapping.LocalPort));
+                    listenerSocket.Listen(bindSnapshot.Config.Limits.AcceptBacklog);
 
                     _activeSocket = listenerSocket;
                     var bound = (IPEndPoint)listenerSocket.LocalEndPoint!;
@@ -769,12 +839,12 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
                     string endpointString = bound.AddressFamily == AddressFamily.InterNetworkV6
                         ? $"[{bound.Address}]:{bound.Port}"
                         : $"{bound.Address}:{bound.Port}";
-                    _routeRegistry.UpdateListenerState(_mapping.Id, ListenerState.Bound, endpointString, null);
+                    _routeRegistry.UpdateListenerState(_mappingId, ListenerState.Bound, endpointString, null);
 
                     while (!token.IsCancellationRequested)
                     {
                         Socket accepted = await listenerSocket.AcceptAsync(token).ConfigureAwait(false);
-                        _onAccepted(accepted, engineToken);
+                        _onAccepted(accepted, Volatile.Read(ref _snapshot), engineToken);
                     }
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -784,7 +854,7 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
                 catch (SocketException)
                 {
                     _boundEndpoint = null;
-                    _routeRegistry.UpdateListenerState(_mapping.Id, ListenerState.BindFailed, null, ErrorCode.BindFailed);
+                    _routeRegistry.UpdateListenerState(_mappingId, ListenerState.BindFailed, null, ErrorCode.BindFailed);
                 }
                 catch (ObjectDisposedException) when (token.IsCancellationRequested)
                 {
@@ -814,7 +884,7 @@ public sealed class ClientForwardingEngine : IAsyncDisposable
                 }
             }
 
-            _routeRegistry.UpdateListenerState(_mapping.Id, ListenerState.Disabled, null, null);
+            _routeRegistry.UpdateListenerState(_mappingId, ListenerState.Disabled, null, null);
         }
 
         private TimeSpan ComputeBackoffDelay(int attempt)

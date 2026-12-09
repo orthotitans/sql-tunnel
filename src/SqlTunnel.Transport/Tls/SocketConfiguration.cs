@@ -7,6 +7,8 @@ using SqlTunnel.Core.Errors;
 
 internal static class SocketConfiguration
 {
+    private const int OptimalSocketBufferBytes = 128 * 1024;
+
     public static IPAddress ParseExplicitBindAddress(string bindAddress)
     {
         if (string.IsNullOrWhiteSpace(bindAddress) || !IPAddress.TryParse(bindAddress, out IPAddress? ip))
@@ -47,6 +49,7 @@ internal static class SocketConfiguration
             }
 
             socket.ExclusiveAddressUse = true;
+            TryApplySocketBuffers(socket);
             socket.Bind(new IPEndPoint(bindAddress, port));
             socket.Listen(backlog);
             return socket;
@@ -72,6 +75,7 @@ internal static class SocketConfiguration
         ArgumentNullException.ThrowIfNull(limits);
 
         socket.NoDelay = true;
+        TryApplySocketBuffers(socket);
         socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
 
         try
@@ -126,13 +130,18 @@ internal static class SocketConfiguration
         return new DnsEndPoint(host, port);
     }
 
-    public static Socket CreateClientSocket(EndPoint targetEndPoint) =>
-        targetEndPoint switch
+    public static Socket CreateClientSocket(EndPoint targetEndPoint)
+    {
+        Socket socket = targetEndPoint switch
         {
             IPEndPoint ip => CreateClientSocketForFamily(ip.AddressFamily),
             DnsEndPoint => new Socket(SocketType.Stream, ProtocolType.Tcp),
             _ => throw new TransportException(ErrorCode.InvalidConfig, "Unsupported endpoint type.")
         };
+
+        TryApplySocketBuffers(socket);
+        return socket;
+    }
 
     private static Socket CreateClientSocketForFamily(AddressFamily family)
     {
@@ -143,6 +152,21 @@ internal static class SocketConfiguration
         }
 
         return socket;
+    }
+
+    private static void TryApplySocketBuffers(Socket socket)
+    {
+        try
+        {
+            socket.SendBufferSize = OptimalSocketBufferBytes;
+            socket.ReceiveBufferSize = OptimalSocketBufferBytes;
+        }
+        catch (SocketException)
+        {
+        }
+        catch (PlatformNotSupportedException)
+        {
+        }
     }
 
     public static void AbortSocket(Socket socket)

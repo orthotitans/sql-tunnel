@@ -15,22 +15,17 @@ public static partial class SecretRedactor
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking;
 
     [GeneratedRegex(
-        @"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        @"-----BEGIN\s+[A-Z0-9\s]*KEY-----[\s\S]*?-----END\s+[A-Z0-9\s]*KEY-----",
         PatternOptions)]
     private static partial Regex PrivateKeyPemRegex();
 
     [GeneratedRegex(
-        @"\b(?:Server|Data Source|Address|Addr|Network Address)\s*=[^;\r\n""']*(?:;[^;\r\n""']*)*;\s*(?:Database|Initial Catalog|User\s*ID|Uid|Password|Pwd|Integrated Security|Trusted_Connection)\s*=[^;\r\n""']*(?:;[^;\r\n""']*)*",
+        @"\b(?:Server|Data\s+Source|Network\s+Address|Addr|Address)\s*=[^;\r\n""']+(?:\s*;\s*(?:Database|Initial\s+Catalog|User\s*Id|UID|Password|PWD|Integrated\s+Security|Trusted_Connection|Encrypt|TrustServerCertificate|HostNameInCertificate|Application\s+Name|MultiSubnetFailover|Persist\s+Security\s+Info)\s*=[^;\r\n""']*)+;?",
         PatternOptions)]
     private static partial Regex ConnectionStringRegex();
 
     [GeneratedRegex(
-        @"(?<prefix>\b(?:Password|Pwd|Pass|Passphrase|PrivateKey|Private_Key|ClientSecret|Client_Secret|Secret|AccessKey|ApiKey|SasToken|CertPassword|PfxPassword|EncryptionKey|ConnectionString|CsrfToken|X-CSRF-Token|X-XSRF-Token|AccessToken|RefreshToken|Token)\s*[:=]\s*)(?:""[^""]*""|'[^']*'|[^;\s,&\r\n]+)",
-        PatternOptions)]
-    private static partial Regex KeyValueSecretRegex();
-
-    [GeneratedRegex(
-        @"(?<prefix>""(?:password|pwd|pass|passphrase|privateKey|clientSecret|secret|accessKey|apiKey|sasToken|certPassword|pfxPassword|encryptionKey|connectionString|csrfToken|x-csrf-token|x-xsrf-token|authorization|cookie|set-cookie|token|accessToken|refreshToken|sqlPayload|query|queryText|commandText|tdsPayload)""\s*:\s*"")(?:\\.|[^""\\])*""",
+        @"(?<prefix>""(?:[a-z0-9_.-]*(?:password|passwd|pwd|passphrase|private_?key|client_?secret|secret|access_?key|api_?key|sas_?token|cert_?password|pfx_?password|encryption_?key|connection_?string|shared_?access_?key|csrf_?token|access_?token|refresh_?token|token|credential|sql_?payload|query_?text|command_?text|tds_?payload)|authorization|cookie|set-cookie|x-csrf-token|x-xsrf-token|sas|sig|sql|query|payload|tds|raw_?bytes)""\s*:\s*"")(?:\\.|[^""\\])*""",
         PatternOptions)]
     private static partial Regex JsonSecretPropertyRegex();
 
@@ -40,29 +35,59 @@ public static partial class SecretRedactor
     private static partial Regex AuthHeaderRegex();
 
     [GeneratedRegex(
-        @"(?<prefix>\b(?:Bearer|Negotiate|Basic|NTLM)\s+)[A-Za-z0-9\-._~+/]+=*",
+        @"(?<prefix>\b(?:Bearer|Negotiate|Basic|NTLM|Digest)\s+)[A-Za-z0-9\-._~+/]+=*",
         PatternOptions)]
     private static partial Regex AuthSchemeTokenRegex();
 
     [GeneratedRegex(
-        @"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+        @"(?<prefix>(?:^|[\s;,&?({\[])(?:[a-z0-9_.-]*(?:password|passwd|pwd|passphrase|private_?key|client_?secret|secret|access_?key|api_?key|sas_?token|cert_?password|pfx_?password|encryption_?key|connection_?string|shared_?access_?key|csrf_?token|access_?token|refresh_?token|token|credential)|pass|authorization|cookie|set-cookie|x-csrf-token|x-xsrf-token|sas|sig|user\s*id|uid)\s*[:=]\s*)(?:""[^""]*""|'[^']*'|[^\s;,&)}\]]+)",
+        PatternOptions)]
+    private static partial Regex KeyValueSecretRegex();
+
+    [GeneratedRegex(
+        @"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b",
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex JwtRegex();
 
     [GeneratedRegex(
-        @"(?<prefix>\b(?:sqlPayload|sql|query|queryText|commandText|tdsPayload)\s*[:=]\s*)(?:""[^""]*""|'[^']*'|[^\r\n;]+)",
+        @"(?<prefix>\b(?:sqlPayload|sql|query|queryText|commandText|tdsPayload|command_text|raw_?bytes|tds)\s*[:=]\s*)(?:""[^""]*""|'[^']*'|[^\r\n;]+)",
         PatternOptions)]
     private static partial Regex SqlFieldRegex();
 
     [GeneratedRegex(
-        @"\b(?:SELECT\s+[\s\S]+?\s+FROM\s+\S+|INSERT\s+INTO\s+\S+[\s\S]*|UPDATE\s+\S+\s+SET\s+\S+[\s\S]*|DELETE\s+FROM\s+\S+[\s\S]*|EXEC(?:UTE)?\s+(?:sp_|xp_|dbo\.|[a-zA-Z0-9_]+\s+@)[\s\S]*|(?:CREATE|ALTER|DROP)\s+(?:TABLE|DATABASE|PROCEDURE|PROC|VIEW|INDEX|USER|LOGIN)\s+\S+[\s\S]*)",
+        @"\b(?:SELECT\s+(?:TOP\s+\d+\s+|DISTINCT\s+)?[\w*\[\].,()\s]+?\s+FROM\s+\S+[^\r\n]*|INSERT\s+INTO\s+\S+[^\r\n]*|UPDATE\s+\S+\s+SET\s+\S+[^\r\n]*|DELETE\s+FROM\s+\S+[^\r\n]*|MERGE\s+INTO\s+\S+[^\r\n]*|EXEC(?:UTE)?\s+(?:sp_|xp_|dbo\.|\[[^\]]+\]|[\w.]+\s+@)[^\r\n]*|(?:CREATE|ALTER|DROP)\s+(?:TABLE|DATABASE|PROCEDURE|PROC|VIEW|INDEX|USER|LOGIN)\s+\S+[^\r\n]*)",
         PatternOptions)]
     private static partial Regex RawSqlStatementRegex();
 
     [GeneratedRegex(
-        @"\b0x[0-9a-fA-F]{32,}\b",
+        @"\b0x[0-9a-fA-F]{16,}\b|(?:[0-9a-fA-F]{2}\s+){7,}[0-9a-fA-F]{2}\b",
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex TdsHexPayloadRegex();
+
+    private static readonly (Regex Pattern, string Replacement)[] CanonicalRedactionRules =
+    [
+        (PrivateKeyPemRegex(), RedactedPrivateKeyPlaceholder),
+        (ConnectionStringRegex(), RedactedConnectionStringPlaceholder),
+        (JsonSecretPropertyRegex(), $"${{prefix}}{RedactedPlaceholder}\""),
+        (AuthHeaderRegex(), $"${{prefix}}{RedactedPlaceholder}"),
+        (AuthSchemeTokenRegex(), $"${{prefix}}{RedactedPlaceholder}"),
+        (KeyValueSecretRegex(), $"${{prefix}}{RedactedPlaceholder}"),
+        (JwtRegex(), RedactedPlaceholder),
+        (SqlFieldRegex(), $"${{prefix}}{RedactedSqlPayloadPlaceholder}"),
+        (RawSqlStatementRegex(), RedactedSqlPayloadPlaceholder),
+        (TdsHexPayloadRegex(), RedactedSqlPayloadPlaceholder)
+    ];
+
+    internal static string RedactPatterns(string input)
+    {
+        string result = input;
+        foreach ((Regex pattern, string replacement) in CanonicalRedactionRules)
+        {
+            result = pattern.Replace(result, replacement);
+        }
+
+        return result;
+    }
 
     [return: NotNullIfNotNull(nameof(input))]
     public static string? Redact(string? input)
@@ -72,18 +97,7 @@ public static partial class SecretRedactor
             return input;
         }
 
-        string result = PrivateKeyPemRegex().Replace(input, RedactedPrivateKeyPlaceholder);
-        result = ConnectionStringRegex().Replace(result, RedactedConnectionStringPlaceholder);
-        result = JsonSecretPropertyRegex().Replace(result, $"${{prefix}}{RedactedPlaceholder}\"");
-        result = AuthHeaderRegex().Replace(result, $"${{prefix}}{RedactedPlaceholder}");
-        result = AuthSchemeTokenRegex().Replace(result, $"${{prefix}}{RedactedPlaceholder}");
-        result = KeyValueSecretRegex().Replace(result, $"${{prefix}}{RedactedPlaceholder}");
-        result = JwtRegex().Replace(result, RedactedPlaceholder);
-        result = SqlFieldRegex().Replace(result, $"${{prefix}}{RedactedSqlPayloadPlaceholder}");
-        result = RawSqlStatementRegex().Replace(result, RedactedSqlPayloadPlaceholder);
-        result = TdsHexPayloadRegex().Replace(result, RedactedSqlPayloadPlaceholder);
-
-        return SanitizeControlCharacters(result);
+        return SanitizeControlCharacters(RedactPatterns(input));
     }
 
     public static AuditEvent Redact(AuditEvent auditEvent)

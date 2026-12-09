@@ -16,7 +16,7 @@ Every requirement SHALL map to named automated or manual tests and release evide
 
 ### Requirement: QA-02 CI
 
-CI SHALL build pinned dependencies, execute unit and integration tests and run Windows-specific service and certificate tests on a Windows runner. Release tier: P0.
+CI SHALL enforce formatting checks, build pinned dependencies, execute unit/integration/isolated-E2E/Windows tests on Windows runners (explicitly scoping `CleanLoopbackTls` tests on MITM-inspected hosts), and verify release packaging cleanly. Release tier: P0.
 
 #### Scenario: QA-02-T01 Non-Windows CI
 - **WHEN** portable tests pass but Windows tests have not run
@@ -24,7 +24,7 @@ CI SHALL build pinned dependencies, execute unit and integration tests and run W
 
 ### Requirement: QA-03 Artifacts
 
-Artifacts SHALL be reproducible from a tagged source revision, include dependency inventory and be signed for production distribution. Release tier: P0.
+Artifacts SHALL be reproducible from a tagged source revision, include dependency inventory, omit CLI plaintext signing passwords, list accurate excluded P2 capabilities, and be signed for production distribution. Release tier: P0.
 
 #### Scenario: QA-03-T01 Unsigned build
 - **WHEN** a release candidate has no approved signature

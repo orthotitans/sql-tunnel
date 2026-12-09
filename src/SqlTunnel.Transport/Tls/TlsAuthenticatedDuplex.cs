@@ -7,14 +7,18 @@ using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Configuration.Models;
+using SqlTunnel.Core.Security;
+using SqlTunnel.Transport.Wss;
 
 public sealed class TlsAuthenticatedDuplex : IAuthenticatedDuplex
 {
     private readonly Socket _socket;
     private readonly Func<CancellationToken, Task>? _completeWritesOverride;
+    private readonly Lock _lifecycleLock = new();
     private IDisposable? _pendingLease;
     private int _aborted;
     private int _disposed;
+    private int _socketClosed;
 
     internal TlsAuthenticatedDuplex(
         Guid connectionId,
@@ -37,7 +41,7 @@ public sealed class TlsAuthenticatedDuplex : IAuthenticatedDuplex
         PeerCertificate = peerCertificate;
         PeerIdentityId = peerIdentityId;
         PeerFingerprintSha256 = peerCertificate is not null
-            ? StrictCertificateValidator.GetSha256Fingerprint(peerCertificate)
+            ? TunnelCertificateValidator.GetNormalizedSha256Fingerprint(peerCertificate)
             : null;
         RemoteAddress = remoteAddress ?? throw new ArgumentNullException(nameof(remoteAddress));
         RemotePort = remotePort;
@@ -76,7 +80,7 @@ public sealed class TlsAuthenticatedDuplex : IAuthenticatedDuplex
 
     public async Task CompleteWritesAsync(CancellationToken cancellationToken)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _aborted) != 0)
         {
             return;
         }
@@ -92,40 +96,99 @@ public sealed class TlsAuthenticatedDuplex : IAuthenticatedDuplex
             await sslStream.ShutdownAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        try
+        lock (_lifecycleLock)
         {
-            _socket.Shutdown(SocketShutdown.Send);
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-        catch (SocketException)
-        {
+            if (_disposed != 0 || _aborted != 0 || _socketClosed != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                _socket.Shutdown(SocketShutdown.Send);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (SocketException)
+            {
+            }
         }
     }
 
     public void Abort()
     {
-        if (Interlocked.Exchange(ref _aborted, 1) != 0 || Volatile.Read(ref _disposed) != 0)
+        lock (_lifecycleLock)
         {
-            return;
+            if (_aborted != 0 || _disposed != 0)
+            {
+                return;
+            }
+
+            _aborted = 1;
         }
 
         ReleasePendingLease();
-        SocketConfiguration.AbortSocket(_socket);
-        Stream.Dispose();
+
+        if (Stream is WssBinaryFrameStream wssStream)
+        {
+            wssStream.Abort();
+        }
+
+        CloseSocketAbortively();
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        lock (_lifecycleLock)
         {
-            return;
+            if (_disposed != 0)
+            {
+                return;
+            }
+
+            _disposed = 1;
         }
 
         ReleasePendingLease();
-        await Stream.DisposeAsync().ConfigureAwait(false);
-        _socket.Dispose();
+
+        try
+        {
+            await Stream.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+        }
+
+        DisposeSocketOnce();
         PeerCertificate?.Dispose();
+    }
+
+    private void CloseSocketAbortively()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_socketClosed != 0)
+            {
+                return;
+            }
+
+            _socketClosed = 1;
+            SocketConfiguration.AbortSocket(_socket);
+        }
+    }
+
+    private void DisposeSocketOnce()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_socketClosed != 0)
+            {
+                return;
+            }
+
+            _socketClosed = 1;
+            _socket.Dispose();
+        }
     }
 }

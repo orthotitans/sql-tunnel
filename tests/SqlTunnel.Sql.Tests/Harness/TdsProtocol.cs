@@ -620,62 +620,62 @@ internal static class TdsProtocol
             switch (token)
             {
                 case TokenColMetaData:
-                {
-                    ushort count = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, 2));
-                    pos += 2;
-                    for (int i = 0; i < count; i++)
                     {
-                        pos += 4 + 2 + 1 + 2 + 5; // UserType + Flags + Type + MaxLen + Collation
-                        byte colNameLen = payload[pos++];
-                        pos += colNameLen * 2;
-                    }
+                        ushort count = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, 2));
+                        pos += 2;
+                        for (int i = 0; i < count; i++)
+                        {
+                            pos += 4 + 2 + 1 + 2 + 5; // UserType + Flags + Type + MaxLen + Collation
+                            byte colNameLen = payload[pos++];
+                            pos += colNameLen * 2;
+                        }
 
-                    break;
-                }
+                        break;
+                    }
                 case TokenRow:
-                {
-                    ushort byteLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, 2));
-                    pos += 2;
-                    if (byteLen == 0xFFFF)
                     {
-                        rows.Add(string.Empty);
-                    }
-                    else
-                    {
-                        rows.Add(Encoding.Unicode.GetString(payload.Slice(pos, byteLen)));
-                        pos += byteLen;
-                    }
+                        ushort byteLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, 2));
+                        pos += 2;
+                        if (byteLen == 0xFFFF)
+                        {
+                            rows.Add(string.Empty);
+                        }
+                        else
+                        {
+                            rows.Add(Encoding.Unicode.GetString(payload.Slice(pos, byteLen)));
+                            pos += byteLen;
+                        }
 
-                    break;
-                }
+                        break;
+                    }
                 case TokenError:
-                {
-                    ushort tokLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, 2));
-                    pos += 2;
-                    int endPos = pos + tokLen;
-                    pos += 4 + 1 + 1; // ErrorNumber + State + Class
-                    ushort msgChars = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, 2));
-                    pos += 2;
-                    errorMessage = Encoding.Unicode.GetString(payload.Slice(pos, msgChars * 2));
-                    pos = endPos;
-                    break;
-                }
+                    {
+                        ushort tokLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, 2));
+                        pos += 2;
+                        int endPos = pos + tokLen;
+                        pos += 4 + 1 + 1; // ErrorNumber + State + Class
+                        ushort msgChars = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, 2));
+                        pos += 2;
+                        errorMessage = Encoding.Unicode.GetString(payload.Slice(pos, msgChars * 2));
+                        pos = endPos;
+                        break;
+                    }
                 case TokenEnvChange:
                 case TokenLoginAck:
-                {
-                    ushort tokLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, 2));
-                    pos += 2 + tokLen;
-                    break;
-                }
+                    {
+                        ushort tokLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, 2));
+                        pos += 2 + tokLen;
+                        break;
+                    }
                 case TokenDone:
-                {
-                    doneStatus = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, 2));
-                    pos += 2;
-                    pos += 2; // CurCmd
-                    rowCount = BinaryPrimitives.ReadUInt64LittleEndian(payload.Slice(pos, 8));
-                    pos += 8;
-                    break;
-                }
+                    {
+                        doneStatus = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, 2));
+                        pos += 2;
+                        pos += 2; // CurCmd
+                        rowCount = BinaryPrimitives.ReadUInt64LittleEndian(payload.Slice(pos, 8));
+                        pos += 8;
+                        break;
+                    }
                 default:
                     throw new InvalidDataException($"Unexpected TDS token 0x{token:X2} at offset {pos - 1}.");
             }

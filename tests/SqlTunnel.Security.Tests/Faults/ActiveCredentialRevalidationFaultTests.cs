@@ -304,6 +304,11 @@ public sealed class ActiveCredentialRevalidationFaultTests(FakePkiFixture pki) :
             trust,
             Stg1Constants.WebSocketPath);
 
+        var validatorClock = new FakeClock(DateTimeOffset.UtcNow);
+        var certValidatorForGateway = new TunnelCertificateValidator(
+            validatorClock,
+            revocationChecker: new CrlCertificateRevocationChecker(pki.CrlDer, validatorClock));
+
         int validatorCalls = 0;
         var rejectedIps = new List<IPAddress>();
         var serverOptions = new TlsTransportServerOptions
@@ -312,7 +317,11 @@ public sealed class ActiveCredentialRevalidationFaultTests(FakePkiFixture pki) :
             PeerCertificateValidator = (cert, _, _, ctx) =>
             {
                 Interlocked.Increment(ref validatorCalls);
-                return StrictCertificateValidator.Validate(cert, ctx, [pki.RootCa], c => !pki.IsRevokedInTestCrl(c));
+                return certValidatorForGateway.Validate(new CertificateValidationRequest(
+                    Certificate: cert,
+                    Role: CertificateValidationRole.Client,
+                    Trust: ctx.Trust,
+                    TrustedRootCertificatesOverride: [pki.RootCa])).IsValid;
             },
             OnPreTlsRejected = ip => rejectedIps.Add(ip)
         };
@@ -346,7 +355,12 @@ public sealed class ActiveCredentialRevalidationFaultTests(FakePkiFixture pki) :
             new TlsTransportClientOptions
             {
                 CertificateResolver = _ => pki.ClientAuthCert,
-                PeerCertificateValidator = StrictCertificateValidator.Create([pki.RootCa], c => !pki.IsRevokedInTestCrl(c))
+                PeerCertificateValidator = (cert, _, _, ctx) => certValidatorForGateway.Validate(new CertificateValidationRequest(
+                    Certificate: cert,
+                    Role: CertificateValidationRole.Server,
+                    Trust: ctx.Trust,
+                    ExpectedServerName: ctx.ExpectedServerName,
+                    TrustedRootCertificatesOverride: [pki.RootCa])).IsValid
             });
 
         var profile = new ProfileConfig(
@@ -379,6 +393,93 @@ public sealed class ActiveCredentialRevalidationFaultTests(FakePkiFixture pki) :
             pki.RevokedClientCert, CertificateValidationRole.Client, trust, TrustedRootCertificatesOverride: [pki.RootCa])).IsValid);
         Assert.False(certValidator.Validate(new CertificateValidationRequest(
             pki.GatewayServerCert, CertificateValidationRole.Server, trust, ExpectedServerName: "spoofed-gateway.example", TrustedRootCertificatesOverride: [pki.RootCa])).IsValid);
+    }
+
+    [Fact]
+    public void WindowsTrustedRootProvider_ScopesCurrentUserStoreToNonService_AndDisposesEnumeratedCertificates()
+    {
+        // 1. Windows Service context: never consults CurrentUser\Root, and disposes every non-matching cert in LocalMachine\Root.
+        {
+            var queriedLocations = new List<StoreLocation>();
+            var lmNonMatch1 = new X509Certificate2(pki.UntrustedRootCa);
+            var lmNonMatch2 = new X509Certificate2(pki.GatewayServerCert);
+            using var cuOnlyRoot = new X509Certificate2(pki.RootCa);
+
+            var serviceProvider = new WindowsTrustedRootProvider(
+                includeCurrentUserStore: null,
+                isWindowsService: () => true,
+                storeCertificateReader: (_, location) =>
+                {
+                    queriedLocations.Add(location);
+                    return location == StoreLocation.LocalMachine
+                        ? new X509Certificate2Collection { lmNonMatch1, lmNonMatch2 }
+                        : new X509Certificate2Collection { cuOnlyRoot };
+                });
+
+            Assert.False(serviceProvider.IncludeCurrentUserStore);
+            IReadOnlyList<X509Certificate2> resolved = serviceProvider.ResolveTrustedRoots([pki.RootCaFingerprintSha256]);
+            Assert.Empty(resolved);
+            Assert.Equal([StoreLocation.LocalMachine], queriedLocations);
+            Assert.Throws<System.Security.Cryptography.CryptographicException>(() => _ = lmNonMatch1.RawData);
+            Assert.Throws<System.Security.Cryptography.CryptographicException>(() => _ = lmNonMatch2.RawData);
+            Assert.Equal(pki.RootCa.Thumbprint, cuOnlyRoot.Thumbprint);
+        }
+
+        // 2. Non-service context: consults LocalMachine\Root then CurrentUser\Root, disposes ALL enumerated store certs,
+        //    and returns fresh caller-owned certificates.
+        {
+            var queriedLocations = new List<StoreLocation>();
+            var lmNonMatch = new X509Certificate2(pki.UntrustedRootCa);
+            var cuNonMatch = new X509Certificate2(pki.ClientAuthCert);
+            var cuMatch = new X509Certificate2(pki.RootCa);
+
+            var userProvider = new WindowsTrustedRootProvider(
+                includeCurrentUserStore: null,
+                isWindowsService: () => false,
+                storeCertificateReader: (_, location) =>
+                {
+                    queriedLocations.Add(location);
+                    return location == StoreLocation.LocalMachine
+                        ? new X509Certificate2Collection { lmNonMatch }
+                        : new X509Certificate2Collection { cuNonMatch, cuMatch };
+                });
+
+            Assert.True(userProvider.IncludeCurrentUserStore);
+            IReadOnlyList<X509Certificate2> resolved = userProvider.ResolveTrustedRoots([pki.RootCaFingerprintSha256]);
+            try
+            {
+                X509Certificate2 matchedRoot = Assert.Single(resolved);
+                Assert.Equal(pki.RootCa.Thumbprint, matchedRoot.Thumbprint);
+                Assert.Equal([StoreLocation.LocalMachine, StoreLocation.CurrentUser], queriedLocations);
+                Assert.Throws<System.Security.Cryptography.CryptographicException>(() => _ = lmNonMatch.RawData);
+                Assert.Throws<System.Security.Cryptography.CryptographicException>(() => _ = cuNonMatch.RawData);
+                Assert.Throws<System.Security.Cryptography.CryptographicException>(() => _ = cuMatch.RawData);
+            }
+            finally
+            {
+                foreach (X509Certificate2 cert in resolved)
+                {
+                    cert.Dispose();
+                }
+            }
+        }
+
+        // 3. Explicit includeCurrentUserStore: false overrides non-service detector.
+        {
+            var queriedLocations = new List<StoreLocation>();
+            var explicitProvider = new WindowsTrustedRootProvider(
+                includeCurrentUserStore: false,
+                isWindowsService: () => false,
+                storeCertificateReader: (_, location) =>
+                {
+                    queriedLocations.Add(location);
+                    return [];
+                });
+
+            Assert.False(explicitProvider.IncludeCurrentUserStore);
+            _ = explicitProvider.ResolveTrustedRoots([pki.RootCaFingerprintSha256]);
+            Assert.Equal([StoreLocation.LocalMachine], queriedLocations);
+        }
     }
 
     private static async Task AssertDenied1_1Async(

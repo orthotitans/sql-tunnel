@@ -1,5 +1,6 @@
 namespace SqlTunnel.Windows.Tests.Gateway;
 
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -387,6 +388,88 @@ public sealed class GatewayHostIntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task GatewayListenerManager_SingleIntermediateChainViaExtraStore_AcceptsTrustedAndRejectsUntrusted()
+    {
+        using var pki = new FakePkiFixture();
+        using IntermediateChainBundle trustedChain = pki.CreateIntermediateChain(useUntrustedRoot: false);
+        using IntermediateChainBundle untrustedChain = pki.CreateIntermediateChain(useUntrustedRoot: true);
+        string currentSid = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+
+        string trustedClientFp = TunnelCertificateValidator.GetNormalizedSha256Fingerprint(trustedChain.ClientCert);
+        string untrustedClientFp = TunnelCertificateValidator.GetNormalizedSha256Fingerprint(untrustedChain.ClientCert);
+        GatewayConfig baseConfig = CreateGatewayConfig(
+            "cert-intermediate",
+            GetUnusedLoopbackPort(),
+            GetUnusedLoopbackPort(),
+            currentSid,
+            pki,
+            TransportKind.TcpTls,
+            FeaturesConfig.DefaultP0);
+        var config = baseConfig with
+        {
+            Identities =
+            [
+                .. baseConfig.Identities,
+                new IdentityConfig("id-chain-trusted", true, [trustedClientFp, untrustedClientFp], ["sql-a"])
+            ]
+        };
+
+        var clock = new SystemClock();
+        var certStore = new InMemoryCertStoreReader([pki.GatewayServerCert]);
+        var rootProvider = new InMemoryRootProvider([pki.RootCa]);
+        var revocationChecker = new CrlCertificateRevocationChecker(
+            () => [pki.CrlDer, trustedChain.IntermediateCrlDer, untrustedChain.IntermediateCrlDer],
+            clock);
+        var certValidator = new TunnelCertificateValidator(clock, rootProvider, revocationChecker);
+        var routeRegistry = new RouteRegistry(clock);
+        var breaker = new CircuitBreakerRegistry(false, clock);
+        var sessionRegistry = new SessionRegistry(clock: clock, routeRegistry: routeRegistry);
+        var policyStore = new SqlTunnel.Core.Policy.PolicyEngine(sessionRegistry, routeRegistry, breaker, clock);
+        policyStore.Publish(config, 1);
+
+        var certInventory = new WindowsCertificateInventory(certStore, clock);
+        var metrics = new TunnelMetricsRegistry(clock);
+        var logStore = new StructuredLogEventStore(new StructuredLogEventStoreOptions(), clock);
+        var forwardingEngine = new SqlTunnel.Transport.Relay.GatewayForwardingEngine(
+            policyStore,
+            sessionRegistry,
+            routeRegistry,
+            breaker,
+            new SqlTunnel.Transport.Relay.PolicyCheckedTargetDialer(),
+            new SqlTunnel.Transport.Relay.BoundedDuplexRelay(clock),
+            clock,
+            logStore);
+
+        await using var manager = new GatewayListenerManager(
+            clock,
+            policyStore,
+            certInventory,
+            certValidator,
+            forwardingEngine,
+            logStore,
+            metrics,
+            new RecordingEventLogSink());
+
+        var ctx = new PeerCertificateValidationContext(
+            IsServerSide: true,
+            ExpectedServerName: null,
+            Trust: config.Listener.Trust,
+            RemoteAddress: IPAddress.Loopback,
+            RemotePort: 50001,
+            Transport: TransportKind.TcpTls);
+
+        using var trustedPartialChain = new X509Chain();
+        trustedPartialChain.ChainPolicy.ExtraStore.Add(trustedChain.IntermediateCa);
+        Assert.False(trustedPartialChain.Build(trustedChain.ClientCert));
+        Assert.True(manager.ValidatePeerCertificate(trustedChain.ClientCert, trustedPartialChain, ctx));
+
+        using var untrustedPartialChain = new X509Chain();
+        untrustedPartialChain.ChainPolicy.ExtraStore.Add(untrustedChain.IntermediateCa);
+        _ = untrustedPartialChain.Build(untrustedChain.ClientCert);
+        Assert.False(manager.ValidatePeerCertificate(untrustedChain.ClientCert, untrustedPartialChain, ctx));
+    }
+
+    [Fact]
     public async Task GatewayHostedService_InvalidConfig_ThrowsFromStartAsyncBeforeServiceRunning()
     {
         var eventLog = new RecordingEventLogSink();
@@ -678,6 +761,147 @@ public sealed class GatewayHostIntegrationTests : IDisposable
             "sql-a",
             CancellationToken.None);
         Assert.False(disposedValid);
+    }
+
+    [Fact]
+    public async Task GatewayHost_LivePutConfigOverHttp_ChangesManagementPortAndGroup_WithoutSelfCancellation()
+    {
+        using var pki = new FakePkiFixture();
+        string instanceId = $"gw-reload-{Guid.NewGuid():N}"[..24];
+        string dataRoot = Path.Combine(_tempRoot, "reload-data");
+        int listenerPort = GetUnusedLoopbackPort();
+        int mgmtPort1 = GetUnusedLoopbackPort();
+        int mgmtPort2 = GetUnusedLoopbackPort();
+        Assert.NotEqual(mgmtPort1, mgmtPort2);
+        string currentSid = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+
+        GatewayConfig config = CreateGatewayConfig(
+            instanceId,
+            listenerPort,
+            mgmtPort1,
+            currentSid,
+            pki,
+            TransportKind.TcpTls,
+            new FeaturesConfig(SupportBundle: true, AuditExport: true));
+
+        string configPath = Path.Combine(_tempRoot, "gateway-reload.json");
+        await File.WriteAllBytesAsync(configPath, JsonSerializer.SerializeToUtf8Bytes<TunnelConfig>(config, TunnelJsonOptions.Indented));
+
+        var fakeEventLog = new RecordingEventLogSink();
+        using var stopCts = new CancellationTokenSource();
+
+        GatewayCliOptions cliOptions = new()
+        {
+            Command = GatewayCommandKind.RunConsole,
+            ConfigPath = configPath,
+            DataRoot = dataRoot,
+            InstanceId = instanceId
+        };
+
+        Task<CliExitCode> hostTask = Program.RunHostAsync(
+            cliOptions,
+            consoleMode: true,
+            configureTestServices: services => ConfigureFakePkiServices(services, pki, fakeEventLog),
+            configureHostOptions: opts => opts with { StopDrainTimeoutOverride = TimeSpan.FromSeconds(2), AllowLoopbackGatewayBind = true },
+            cancellationToken: stopCts.Token);
+
+        try
+        {
+            StatusDto initialStatus = await WaitForRunningStatusAsync(instanceId, TimeSpan.FromSeconds(15));
+            Assert.Equal(1, initialStatus.Revision);
+
+            // Verify pipe export via single DI dispatcher wrapped in PipeBinaryExportDispatcher works out of the box.
+            var pipeClient = new NamedPipeManagementClient(TunnelRole.Gateway, instanceId);
+            NamedPipeResponseDto pipeAuditResp = await pipeClient.SendAsync(
+                new NamedPipeRequestDto(NamedPipeConstants.ProtocolVersion, OperationIds.ExportAudit),
+                TimeSpan.FromSeconds(5));
+            Assert.Equal(200, pipeAuditResp.Status);
+            Assert.NotNull(pipeAuditResp.Body);
+            byte[] initialZip = Convert.FromBase64String(pipeAuditResp.Body.Value.GetProperty("archiveBase64").GetString()!);
+            using (var zip = new ZipArchive(new MemoryStream(initialZip), ZipArchiveMode.Read))
+            {
+                Assert.Contains(zip.Entries, e => e.Name == "manifest.json");
+            }
+
+            // Issue live PUT /api/v1/config over HTTP to change management port AND operatorGroup.
+            string origin1 = $"http://127.0.0.1:{mgmtPort1}";
+            using (var authHandler = new HttpClientHandler { UseDefaultCredentials = true })
+            using (var http1 = new HttpClient(authHandler) { BaseAddress = new Uri(origin1) })
+            {
+                using HttpResponseMessage csrfResp = await http1.GetAsync("/api/v1/csrf");
+                Assert.Equal(HttpStatusCode.OK, csrfResp.StatusCode);
+                CsrfDto? csrf = await JsonSerializer.DeserializeAsync<CsrfDto>(
+                    await csrfResp.Content.ReadAsStreamAsync(),
+                    TunnelJsonOptions.Default);
+                Assert.NotNull(csrf);
+
+                GatewayConfig updatedConfig = config with
+                {
+                    Management = config.Management with
+                    {
+                        Port = mgmtPort2,
+                        OperatorGroup = "S-1-5-32-544"
+                    }
+                };
+
+                using var putReq = new HttpRequestMessage(HttpMethod.Put, "/api/v1/config")
+                {
+                    Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes<TunnelConfig>(updatedConfig, TunnelJsonOptions.Default))
+                };
+                putReq.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+                putReq.Headers.TryAddWithoutValidation("Origin", origin1);
+                putReq.Headers.TryAddWithoutValidation("X-CSRF-Token", csrf.Token);
+                putReq.Headers.TryAddWithoutValidation("If-Match", "\"1\"");
+
+                // MUST complete with 200 OK without self-cancelling the active HTTP request!
+                using HttpResponseMessage putResp = await http1.SendAsync(putReq);
+                Assert.Equal(HttpStatusCode.OK, putResp.StatusCode);
+            }
+
+            // Wait until the new management HTTP port responds at revision 2.
+            string origin2 = $"http://127.0.0.1:{mgmtPort2}";
+            StatusDto? reloadedHttpStatus = null;
+            DateTimeOffset deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(10);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                try
+                {
+                    using var handler2 = new HttpClientHandler { UseDefaultCredentials = true };
+                    using var http2 = new HttpClient(handler2) { BaseAddress = new Uri(origin2) };
+                    using HttpResponseMessage statusResp = await http2.GetAsync("/api/v1/status");
+                    if (statusResp.StatusCode == HttpStatusCode.OK)
+                    {
+                        reloadedHttpStatus = JsonSerializer.Deserialize<StatusDto>(
+                            await statusResp.Content.ReadAsStringAsync(),
+                            TunnelJsonOptions.Default);
+                        if (reloadedHttpStatus is { Revision: 2 })
+                        {
+                            break;
+                        }
+                    }
+                }
+                catch (HttpRequestException)
+                {
+                }
+
+                await Task.Delay(50);
+            }
+
+            Assert.NotNull(reloadedHttpStatus);
+            Assert.Equal(2, reloadedHttpStatus.Revision);
+            Assert.Equal(ServiceState.Running, reloadedHttpStatus.ServiceState);
+
+            // Pipe server remains healthy after transition and reflects revision 2.
+            StatusDto reloadedPipeStatus = await WaitForRunningStatusAsync(instanceId, TimeSpan.FromSeconds(5));
+            Assert.Equal(2, reloadedPipeStatus.Revision);
+        }
+        finally
+        {
+            await stopCts.CancelAsync();
+        }
+
+        CliExitCode exitCode = await hostTask.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(CliExitCode.Success, exitCode);
     }
 
     private sealed class FailingStartupLifecycle(Exception exceptionToThrow) : IServiceLifecycleController

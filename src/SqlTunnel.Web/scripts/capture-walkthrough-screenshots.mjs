@@ -228,7 +228,7 @@ function makeGatewayState() {
         allowedCidrs: ['10.20.1.0/24'],
         enabled: true,
         protected: true,
-        quota: { maxSessions: 40, maxPerIdentity: 10 },
+        quota: 40,
       },
       {
         id: 'sql-analytics-02',
@@ -239,7 +239,7 @@ function makeGatewayState() {
         allowedCidrs: ['10.20.2.0/24'],
         enabled: true,
         protected: false,
-        quota: { maxSessions: 25, maxPerIdentity: 8 },
+        quota: 25,
       },
       {
         id: 'sql-dev-sandbox',
@@ -285,7 +285,7 @@ function makeGatewayState() {
       drainUntil: null,
       reachabilitySource: 'probe',
       protected: true,
-      quota: { maxSessions: 40, maxPerIdentity: 10 },
+      quota: 40,
     },
     {
       id: 'sql-analytics-02',
@@ -302,7 +302,7 @@ function makeGatewayState() {
       drainUntil: null,
       reachabilitySource: 'probe',
       protected: false,
-      quota: { maxSessions: 25, maxPerIdentity: 8 },
+      quota: 25,
     },
     {
       id: 'sql-dev-sandbox',
@@ -806,10 +806,15 @@ async function run() {
       // 01: Gateway Overview (Light theme - full balanced frame including Routes Status table)
       await saveShot(page, '01-gateway-overview.png', { fullPage: true });
 
-      // 10: Protected Route Typed-ID Confirmation Modal (CFG-08)
-      await page.setViewportSize({ width: 1280, height: 800 });
+      // 16: Gateway Routes Management View (Routes, Quotas & Protected Badges)
+      await page.setViewportSize({ width: 1280, height: 860 });
       await page.locator('button[data-nav-tab="routes"]').click();
       await page.getByTestId('route-card-sql-prod-01').waitFor({ state: 'visible' });
+      await waitForPageSettled(page);
+      await saveShot(page, '16-gateway-routes.png', { fullPage: true });
+
+      // 10: Protected Route Typed-ID Confirmation Modal (CFG-08)
+      await page.setViewportSize({ width: 1280, height: 800 });
       await page.getByTestId('route-card-sql-prod-01').getByRole('button', { name: 'Delete' }).click();
       const protectedDialog = page.getByRole('dialog');
       await protectedDialog.locator('#protected-route-id-input').fill('sql-prod-01');
@@ -834,11 +839,14 @@ async function run() {
       await page.waitForTimeout(150);
       await saveShot(page, '13-logs-and-exports.png');
 
-      // 14a: Settings - Configuration, Limits & Feature Flags (cleanly aligned to Feature Flags card below sticky header)
+      // 14c: Settings - Configuration, Management & Limits (top section before Feature Flags)
       await page.setViewportSize({ width: 1280, height: 860 });
       await page.locator('button[data-nav-tab="settings"]').click();
       await page.getByRole('heading', { name: 'Settings, Certificates & Profiles' }).waitFor({ state: 'visible' });
       await waitForPageSettled(page);
+      await saveShot(page, '14c-settings-limits.png');
+
+      // 14a: Settings - Configuration, Limits & Feature Flags (cleanly aligned to Feature Flags card below sticky header)
       const featuresCard = page.locator('.settings-card', { hasText: 'Feature Flags' });
       await featuresCard.waitFor({ state: 'visible' });
       await page.evaluate(() => {
@@ -861,6 +869,20 @@ async function run() {
       await page.getByTestId('cert-expiry-banner').waitFor({ state: 'visible' });
       await waitForPageSettled(page);
       await saveShot(page, '14b-settings-certs.png', { fullPage: true });
+
+      // 14d: Settings - Profile Import / Export & Mandatory Diff Preview (CFG-07)
+      await page.setViewportSize({ width: 1280, height: 920 });
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.getByRole('tab', { name: 'Profile Import / Export' }).click();
+      await page.getByRole('button', { name: 'Export Profile' }).waitFor({ state: 'visible' });
+      const exportedCandidate = JSON.parse(JSON.stringify(makeGatewayState().config));
+      exportedCandidate.limits.maxSessions = 120;
+      exportedCandidate.probeIntervalSeconds = 90;
+      await page.getByLabel('Profile JSON Candidate').fill(JSON.stringify(exportedCandidate, null, 2));
+      await page.getByRole('button', { name: 'Preview Import' }).click();
+      await page.getByTestId('import-diff-section').waitFor({ state: 'visible' });
+      await waitForPageSettled(page);
+      await saveShot(page, '14d-settings-profile-import.png', { fullPage: true });
 
       await ctx.close();
     }
@@ -887,6 +909,9 @@ async function run() {
       await page.goto(server.baseUrl);
       await page.getByTestId('connection-pill').waitFor({ state: 'visible' });
       await waitForPageSettled(page);
+
+      // 01b: Client Overview Dashboard
+      await saveShot(page, '01b-client-overview.png', { fullPage: true });
 
       // 08: Client Mappings / Routes View (grouped by environment, showing reachability + draining pill)
       await page.locator('button[data-nav-tab="routes"]').click();
@@ -937,8 +962,13 @@ async function run() {
       await page.getByTestId('wizard-step-0').waitFor({ state: 'visible' });
       // Hold subsequent background status polls during the multi-step wizard walkthrough so
       // polling refreshes do not trigger SetupWizardView's initial draft reload.
+      const heldTimers = new Set();
       await page.route('**/api/v1/status', async (route) => {
-        await new Promise((resolve) => setTimeout(resolve, 60_000));
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 60_000);
+          timer.unref?.();
+          heldTimers.add(timer);
+        });
         await route.continue().catch(() => {});
       });
 
@@ -1006,6 +1036,11 @@ async function run() {
       await waitForPageSettled(page);
       await saveShot(page, '07-setup-wizard-step6-review.png');
 
+      for (const timer of heldTimers) {
+        clearTimeout(timer);
+      }
+      heldTimers.clear();
+      await page.unrouteAll({ behavior: 'ignoreErrors' });
       await ctx.close();
     }
   } finally {

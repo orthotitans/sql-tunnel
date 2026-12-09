@@ -1,10 +1,6 @@
 namespace SqlTunnel.Gateway.Install;
 
-using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Security.AccessControl;
-using System.Security.Principal;
-using System.Text.RegularExpressions;
 using SqlTunnel.Core.Abstractions;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Configuration.Validation;
@@ -12,6 +8,7 @@ using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Gateway.Cli;
 using SqlTunnel.Gateway.Hosting;
+using SqlTunnel.Windows.Shared;
 
 public interface IPrivilegeChecker
 {
@@ -22,17 +19,8 @@ public sealed class WindowsPrivilegeChecker : IPrivilegeChecker
 {
     public static WindowsPrivilegeChecker Instance { get; } = new();
 
-    public bool IsAdministrator()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
-        using WindowsIdentity identity = WindowsIdentity.GetCurrent();
-        WindowsPrincipal principal = new(identity);
-        return principal.IsInRole(WindowsBuiltInRole.Administrator);
-    }
+    public bool IsAdministrator() =>
+        WindowsServiceInstallerHelper.IsCurrentProcessAdministrator();
 }
 
 public sealed record ScmCommandResult(int ExitCode, string Output);
@@ -52,54 +40,25 @@ public sealed class SystemScmCommandRunner : IScmCommandRunner
 
     public ScmCommandResult RunSc(params string[] args)
     {
-        var psi = new ProcessStartInfo
-        {
-            FileName = "sc.exe",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-
-        foreach (string arg in args)
-        {
-            psi.ArgumentList.Add(arg);
-        }
-
-        using Process process = Process.Start(psi)
-            ?? throw new InvalidOperationException("Failed to start sc.exe.");
-        string stdout = process.StandardOutput.ReadToEnd();
-        string stderr = process.StandardError.ReadToEnd();
-        process.WaitForExit();
-        return new ScmCommandResult(process.ExitCode, string.Concat(stdout, Environment.NewLine, stderr).Trim());
+        ScmExecutionResult result = WindowsServiceInstallerHelper.RunScSync(args);
+        return new ScmCommandResult(result.ExitCode, result.Output);
     }
 
-    public bool ServiceExists(string serviceName)
-    {
-        ScmCommandResult result = RunSc("query", serviceName);
-        return result.ExitCode == 0;
-    }
+    public bool ServiceExists(string serviceName) =>
+        RunSc("query", serviceName).ExitCode == 0;
 
-    public bool TryStopAndWait(string serviceName, TimeSpan timeout)
-    {
-        _ = RunSc("stop", serviceName);
-        DateTimeOffset deadline = DateTimeOffset.UtcNow + timeout;
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            ScmCommandResult query = RunSc("query", serviceName);
-            if (query.ExitCode != 0 || query.Output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase))
+    public bool TryStopAndWait(string serviceName, TimeSpan timeout) =>
+        WindowsServiceInstallerHelper.TryStopAndWaitViaSc(
+            args =>
             {
-                return true;
-            }
-
-            Thread.Sleep(250);
-        }
-
-        return false;
-    }
+                ScmCommandResult res = RunSc(args);
+                return new ScmExecutionResult(res.ExitCode, res.Output);
+            },
+            serviceName,
+            timeout);
 }
 
-public sealed partial class WindowsServiceInstaller
+public sealed class WindowsServiceInstaller
 {
     private readonly IPrivilegeChecker _privilegeChecker;
     private readonly IScmCommandRunner _scm;
@@ -140,14 +99,14 @@ public sealed partial class WindowsServiceInstaller
             return CliExitCode.AccessDenied;
         }
 
-        if (!_isWindowsCheck() || _osBuildProvider() < 14393 || _archProvider() != Architecture.X64)
+        if (!WindowsServiceInstallerHelper.IsSupportedWindowsHost(_isWindowsCheck(), _osBuildProvider(), _archProvider()))
         {
             stderr.WriteLine("INSTALL_FAILED: Windows 10 / Windows Server 2016 (build 14393+) x64 is required.");
             return CliExitCode.InstallOrUpgradeFailure;
         }
 
         string instanceId = options.InstanceId ?? "default";
-        if (!InstanceIdRegex().IsMatch(instanceId))
+        if (!WindowsServiceInstallerHelper.InstanceIdRegex().IsMatch(instanceId))
         {
             stderr.WriteLine($"INVALID_CONFIG: Invalid instanceId '{instanceId}'.");
             return CliExitCode.UsageOrValidation;
@@ -197,27 +156,19 @@ public sealed partial class WindowsServiceInstaller
         }
 
         string serviceName = ResolveServiceName(options.ServiceName, instanceId);
-        string serviceAccount = $@"NT SERVICE\{serviceName}";
+        string serviceAccount = WindowsServiceInstallerHelper.BuildServiceAccountName(serviceName);
 
         try
         {
-            Directory.CreateDirectory(dataRoot);
-            Directory.CreateDirectory(Path.Combine(dataRoot, "logs"));
-            Directory.CreateDirectory(Path.Combine(dataRoot, "audit"));
-            Directory.CreateDirectory(Path.Combine(dataRoot, "state"));
+            WindowsServiceInstallerHelper.EnsureDirectoriesCreated(
+                dataRoot,
+                Path.Combine(dataRoot, "logs"),
+                Path.Combine(dataRoot, "audit"),
+                Path.Combine(dataRoot, "state"));
 
-            if (!string.IsNullOrWhiteSpace(options.ConfigPath))
-            {
-                string sourceConfig = Path.GetFullPath(options.ConfigPath);
-                if (!File.Exists(targetSettingsPath) &&
-                    !string.Equals(sourceConfig, targetSettingsPath, StringComparison.OrdinalIgnoreCase))
-                {
-                    File.Copy(sourceConfig, targetSettingsPath, overwrite: false);
-                }
-            }
+            WindowsServiceInstallerHelper.CopySeedConfigIfTargetMissing(options.ConfigPath, targetSettingsPath);
 
-            string fullExe = Path.GetFullPath(executablePath);
-            string binPath = $"\"{fullExe}\" --config \"{targetSettingsPath}\" --data-root \"{dataRoot}\"";
+            string binPath = WindowsServiceInstallerHelper.BuildServiceBinaryCommand(executablePath, targetSettingsPath, dataRoot);
             string scStart = string.Equals(options.StartupType, "Automatic", StringComparison.OrdinalIgnoreCase)
                 ? "auto"
                 : "delayed-auto";
@@ -226,40 +177,27 @@ public sealed partial class WindowsServiceInstaller
             if (exists)
             {
                 _ = _scm.TryStopAndWait(serviceName, TimeSpan.FromSeconds(15));
-                ScmCommandResult update = _scm.RunSc(
-                    "config", serviceName,
-                    "binPath=", binPath,
-                    "start=", scStart,
-                    "obj=", serviceAccount,
-                    "DisplayName=", $"SQL Tunnel Gateway ({instanceId})");
-                if (update.ExitCode != 0)
-                {
-                    stderr.WriteLine($"INSTALL_FAILED: Failed to update SCM service '{serviceName}': {update.Output}");
-                    return CliExitCode.InstallOrUpgradeFailure;
-                }
             }
-            else
+
+            ScmCommandResult createOrUpdate = _scm.RunSc(
+                WindowsServiceInstallerHelper.BuildServiceCreateOrUpdateArgs(
+                    exists,
+                    serviceName,
+                    binPath,
+                    scStart,
+                    serviceAccount,
+                    $"SQL Tunnel Gateway ({instanceId})"));
+            if (createOrUpdate.ExitCode != 0)
             {
-                ScmCommandResult create = _scm.RunSc(
-                    "create", serviceName,
-                    "binPath=", binPath,
-                    "start=", scStart,
-                    "obj=", serviceAccount,
-                    "DisplayName=", $"SQL Tunnel Gateway ({instanceId})");
-                if (create.ExitCode != 0)
-                {
-                    stderr.WriteLine($"INSTALL_FAILED: Failed to create SCM service '{serviceName}': {create.Output}");
-                    return CliExitCode.InstallOrUpgradeFailure;
-                }
+                string verb = exists ? "update" : "create";
+                stderr.WriteLine($"INSTALL_FAILED: Failed to {verb} SCM service '{serviceName}': {createOrUpdate.Output}");
+                return CliExitCode.InstallOrUpgradeFailure;
             }
 
             _ = _scm.RunSc("sidtype", serviceName, "unrestricted");
             _ = _scm.RunSc("description", serviceName, $"SQL Tunnel Gateway v2 service (instance '{instanceId}').");
 
-            ScmCommandResult failure = _scm.RunSc(
-                "failure", serviceName,
-                "reset=", "86400",
-                "actions=", "restart/5000/restart/15000/restart/60000");
+            ScmCommandResult failure = _scm.RunSc(WindowsServiceInstallerHelper.BuildFailureRecoveryArgs(serviceName));
             if (failure.ExitCode != 0)
             {
                 stderr.WriteLine($"INSTALL_FAILED: Failed to configure SCM recovery for '{serviceName}': {failure.Output}");
@@ -269,7 +207,7 @@ public sealed partial class WindowsServiceInstaller
             _ = _scm.RunSc("failureflag", serviceName, "1");
 
             ApplyRestrictedDirectoryAcl(dataRoot, serviceAccount);
-            new WindowsEventLogSink().TryEnsureSourceRegistered();
+            _ = new WindowsEventLogSink().TryEnsureSourceRegistered();
 
             stdout.WriteLine($"Installed SQL Tunnel Gateway service '{serviceName}' (instance '{instanceId}', account '{serviceAccount}').");
             return CliExitCode.Success;
@@ -349,17 +287,8 @@ public sealed partial class WindowsServiceInstaller
         }
     }
 
-    public static string ResolveServiceName(string? explicitName, string instanceId)
-    {
-        if (!string.IsNullOrWhiteSpace(explicitName))
-        {
-            return explicitName.Trim();
-        }
-
-        return string.IsNullOrWhiteSpace(instanceId) || string.Equals(instanceId, "default", StringComparison.Ordinal)
-            ? "SqlTunnelGateway"
-            : $"SqlTunnelGateway-{instanceId}";
-    }
+    public static string ResolveServiceName(string? explicitName, string instanceId) =>
+        WindowsServiceInstallerHelper.ResolveServiceName("SqlTunnelGateway", explicitName, instanceId);
 
     private void ApplyRestrictedDirectoryAcl(string path, string serviceAccount)
     {
@@ -369,26 +298,6 @@ public sealed partial class WindowsServiceInstaller
             return;
         }
 
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        var dirInfo = new DirectoryInfo(path);
-        var security = new DirectorySecurity();
-        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-
-        const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
-        var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-        var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-
-        security.AddAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
-        security.AddAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
-        security.AddAccessRule(new FileSystemAccessRule(new NTAccount(serviceAccount), FileSystemRights.Modify, inherit, PropagationFlags.None, AccessControlType.Allow));
-
-        dirInfo.SetAccessControl(security);
+        WindowsServiceInstallerHelper.ApplyRestrictedDirectoryAcl(path, serviceAccount);
     }
-
-    [GeneratedRegex("^[a-z0-9][a-z0-9_-]{0,63}$", RegexOptions.CultureInvariant)]
-    private static partial Regex InstanceIdRegex();
 }

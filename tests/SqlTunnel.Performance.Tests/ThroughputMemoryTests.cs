@@ -20,6 +20,13 @@ public sealed class ThroughputMemoryTests
     private const double WorkingSetLimitMiB = 250.0;
     private const double IdleWorkingSetLimitMiB = 100.0;
     private const double ColdStartP95LimitMs = 5000.0;
+    // Single-host loopback regression floors (ADR-15: 2-host 1 GbE G4 gate remains >=90% comparable baseline).
+    // Localhost unencrypted loopback spikes up to ~560 MiB/s (1-stream) and ~2,340 MiB/s (10-stream), so
+    // ratio alone fluctuates around ~0.18-0.38 even when tunnel throughput hits 104-456 MiB/s; pair 0.15
+    // loopback ratio floor with explicit 1-GiB absolute mTLS throughput floors above the 76.43 MiB/s baseline.
+    private const double MinLoopbackTunneledToDirectRatio = 0.15;
+    private const double MinFull1GiBSingleStreamMiBps = 80.0;
+    private const double MinFull1GiBTenStreamMiBps = 220.0;
 
     private readonly ITestOutputHelper _output;
 
@@ -40,9 +47,12 @@ public sealed class ThroughputMemoryTests
             maxPending: 200,
             maxPerIdentity: 50);
 
-        // Warm both direct and encrypted mTLS tunneled paths so JIT and pools settle before timing.
+        // Warm both direct and encrypted mTLS tunneled paths (1-stream and 10-stream) so JIT,
+        // SChannel session caches, ThreadPool workers, and ArrayPools settle before timing.
         await RunMultiStreamEchoAsync(harness.EchoEndpoint, streamCount: 1, bytesPerStream: 64 * 1024);
         await RunMultiStreamEchoAsync(harness.GetMappingEndpoint(), streamCount: 1, bytesPerStream: 64 * 1024);
+        await RunMultiStreamEchoAsync(harness.EchoEndpoint, streamCount: 10, bytesPerStream: 64 * 1024);
+        await RunMultiStreamEchoAsync(harness.GetMappingEndpoint(), streamCount: 10, bytesPerStream: 64 * 1024);
         await harness.WaitForAllSessionsClosedAsync(TimeSpan.FromSeconds(5));
 
         ThroughputComparisonModeMetrics oneStreamMetrics = await RunComparisonModeAsync(
@@ -87,8 +97,21 @@ public sealed class ThroughputMemoryTests
 
         Assert.True(oneStreamMetrics.Sha256Verified);
         Assert.True(tenStreamMetrics.Sha256Verified);
-        Assert.True(oneStreamMetrics.TunneledToDirectRatio > 0.0);
-        Assert.True(tenStreamMetrics.TunneledToDirectRatio > 0.0);
+        Assert.True(
+            oneStreamMetrics.TunneledToDirectRatio >= MinLoopbackTunneledToDirectRatio,
+            $"1-stream ratio {oneStreamMetrics.TunneledToDirectRatio:F4} regressed below {MinLoopbackTunneledToDirectRatio:F2}.");
+        Assert.True(
+            tenStreamMetrics.TunneledToDirectRatio >= MinLoopbackTunneledToDirectRatio,
+            $"10-stream ratio {tenStreamMetrics.TunneledToDirectRatio:F4} regressed below {MinLoopbackTunneledToDirectRatio:F2}.");
+        if (full1GiB)
+        {
+            Assert.True(
+                oneStreamMetrics.TunneledMtlsMedianMiBps >= MinFull1GiBSingleStreamMiBps,
+                $"1-stream 1-GiB mTLS median {oneStreamMetrics.TunneledMtlsMedianMiBps:F2} MiB/s regressed below {MinFull1GiBSingleStreamMiBps:F1} MiB/s.");
+            Assert.True(
+                tenStreamMetrics.TunneledMtlsMedianMiBps >= MinFull1GiBTenStreamMiBps,
+                $"10-stream 1-GiB mTLS median {tenStreamMetrics.TunneledMtlsMedianMiBps:F2} MiB/s regressed below {MinFull1GiBTenStreamMiBps:F1} MiB/s.");
+        }
         Assert.Equal(0, harness.SessionRegistry.ActiveCount);
         Assert.Equal(0, harness.ActiveTrackedGatewayTaskCount);
         Assert.Equal(0, harness.ActiveTrackedEchoTaskCount);

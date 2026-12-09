@@ -8,7 +8,7 @@ Defines the externally observable behavior and acceptance conditions for local m
 
 ### Requirement: MGT-01 The management interface
 
-The management interface SHALL use local authenticated access only and provide a protected CLI path when the web host is unavailable. Release tier: P0.
+The management interface SHALL use local authenticated access only and provide a protected CLI path (including bounded pipe binary support/audit exports) when the HTTP web host is unavailable. Release tier: P0.
 
 #### Scenario: MGT-01-T01 Browser auth fails
 - **WHEN** Negotiate is unavailable
@@ -56,15 +56,15 @@ The first-run wizard SHALL validate setup prerequisites, configure approved iden
 
 ### Requirement: MGT-07 The workstation UI
 
-The workstation UI SHALL show local endpoints, per-mapping enablement, start/stop controls and copyable SSMS addresses. Release tier: P0.
+The workstation UI SHALL show local endpoints, per-mapping enablement, start/stop controls and bracket-safe copyable SSMS addresses (including `tcp:[::1],<port>` for IPv6 loopback). Release tier: P0.
 
 #### Scenario: MGT-07-T01 Copy
 - **WHEN** an enabled mapping uses local port 14331
-- **THEN** the clipboard contains tcp:127.0.0.1,14331
+- **THEN** the clipboard contains tcp:127.0.0.1,14331 (or `tcp:[::1],14331` when bound to `::1`)
 
 ### Requirement: MGT-08 The UI
 
-The UI SHALL handle loading, empty, stale, offline, permission, validation and conflict states and support keyboard navigation. Release tier: P0.
+The UI SHALL handle loading, empty, stale, offline, permission, validation and conflict states without resetting unsaved Setup Wizard edits across periodic polling and SHALL satisfy WCAG 2.2 Level AA focus, target-size, and form-error association (`aria-invalid`/`aria-describedby`) requirements. Release tier: P0.
 
 #### Scenario: MGT-08-T01 Offline
 - **WHEN** the API becomes unreachable

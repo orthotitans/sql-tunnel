@@ -20,7 +20,7 @@ Gateway and client SHALL run using the same engine in Windows service and explic
 
 ### Requirement: WIN-02 Installation
 
-Installation SHALL be idempotent and validate elevation, OS support, identity, directory ACLs, certificate access and port availability. Release tier: P0.
+Installation SHALL be idempotent and validate elevation, OS support, identity, directory ACLs, certificate access against the canonical schema `store` property (`LocalMachine` or `CurrentUser`), and port availability. Release tier: P0.
 
 #### Scenario: WIN-02-T01 Reinstall
 - **WHEN** the same version is installed again
@@ -72,7 +72,7 @@ A portable client SHALL run without installation or administrator privileges whe
 
 ### Requirement: WIN-07 The installer
 
-The installer SHALL support repair, signed offline upgrade and explicit rollback while preserving settings and access controls. Release tier: P1.
+The installer SHALL support repair, signed offline upgrade gated by persisted `features.offlineUpgrade` policy, non-destructive staged binary swap, and explicit rollback while preserving settings and access controls. Release tier: P1.
 
 #### Scenario: WIN-07-T01 Failed upgrade
 - **WHEN** the new version fails readiness

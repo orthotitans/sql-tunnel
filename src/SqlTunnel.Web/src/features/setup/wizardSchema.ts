@@ -229,19 +229,40 @@ export function isValidCidr(value: string): boolean {
 
 export type FieldErrorMap = Record<string, string>;
 
+function resolveNumericField(
+  fieldKey: string,
+  fallback: number,
+  numericText?: Readonly<Record<string, string>>,
+): number {
+  const raw = numericText?.[fieldKey];
+  if (raw === undefined) {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    return Number.NaN;
+  }
+  return Number.parseInt(trimmed, 10);
+}
+
 export function validateWizardStep(
   step: WizardStepIndex,
   config: Config,
-  options: { gatewaySecurityReviewed?: boolean } = {},
+  options: {
+    gatewaySecurityReviewed?: boolean;
+    numericText?: Readonly<Record<string, string>>;
+  } = {},
 ): FieldErrorMap {
   const errors: FieldErrorMap = {};
+  const { numericText } = options;
 
   if (step === 0) {
     if (!ID_PATTERN.test(config.instanceId)) {
       errors.instanceId =
         'Instance ID must start with lowercase alphanumeric and contain only a-z, 0-9, _ or -.';
     }
-    if (!Number.isInteger(config.management.port) || config.management.port < 1 || config.management.port > 65535) {
+    const mgmtPort = resolveNumericField('management.port', config.management.port, numericText);
+    if (!Number.isInteger(mgmtPort) || mgmtPort < 1 || mgmtPort > 65535) {
       errors['management.port'] = 'Management port must be between 1 and 65535.';
     }
     if (!config.management.adminGroup.trim()) {
@@ -277,7 +298,8 @@ export function validateWizardStep(
       if (!config.listener.bindAddress.trim()) {
         errors['listener.bindAddress'] = 'Listener bind address is required.';
       }
-      if (!Number.isInteger(config.listener.port) || config.listener.port < 1 || config.listener.port > 65535) {
+      const listenerPort = resolveNumericField('listener.port', config.listener.port, numericText);
+      if (!Number.isInteger(listenerPort) || listenerPort < 1 || listenerPort > 65535) {
         errors['listener.port'] = 'Listener port must be between 1 and 65535.';
       }
       if (config.listener.allowedSourceCidrs.length === 0) {
@@ -285,10 +307,15 @@ export function validateWizardStep(
       } else if (config.listener.allowedSourceCidrs.some((c) => !isValidCidr(c))) {
         errors['listener.allowedSourceCidrs'] = 'All allowed source CIDRs must use valid IP/prefix notation (e.g. 10.30.0.0/24).';
       }
+      const probeInterval = resolveNumericField(
+        'probeIntervalSeconds',
+        config.probeIntervalSeconds,
+        numericText,
+      );
       if (
-        !Number.isInteger(config.probeIntervalSeconds) ||
-        config.probeIntervalSeconds < 60 ||
-        config.probeIntervalSeconds > 3600
+        !Number.isInteger(probeInterval) ||
+        probeInterval < 60 ||
+        probeInterval > 3600
       ) {
         errors.probeIntervalSeconds = 'Probe interval must be between 60 and 3600 seconds.';
       }
@@ -306,7 +333,8 @@ export function validateWizardStep(
         if (!profile.host.trim()) {
           errors['profile.host'] = 'Gateway host DNS or IP is required.';
         }
-        if (!Number.isInteger(profile.port) || profile.port < 1 || profile.port > 65535) {
+        const profilePort = resolveNumericField('profile.port', profile.port, numericText);
+        if (!Number.isInteger(profilePort) || profilePort < 1 || profilePort > 65535) {
           errors['profile.port'] = 'Gateway port must be between 1 and 65535.';
         }
         if (!profile.expectedServerName.trim()) {
@@ -332,7 +360,8 @@ export function validateWizardStep(
         if (!route.host.trim()) {
           errors['route.host'] = 'Destination SQL host is required.';
         }
-        if (!Number.isInteger(route.port) || route.port < 1 || route.port > 65535) {
+        const routePort = resolveNumericField('route.port', route.port, numericText);
+        if (!Number.isInteger(routePort) || routePort < 1 || routePort > 65535) {
           errors['route.port'] = 'Destination SQL port must be between 1 and 65535.';
         }
         if (route.allowedCidrs.length === 0 || route.allowedCidrs.some((c) => !isValidCidr(c))) {
@@ -368,7 +397,8 @@ export function validateWizardStep(
         if (!ID_PATTERN.test(mapping.routeId)) {
           errors['mapping.routeId'] = 'Remote Route ID must match ^[a-z0-9][a-z0-9_-]{0,63}$.';
         }
-        if (!Number.isInteger(mapping.localPort) || mapping.localPort < 1 || mapping.localPort > 65535) {
+        const localPort = resolveNumericField('mapping.localPort', mapping.localPort, numericText);
+        if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) {
           errors['mapping.localPort'] = 'Local port must be between 1 and 65535.';
         }
       }

@@ -122,6 +122,48 @@ public sealed class TrayClientApiTests
     }
 
     [Fact]
+    public async Task CompositeTrayClientApi_HttpPreferred_FallsBackToPipeOnHttpFailure_AndFailsClosedOnAuth()
+    {
+        StatusDto pipeStatus = CreateStatus("pipe-fallback");
+        RouteSummaryDto[] pipeRoutes = [CreateRoute("m1", "127.0.0.1:14331")];
+
+        // 1. HTTP refused / disabled -> automatic fallback to Named Pipe
+        StubTrayApi pipeOk = new() { StatusResult = pipeStatus, RoutesResult = pipeRoutes };
+        StubTrayApi httpRefused = new() { Exception = new HttpRequestException("Connection refused") };
+        CompositeTrayClientApi fallbackOnHttpRefusal = new(pipeOk, httpRefused, preferPipe: false);
+
+        Assert.Equal("pipe-fallback", (await fallbackOnHttpRefusal.GetStatusAsync()).InstanceId);
+        Assert.Single(await fallbackOnHttpRefusal.ListRoutesAsync());
+        Assert.Equal(2, httpRefused.Calls);
+        Assert.Equal(2, pipeOk.Calls);
+
+        // 2. Non-caller timeout / IO failure on HTTP -> automatic fallback to Named Pipe
+        StubTrayApi httpTimeout = new() { Exception = new TaskCanceledException("Request timed out") };
+        CompositeTrayClientApi fallbackOnTimeout = new(pipeOk, httpTimeout, preferPipe: false);
+        Assert.Equal("pipe-fallback", (await fallbackOnTimeout.GetStatusAsync()).InstanceId);
+        Assert.Equal(3, pipeOk.Calls);
+
+        // 3. HTTP 401/403 authorization failure MUST fail closed without falling back to Pipe
+        StubTrayApi httpUnauth = new() { Exception = new TrayApiException("Unauthorized", 401, ErrorCode.AuthRequired) };
+        CompositeTrayClientApi failClosed401 = new(pipeOk, httpUnauth, preferPipe: false);
+        await Assert.ThrowsAsync<TrayApiException>(() => failClosed401.GetStatusAsync());
+        Assert.Equal(3, pipeOk.Calls);
+
+        StubTrayApi httpForbidden = new() { Exception = new TrayApiException("Forbidden", 403, ErrorCode.AccessDenied) };
+        CompositeTrayClientApi failClosed403 = new(pipeOk, httpForbidden, preferPipe: false);
+        await Assert.ThrowsAsync<TrayApiException>(() => failClosed403.ListRoutesAsync());
+        Assert.Equal(3, pipeOk.Calls);
+
+        // 4. Caller cancellation MUST propagate without calling Pipe
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+        StubTrayApi httpCancelled = new() { Exception = new OperationCanceledException(cts.Token) };
+        CompositeTrayClientApi callerCancel = new(pipeOk, httpCancelled, preferPipe: false);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => callerCancel.GetStatusAsync(cts.Token));
+        Assert.Equal(3, pipeOk.Calls);
+    }
+
+    [Fact]
     public async Task NamedPipeTrayClientApi_RoundTripsWithNamedPipeManagementServer()
     {
         if (!OperatingSystem.IsWindows())

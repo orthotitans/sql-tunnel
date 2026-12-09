@@ -1,5 +1,7 @@
 namespace SqlTunnel.Unit.Tests.Observability;
 
+using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
@@ -78,7 +80,7 @@ public sealed class StructuredLogEventStoreTests : IDisposable
     }
 
     [Fact]
-    public void Record_RotatesFilesAtMaxBytesAndPrunesExcessFiles()
+    public async Task Record_RotatesFilesAtMaxBytesAndPrunesExcessFiles()
     {
         var clock = new FakeClock();
         string logDir = Path.Combine(_tempRoot, "rotate-count");
@@ -92,7 +94,7 @@ public sealed class StructuredLogEventStoreTests : IDisposable
             MaxFileBytesOverride = 600
         };
 
-        using var store = new StructuredLogEventStore(options, clock);
+        await using var store = new StructuredLogEventStore(options, clock);
 
         for (int i = 0; i < 40; i++)
         {
@@ -107,13 +109,15 @@ public sealed class StructuredLogEventStoreTests : IDisposable
                 null));
         }
 
+        await store.FlushAsync();
+
         Assert.True(store.IsHealthy);
         string[] files = Directory.GetFiles(logDir, "diagnostics*.jsonl");
         Assert.InRange(files.Length, 2, 3);
         Assert.True(File.Exists(Path.Combine(logDir, "diagnostics.jsonl")));
 
         // Verify valid JSONL format with required OpenAPI LogEvent properties.
-        string[] lines = File.ReadAllLines(Path.Combine(logDir, "diagnostics.jsonl"));
+        string[] lines = ReadAllLinesShared(Path.Combine(logDir, "diagnostics.jsonl"));
         Assert.NotEmpty(lines);
         using JsonDocument doc = JsonDocument.Parse(lines[0]);
         JsonElement root = doc.RootElement;
@@ -127,7 +131,7 @@ public sealed class StructuredLogEventStoreTests : IDisposable
     }
 
     [Fact]
-    public void Record_EnforcesLoggingConfigDiagnosticFileMiBRotation()
+    public async Task Record_EnforcesLoggingConfigDiagnosticFileMiBRotation()
     {
         var clock = new FakeClock();
         string logDir = Path.Combine(_tempRoot, "rotate-1mib");
@@ -140,7 +144,7 @@ public sealed class StructuredLogEventStoreTests : IDisposable
                 DiagnosticFileCount: 5)
         };
 
-        using var store = new StructuredLogEventStore(options, clock);
+        await using var store = new StructuredLogEventStore(options, clock);
         string padding = new('a', 700);
 
         for (int i = 0; i < 1600; i++)
@@ -155,12 +159,14 @@ public sealed class StructuredLogEventStoreTests : IDisposable
                 null));
         }
 
+        await store.FlushAsync();
+
         string[] archives = Directory.GetFiles(logDir, "diagnostics-*.jsonl");
         Assert.NotEmpty(archives);
     }
 
     [Fact]
-    public void Prune_DeletesFilesOlderThanRetentionDaysViaFakeClock()
+    public async Task Prune_DeletesFilesOlderThanRetentionDaysViaFakeClock()
     {
         var clock = new FakeClock(new DateTimeOffset(2026, 11, 1, 0, 0, 0, TimeSpan.Zero));
         string logDir = Path.Combine(_tempRoot, "retention");
@@ -174,7 +180,7 @@ public sealed class StructuredLogEventStoreTests : IDisposable
             MaxFileBytesOverride = 300
         };
 
-        using var store = new StructuredLogEventStore(options, clock);
+        await using var store = new StructuredLogEventStore(options, clock);
 
         // Day 0: produce archived files.
         for (int i = 0; i < 10; i++)
@@ -183,6 +189,7 @@ public sealed class StructuredLogEventStoreTests : IDisposable
             store.Record(new LogEventRecord(clock.UtcNow, "day0.evt", LogSeverity.Info, $"Old event {i} padding text", "r1", null, null));
         }
 
+        await store.FlushAsync();
         int initialArchiveCount = Directory.GetFiles(logDir, "diagnostics-*.jsonl").Length;
         Assert.True(initialArchiveCount >= 2);
 
@@ -194,6 +201,7 @@ public sealed class StructuredLogEventStoreTests : IDisposable
             store.Record(new LogEventRecord(clock.UtcNow, "day8.evt", LogSeverity.Info, $"New event {i} padding text", "r1", null, null));
         }
 
+        await store.FlushAsync();
         string[] remainingArchives = Directory.GetFiles(logDir, "diagnostics-*.jsonl");
         Assert.All(remainingArchives, path => Assert.DoesNotContain("20261101", Path.GetFileName(path), StringComparison.Ordinal));
     }
@@ -434,5 +442,67 @@ public sealed class StructuredLogEventStoreTests : IDisposable
             using JsonDocument doc = JsonDocument.Parse(line);
             Assert.Equal("concurrent.evt", doc.RootElement.GetProperty("eventId").GetString());
         });
+    }
+
+    [Fact]
+    public async Task Record_HighThroughputConcurrentBurst_IsNonBlockingAndFlushDurablyPersists()
+    {
+        var clock = new FakeClock(new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero));
+        string logDir = Path.Combine(_tempRoot, "burst-perf");
+        var options = new StructuredLogEventStoreOptions
+        {
+            LogDirectory = logDir,
+            LoggingConfig = new LoggingConfig(DiagnosticRetentionDays: 7, DiagnosticFileMiB: 10, DiagnosticFileCount: 5)
+        };
+
+        const int Workers = 8;
+        const int PerWorker = 1_250;
+        const int TotalEvents = Workers * PerWorker;
+
+        await using var store = new StructuredLogEventStore(options, clock);
+
+        var sw = Stopwatch.StartNew();
+        await Task.WhenAll(Enumerable.Range(0, Workers).Select(worker => Task.Run(() =>
+        {
+            for (int i = 0; i < PerWorker; i++)
+            {
+                store.Record(new LogEventRecord(
+                    clock.UtcNow,
+                    "burst.evt",
+                    LogSeverity.Info,
+                    $"Worker {worker} sequence {i} Password=LeakyBurstSecret{i}",
+                    "prod-sql",
+                    null,
+                    null));
+            }
+        })));
+        sw.Stop();
+
+        Assert.True(
+            sw.Elapsed < TimeSpan.FromSeconds(5),
+            $"Non-blocking 10k concurrent Record() burst unexpectedly took {sw.Elapsed.TotalMilliseconds:F1} ms.");
+
+        await store.FlushAsync();
+
+        Assert.True(store.IsHealthy);
+        Assert.Equal(0, store.DroppedDiskEventCount);
+        Assert.Equal(TotalEvents, store.InMemoryCount);
+
+        string[] persisted = ReadAllLinesShared(Path.Combine(logDir, "diagnostics.jsonl"));
+        Assert.Equal(TotalEvents, persisted.Length);
+        Assert.DoesNotContain("LeakyBurstSecret", persisted[0], StringComparison.Ordinal);
+    }
+
+    private static string[] ReadAllLinesShared(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var reader = new StreamReader(fs, Encoding.UTF8);
+        var lines = new List<string>();
+        while (reader.ReadLine() is { } line)
+        {
+            lines.Add(line);
+        }
+
+        return [.. lines];
     }
 }

@@ -6,6 +6,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using SqlTunnel.Core.Configuration.Models;
+using SqlTunnel.Core.Configuration.Validation;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Management.Contracts;
@@ -721,6 +722,184 @@ public sealed class ManagementApiIntegrationTests
         Assert.Equal(500, response.Status);
         TunnelProblem problem = Assert.IsType<TunnelProblem>(response.Body);
         Assert.Equal(ErrorCode.InternalError, problem.Code);
+    }
+
+    [Fact]
+    public async Task ClientExportAndPreviewImport_SanitizesLocalTrust_ValidatesCerts_ReportsDiffsAndConflicts_AndMutatesZeroConfig()
+    {
+        var features = new FeaturesConfig(MultipleGateways: true, ProfileImportExport: true);
+        await using var harness = await ManagementTestHarness.CreateAsync(features, TunnelRole.Client, 8788);
+        string adminCsrf = await harness.FetchCsrfTokenAsync(AdminSid, AdminRole, port: 8788);
+
+        ClientConfig initialStored = Assert.IsType<ClientConfig>(harness.ConfigStore.Current);
+        Assert.True(initialStored.LocalTrustAccepted);
+
+        // 1. exportProfiles resets localTrustAccepted to false and normalizes IDs/fingerprints without mutating live config
+        using (HttpRequestMessage exportReq = harness.CreateAuthorizedRequest(HttpMethod.Get, "/api/v1/profiles/export", AdminSid, AdminRole))
+        {
+            using HttpResponseMessage exportResp = await harness.Client.SendAsync(exportReq);
+            Assert.Equal(HttpStatusCode.OK, exportResp.StatusCode);
+            TunnelConfig? exportedTunnel = JsonSerializer.Deserialize<TunnelConfig>(
+                await exportResp.Content.ReadAsStringAsync(),
+                TunnelJsonOptions.Default);
+            ClientConfig exported = Assert.IsType<ClientConfig>(exportedTunnel);
+            Assert.False(exported.LocalTrustAccepted);
+            Assert.Equal(initialStored.Profiles[0].Certificate.FingerprintSha256.ToUpperInvariant(), exported.Profiles[0].Certificate.FingerprintSha256);
+        }
+
+        Assert.True(Assert.IsType<ClientConfig>(harness.ConfigStore.Current).LocalTrustAccepted);
+        Assert.Equal(1, harness.ConfigStore.CurrentRevision);
+
+        // 2. previewImport with unknown certificate ('C'*64 not in CertInventory) reports UNKNOWN_CERTIFICATE and mutates zero config
+        string unknownCertJson = JsonSerializer.Serialize<TunnelConfig>(initialStored with { LocalTrustAccepted = false }, TunnelJsonOptions.Default);
+        using (HttpRequestMessage unknownCertReq = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/profiles/import-preview", AdminSid, AdminRole, adminCsrf,
+            new StringContent(unknownCertJson, Encoding.UTF8, "application/json")))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(unknownCertReq);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            ImportPreviewDto? preview = JsonSerializer.Deserialize<ImportPreviewDto>(await resp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+            Assert.NotNull(preview);
+            Assert.False(preview.Valid);
+            Assert.Null(preview.Candidate);
+            Assert.NotEmpty(preview.FieldErrors);
+            Assert.NotNull(preview.Conflicts);
+            Assert.Contains(preview.Conflicts, c => c.Code == "UNKNOWN_CERTIFICATE");
+        }
+
+        Assert.Equal(1, harness.ConfigStore.CurrentRevision);
+        Assert.Equal(initialStored, harness.ConfigStore.Current);
+
+        // 3. previewImport with eligible cert ('A'*64), revision drift, diffs, and endpoint reassignment populates all diff/warning/conflict fields
+        ProfileConfig updatedProfile = initialStored.Profiles[0] with
+        {
+            Label = "Cloud VM (Updated)",
+            Certificate = new CertificateRef(CertificateStoreLocation.LocalMachine, new string('a', 64))
+        };
+        ProfileConfig addedProfile = updatedProfile with
+        {
+            Id = "azure-dr",
+            Label = "Azure DR",
+            Host = "dr.internal.example",
+            ExpectedServerName = "dr.internal.example"
+        };
+        MappingConfig updatedMapping = initialStored.Mappings[0] with { Label = "SQL Server A (Renamed)" };
+        MappingConfig reassignedMapping = new(
+            "sql-c",
+            "SQL Server C",
+            RouteEnvironment.Staging,
+            "azure-dr",
+            "sql-c",
+            "127.0.0.1",
+            14332,
+            true);
+
+        ClientConfig validCandidate = initialStored with
+        {
+            Revision = 42,
+            LocalTrustAccepted = false,
+            Profiles = [updatedProfile, addedProfile],
+            Mappings = [updatedMapping, reassignedMapping]
+        };
+
+        string validImportJson = JsonSerializer.Serialize<TunnelConfig>(validCandidate, TunnelJsonOptions.Default);
+        using (HttpRequestMessage validReq = harness.CreateAuthorizedRequest(
+            HttpMethod.Post, "/api/v1/profiles/import-preview", AdminSid, AdminRole, adminCsrf,
+            new StringContent(validImportJson, Encoding.UTF8, "application/json")))
+        {
+            using HttpResponseMessage resp = await harness.Client.SendAsync(validReq);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            ImportPreviewDto? preview = JsonSerializer.Deserialize<ImportPreviewDto>(await resp.Content.ReadAsStringAsync(), TunnelJsonOptions.Default);
+            Assert.NotNull(preview);
+            Assert.True(preview.Valid);
+            ClientConfig normalized = Assert.IsType<ClientConfig>(preview.Candidate);
+            Assert.Equal(1, normalized.Revision);
+            Assert.False(normalized.LocalTrustAccepted);
+            Assert.Equal(new string('A', 64), normalized.Profiles[0].Certificate.FingerprintSha256);
+
+            Assert.Equal(["azure-dr"], preview.AddedProfileIds);
+            Assert.Equal(["cloud-vm"], preview.UpdatedProfileIds);
+            Assert.Equal(["sql-c"], preview.AddedMappingIds);
+            Assert.Equal(["sql-a"], preview.UpdatedMappingIds);
+
+            Assert.NotNull(preview.Warnings);
+            Assert.Contains(preview.Warnings, w => w.Contains("localTrustAccepted is false", StringComparison.Ordinal));
+            Assert.Contains(preview.Warnings, w => w.Contains("revision", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(preview.Warnings, w => w.Contains("sql-b", StringComparison.Ordinal));
+
+            Assert.NotNull(preview.Conflicts);
+            Assert.Contains(preview.Conflicts, c => c.Code == "ENDPOINT_REASSIGNMENT");
+        }
+
+        Assert.Equal(1, harness.ConfigStore.CurrentRevision);
+        Assert.Equal(initialStored, harness.ConfigStore.Current);
+
+        // 4. previewImport against ineligible cert fails with INELIGIBLE_CERTIFICATE
+        var clock = new SqlTunnel.TestFixtures.FakeClock();
+        string fpA = new('A', 64);
+        var ineligibleInventory = new FakeCertificateInventory(
+        [
+            new(fpA, CertificateStoreLocation.LocalMachine, "CN=ineligible", clock.UtcNow.AddDays(-10), clock.UtcNow.AddDays(30), HasAccessibleKey: false, Eligible: false)
+        ]);
+        var clientCfgStore = new FakeConfigStore(initialStored);
+        using var dispatcher = new SqlTunnel.Management.Endpoints.ManagementCommandDispatcher(
+            clock,
+            clientCfgStore,
+            new ConfigValidator(),
+            new FakePolicyStore(initialStored),
+            new FakeRouteRegistry([]),
+            new FakeSessionRegistry([]),
+            ineligibleInventory,
+            new FakeLogEventStore([]),
+            new FakeAuditSink(),
+            new TimeoutDiagnosticProbe(),
+            new FakeLifecycleController(clock, clientCfgStore, new FakeSessionRegistry([]), new FakeAuditSink(), new FakeLogEventStore([])),
+            new StubCsrfIssuer(),
+            new ConfigValidationContext(features, RequireLocalTrustAccepted: true));
+
+        ClientConfig certCandidate = initialStored with
+        {
+            Profiles = [initialStored.Profiles[0] with { Certificate = new CertificateRef(CertificateStoreLocation.LocalMachine, fpA) }]
+        };
+        JsonElement certCandidateJson = JsonSerializer.SerializeToElement<TunnelConfig>(certCandidate, TunnelJsonOptions.Default);
+        ManagementCommandResponse ineligibleResp = await dispatcher.DispatchAsync(
+            new ManagementCommandRequest(1, OperationIds.PreviewImport, Body: certCandidateJson),
+            new AuthIdentity(AdminSid, @"DOMAIN\admin", ManagementRole.Admin, false),
+            CancellationToken.None);
+
+        Assert.Equal(200, ineligibleResp.Status);
+        ImportPreviewDto ineligibleDto = Assert.IsType<ImportPreviewDto>(ineligibleResp.Body);
+        Assert.False(ineligibleDto.Valid);
+        Assert.Null(ineligibleDto.Candidate);
+        Assert.NotNull(ineligibleDto.Conflicts);
+        Assert.Contains(ineligibleDto.Conflicts, c => c.Code == "INELIGIBLE_CERTIFICATE");
+    }
+
+    [Fact]
+    public async Task PutConfig_DeletingProtectedRoute_RequiresProductionConfirmation()
+    {
+        var features = new FeaturesConfig(ProductionProtection: true);
+        await using var harness = await ManagementTestHarness.CreateAsync(features);
+        string adminCsrf = await harness.FetchCsrfTokenAsync(AdminSid, AdminRole);
+
+        GatewayConfig current = ManagementTestHarness.CreateSampleGatewayConfig(features);
+        GatewayConfig deletedProtected = current with
+        {
+            Routes = [current.Routes[1], current.Routes[2]],
+            Identities = [current.Identities[0] with { AllowedRouteIds = ["sql-b"] }]
+        };
+
+        string json = JsonSerializer.Serialize<TunnelConfig>(deletedProtected, TunnelJsonOptions.Default);
+        using (HttpRequestMessage req = harness.CreateAuthorizedRequest(
+            HttpMethod.Put, "/api/v1/config", AdminSid, AdminRole, adminCsrf,
+            new StringContent(json, Encoding.UTF8, "application/json")))
+        {
+            req.Headers.TryAddWithoutValidation("If-Match", "\"1\"");
+            using HttpResponseMessage resp = await harness.Client.SendAsync(req);
+            await AssertProblemResponseAsync(resp, (HttpStatusCode)428, ErrorCode.PreconditionRequired);
+        }
+
+        Assert.Equal(1, harness.ConfigStore.CurrentRevision);
     }
 
     private static void AssertExplicitNull(JsonElement element, string propertyName)

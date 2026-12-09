@@ -12,6 +12,9 @@ using SqlTunnel.Core.Persistence;
 using SqlTunnel.Core.Policy;
 using SqlTunnel.Core.Security;
 using SqlTunnel.Core.Sessions;
+using SqlTunnel.Management.Auth;
+using SqlTunnel.Management.Endpoints;
+using SqlTunnel.Management.Hosting;
 using SqlTunnel.Transport.Health;
 using SqlTunnel.Transport.Relay;
 
@@ -163,6 +166,27 @@ public static class GatewayServiceCollectionExtensions
         services.TryAddSingleton<IDiagnosticProbe>(sp => sp.GetRequiredService<DiagnosticProbeService>());
 
         services.TryAddSingleton<GatewayListenerManager>();
+        services.TryAddSingleton(sp => ManagementAuthPipeFactories.CreateCsrfTokenService(sp.GetRequiredService<IClock>()));
+        services.TryAddSingleton<ICsrfTokenIssuer>(sp =>
+            new GatewayLifecycleController.PipeCsrfIssuerAdapter(sp.GetRequiredService<CsrfTokenService>()));
+        services.TryAddSingleton<IManagementCommandDispatcher>(sp => new ManagementCommandDispatcher(
+            sp.GetRequiredService<IClock>(),
+            sp.GetRequiredService<IConfigStore>(),
+            sp.GetRequiredService<IConfigValidator>(),
+            sp.GetRequiredService<IPolicyStore>(),
+            sp.GetRequiredService<IRouteRegistry>(),
+            sp.GetRequiredService<ISessionRegistry>(),
+            sp.GetRequiredService<ICertificateInventory>(),
+            sp.GetRequiredService<ILogEventStore>(),
+            sp.GetRequiredService<IAuditSink>(),
+            sp.GetRequiredService<IDiagnosticProbe>(),
+            sp.GetRequiredService<IServiceLifecycleController>(),
+            sp.GetRequiredService<ICsrfTokenIssuer>(),
+            sp.GetRequiredService<ConfigValidationContext>()));
+        services.TryAddSingleton(sp => new Lazy<CsrfTokenService>(sp.GetRequiredService<CsrfTokenService>));
+        services.TryAddSingleton(sp => new Lazy<ICsrfTokenIssuer>(sp.GetRequiredService<ICsrfTokenIssuer>));
+        services.TryAddSingleton(sp => new Lazy<IManagementCommandDispatcher>(sp.GetRequiredService<IManagementCommandDispatcher>));
+
         services.TryAddSingleton<GatewayLifecycleController>();
         services.TryAddSingleton<IServiceLifecycleController>(sp => sp.GetRequiredService<GatewayLifecycleController>());
 

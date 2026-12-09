@@ -1,12 +1,9 @@
 namespace SqlTunnel.Client.Cli;
 
-using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using System.Security.AccessControl;
-using System.Security.Principal;
 using System.ServiceProcess;
 using SqlTunnel.Client.Hosting;
 using SqlTunnel.Core.Configuration.Models;
@@ -15,6 +12,7 @@ using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
 using SqlTunnel.Core.Persistence;
 using SqlTunnel.Core.Security;
+using SqlTunnel.Windows.Shared;
 
 /// <summary>
 /// Idempotent Windows Service installer and uninstaller for <c>SqlTunnel.Client.exe</c>
@@ -22,7 +20,7 @@ using SqlTunnel.Core.Security;
 /// </summary>
 public static class WindowsServiceInstaller
 {
-    public const int MinimumWindowsBuild = 14393;
+    public const int MinimumWindowsBuild = WindowsServiceInstallerHelper.MinimumWindowsBuild;
 
     public static async Task<int> InstallAsync(
         ClientCliOptions cli,
@@ -121,34 +119,28 @@ public static class WindowsServiceInstaller
             return (int)CliExitCode.InstallOrUpgradeFailure;
         }
 
-        string serviceAccount = $"NT SERVICE\\{paths.ServiceName}";
+        string serviceAccount = WindowsServiceInstallerHelper.BuildServiceAccountName(paths.ServiceName);
 
         try
         {
-            Directory.CreateDirectory(paths.DataRoot);
-            Directory.CreateDirectory(paths.LogsDirectory);
-            Directory.CreateDirectory(paths.AuditDirectory);
+            WindowsServiceInstallerHelper.EnsureDirectoriesCreated(
+                paths.DataRoot,
+                paths.LogsDirectory,
+                paths.AuditDirectory);
 
-            if (!string.IsNullOrWhiteSpace(sourceConfig) &&
-                File.Exists(sourceConfig) &&
-                !File.Exists(targetSettingsPath))
-            {
-                File.Copy(sourceConfig, targetSettingsPath, overwrite: false);
-            }
+            WindowsServiceInstallerHelper.CopySeedConfigIfTargetMissing(sourceConfig, targetSettingsPath);
 
-            string binPath = $"\"{exePath}\" --config \"{targetSettingsPath}\" --data-root \"{paths.DataRoot}\"";
+            string binPath = WindowsServiceInstallerHelper.BuildServiceBinaryCommand(exePath, targetSettingsPath, paths.DataRoot);
             bool exists = ServiceExists(paths.ServiceName);
-            string verb = exists ? "config" : "create";
 
-            int scExit = await RunScAsync(
-                [
-                    verb,
+            int scExit = await RunScLoggedAsync(
+                WindowsServiceInstallerHelper.BuildServiceCreateOrUpdateArgs(
+                    exists,
                     paths.ServiceName,
-                    "binPath=", binPath,
-                    "start=", "delayed-auto",
-                    "obj=", serviceAccount,
-                    "DisplayName=", $"SQL Tunnel Client ({paths.InstanceId})"
-                ],
+                    binPath,
+                    "delayed-auto",
+                    serviceAccount,
+                    $"SQL Tunnel Client ({paths.InstanceId})"),
                 stderr,
                 cancellationToken).ConfigureAwait(false);
 
@@ -157,11 +149,11 @@ public static class WindowsServiceInstaller
                 return (int)CliExitCode.InstallOrUpgradeFailure;
             }
 
-            _ = await RunScAsync(["sidtype", paths.ServiceName, "unrestricted"], stderr, cancellationToken).ConfigureAwait(false);
-            _ = await RunScAsync(["description", paths.ServiceName, $"SQL Tunnel Gateway v2 Client service (instance '{paths.InstanceId}')."], stderr, cancellationToken).ConfigureAwait(false);
+            _ = await RunScLoggedAsync(["sidtype", paths.ServiceName, "unrestricted"], stderr, cancellationToken).ConfigureAwait(false);
+            _ = await RunScLoggedAsync(["description", paths.ServiceName, $"SQL Tunnel Gateway v2 Client service (instance '{paths.InstanceId}')."], stderr, cancellationToken).ConfigureAwait(false);
 
-            int failExit = await RunScAsync(
-                ["failure", paths.ServiceName, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/60000"],
+            int failExit = await RunScLoggedAsync(
+                WindowsServiceInstallerHelper.BuildFailureRecoveryArgs(paths.ServiceName),
                 stderr,
                 cancellationToken).ConfigureAwait(false);
 
@@ -170,11 +162,11 @@ public static class WindowsServiceInstaller
                 return (int)CliExitCode.InstallOrUpgradeFailure;
             }
 
-            _ = await RunScAsync(["failureflag", paths.ServiceName, "1"], stderr, cancellationToken).ConfigureAwait(false);
+            _ = await RunScLoggedAsync(["failureflag", paths.ServiceName, "1"], stderr, cancellationToken).ConfigureAwait(false);
 
-            ApplyRestrictedDirectoryAcl(paths.DataRoot, serviceAccount);
-            ApplyRestrictedDirectoryAcl(paths.LogsDirectory, serviceAccount);
-            ApplyRestrictedDirectoryAcl(paths.AuditDirectory, serviceAccount);
+            WindowsServiceInstallerHelper.ApplyRestrictedDirectoryAcl(paths.DataRoot, serviceAccount);
+            WindowsServiceInstallerHelper.ApplyRestrictedDirectoryAcl(paths.LogsDirectory, serviceAccount);
+            WindowsServiceInstallerHelper.ApplyRestrictedDirectoryAcl(paths.AuditDirectory, serviceAccount);
 
             var eventSink = new WindowsEventLogSink(WindowsEventLogSink.DefaultEventSource, isPortable: false);
             _ = eventSink.TryEnsureEventSourceRegistered();
@@ -241,7 +233,7 @@ public static class WindowsServiceInstaller
                     controller.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(15));
                 }
 
-                int deleteExit = await RunScAsync(["delete", paths.ServiceName], stderr, cancellationToken).ConfigureAwait(false);
+                int deleteExit = await RunScLoggedAsync(["delete", paths.ServiceName], stderr, cancellationToken).ConfigureAwait(false);
                 if (deleteExit != 0)
                 {
                     return (int)CliExitCode.InstallOrUpgradeFailure;
@@ -273,23 +265,8 @@ public static class WindowsServiceInstaller
         return (int)CliExitCode.Success;
     }
 
-    public static bool IsAdministrator()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
-        return IsWindowsAdministrator();
-    }
-
-    [SupportedOSPlatform("windows")]
-    private static bool IsWindowsAdministrator()
-    {
-        using WindowsIdentity identity = WindowsIdentity.GetCurrent();
-        var principal = new WindowsPrincipal(identity);
-        return principal.IsInRole(WindowsBuiltInRole.Administrator);
-    }
+    public static bool IsAdministrator() =>
+        WindowsServiceInstallerHelper.IsCurrentProcessAdministrator();
 
     [SupportedOSPlatform("windows")]
     private static bool ServiceExists(string serviceName)
@@ -373,51 +350,17 @@ public static class WindowsServiceInstaller
         }
     }
 
-    [SupportedOSPlatform("windows")]
-    private static void ApplyRestrictedDirectoryAcl(string path, string serviceAccount)
-    {
-        var security = new DirectorySecurity();
-        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-
-        const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
-        var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-        var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-
-        security.AddAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
-        security.AddAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
-        security.AddAccessRule(new FileSystemAccessRule(new NTAccount(serviceAccount), FileSystemRights.Modify, inherit, PropagationFlags.None, AccessControlType.Allow));
-
-        new DirectoryInfo(path).SetAccessControl(security);
-    }
-
-    private static async Task<int> RunScAsync(
+    private static async Task<int> RunScLoggedAsync(
         string[] args,
         TextWriter stderr,
         CancellationToken cancellationToken)
     {
-        var psi = new ProcessStartInfo("sc.exe")
+        ScmExecutionResult result = await WindowsServiceInstallerHelper.RunScAsync(args, cancellationToken).ConfigureAwait(false);
+        if (result.ExitCode != 0)
         {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        foreach (string arg in args)
-        {
-            psi.ArgumentList.Add(arg);
+            stderr.WriteLine($"sc.exe {args[0]} failed (exit {result.ExitCode}): {result.Output}".Trim());
         }
 
-        using Process process = Process.Start(psi)
-            ?? throw new InvalidOperationException("Failed to start sc.exe.");
-        string output = await process.StandardOutput.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
-        string errOut = await process.StandardError.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
-        await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-
-        if (process.ExitCode != 0)
-        {
-            stderr.WriteLine($"sc.exe {args[0]} failed (exit {process.ExitCode}): {output} {errOut}".Trim());
-        }
-
-        return process.ExitCode;
+        return result.ExitCode;
     }
 }

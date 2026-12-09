@@ -6,10 +6,14 @@ export interface CertificatesTabProps {
   apiClient: SqlTunnelApiClient;
 }
 
+export const MAX_CERT_PAGES = 100;
+
 export type ExpirySeverity = 'expired' | 'critical' | 'warning' | 'ok';
+export type ExpiryTier = 'expired' | 'critical-7d' | 'warning-14d' | 'warning-30d' | 'ok' | 'unknown';
 
 export interface ExpiryAssessment {
   readonly severity: ExpirySeverity;
+  readonly tier: ExpiryTier;
   readonly daysRemaining: number;
   readonly icon: string;
   readonly label: string;
@@ -20,6 +24,7 @@ export function assessCertificateExpiry(notAfterIso: string, nowMs = Date.now())
   if (Number.isNaN(expiresMs)) {
     return {
       severity: 'warning',
+      tier: 'unknown',
       daysRemaining: 0,
       icon: '!',
       label: 'Unknown expiration date',
@@ -29,6 +34,7 @@ export function assessCertificateExpiry(notAfterIso: string, nowMs = Date.now())
   if (diffMs <= 0) {
     return {
       severity: 'expired',
+      tier: 'expired',
       daysRemaining: 0,
       icon: '✕',
       label: 'EXPIRED',
@@ -38,14 +44,25 @@ export function assessCertificateExpiry(notAfterIso: string, nowMs = Date.now())
   if (daysRemaining <= 7) {
     return {
       severity: 'critical',
+      tier: 'critical-7d',
       daysRemaining,
       icon: '‼',
       label: `CRITICAL: Expires in ${daysRemaining}d (<=7d)`,
     };
   }
+  if (daysRemaining <= 14) {
+    return {
+      severity: 'warning',
+      tier: 'warning-14d',
+      daysRemaining,
+      icon: '!',
+      label: `WARNING: Expires in ${daysRemaining}d (<=14d)`,
+    };
+  }
   if (daysRemaining <= 30) {
     return {
       severity: 'warning',
+      tier: 'warning-30d',
       daysRemaining,
       icon: '!',
       label: `WARNING: Expires in ${daysRemaining}d (<=30d)`,
@@ -53,6 +70,7 @@ export function assessCertificateExpiry(notAfterIso: string, nowMs = Date.now())
   }
   return {
     severity: 'ok',
+    tier: 'ok',
     daysRemaining,
     icon: '✓',
     label: `Valid (${daysRemaining}d remaining)`,
@@ -63,6 +81,7 @@ export function CertificatesTab({ apiClient }: CertificatesTabProps) {
   const [certs, setCerts] = useState<readonly CertificateSummary[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<Problem | string | null>(null);
+  const [paginationWarning, setPaginationWarning] = useState<string | null>(null);
   const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(null);
   const hasLoadedRef = useRef<boolean>(false);
 
@@ -70,17 +89,36 @@ export function CertificatesTab({ apiClient }: CertificatesTabProps) {
     async (signal?: AbortSignal) => {
       setLoading(true);
       setError(null);
+      setPaginationWarning(null);
       try {
         const collected: CertificateSummary[] = [];
+        const seenCursors = new Set<string>();
         let cursor: string | undefined;
+        let pageCount = 0;
+        let stopReason: string | null = null;
+
         do {
+          if (pageCount >= MAX_CERT_PAGES) {
+            stopReason = `Certificate pagination stopped after reaching the ${MAX_CERT_PAGES}-page safety limit.`;
+            break;
+          }
           const page = await apiClient.listCertificates({ limit: 200, cursor, signal });
           if (signal?.aborted) return;
           collected.push(...page.items);
-          cursor = page.nextCursor ?? undefined;
+          pageCount += 1;
+          const next = page.nextCursor || undefined;
+          if (next) {
+            if (seenCursors.has(next)) {
+              stopReason = 'Certificate pagination stopped after detecting a repeating cursor.';
+              break;
+            }
+            seenCursors.add(next);
+          }
+          cursor = next;
         } while (cursor);
 
         setCerts(collected);
+        setPaginationWarning(stopReason);
         hasLoadedRef.current = true;
         setLastLoadedAt(new Date().toISOString());
       } catch (err) {
@@ -111,11 +149,15 @@ export function CertificatesTab({ apiClient }: CertificatesTabProps) {
     expiry: assessCertificateExpiry(cert.notAfter, nowMs),
   }));
 
-  const expiredList = assessed.filter((x) => x.expiry.severity === 'expired');
-  const criticalList = assessed.filter((x) => x.expiry.severity === 'critical');
-  const warningList = assessed.filter((x) => x.expiry.severity === 'warning');
+  const expiredList = assessed.filter((x) => x.expiry.tier === 'expired');
+  const criticalList = assessed.filter((x) => x.expiry.tier === 'critical-7d');
+  const warning14List = assessed.filter((x) => x.expiry.tier === 'warning-14d');
+  const warning30List = assessed.filter((x) => x.expiry.tier === 'warning-30d');
   const hasAnyAlert =
-    expiredList.length > 0 || criticalList.length > 0 || warningList.length > 0;
+    expiredList.length > 0 ||
+    criticalList.length > 0 ||
+    warning14List.length > 0 ||
+    warning30List.length > 0;
 
   return (
     <div className="settings-panel">
@@ -161,6 +203,16 @@ export function CertificatesTab({ apiClient }: CertificatesTabProps) {
         </div>
       )}
 
+      {paginationWarning && (
+        <div
+          className="settings-banner settings-banner-warn"
+          role="status"
+          data-testid="cert-pagination-warning"
+        >
+          <strong>[PAGINATION GUARD]</strong> {paginationWarning}
+        </div>
+      )}
+
       {hasAnyAlert && (
         <div
           className={`settings-banner ${
@@ -174,7 +226,8 @@ export function CertificatesTab({ apiClient }: CertificatesTabProps) {
           <strong>[CERTIFICATE EXPIRY ALERT]</strong>{' '}
           {expiredList.length > 0 && `${expiredList.length} expired. `}
           {criticalList.length > 0 && `${criticalList.length} critical (<=7 days). `}
-          {warningList.length > 0 && `${warningList.length} warning (<=30 days). `}
+          {warning14List.length > 0 && `${warning14List.length} warning (<=14 days). `}
+          {warning30List.length > 0 && `${warning30List.length} warning (<=30 days). `}
           Rotate affected certificates out of band via organizational PKI without dropping
           unaffected sessions.
         </div>

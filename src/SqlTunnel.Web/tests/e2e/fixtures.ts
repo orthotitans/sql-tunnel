@@ -530,8 +530,23 @@ export async function assertZeroHorizontalOverflow(page: Page, contextLabel: str
   ).toBeLessThanOrEqual(metrics.innerWidth);
 }
 
+export function resolvePreviewOrigin(): string {
+  const origin =
+    process.env.SQLTUNNEL_WEB_URL?.trim() ||
+    process.env.SQLTUNNEL_PREVIEW_ORIGIN?.trim() ||
+    (process.env.PW_PREVIEW_PORT?.trim()
+      ? `http://127.0.0.1:${process.env.PW_PREVIEW_PORT.trim()}`
+      : '');
+  if (!origin) {
+    throw new Error(
+      'Preview origin is not configured. Run via Playwright config or set SQLTUNNEL_WEB_URL / PW_PREVIEW_PORT.',
+    );
+  }
+  return origin;
+}
+
 export async function startServer(state: TestServerState): Promise<SqlTunnelTestServer> {
-  const previewOrigin = process.env.SQLTUNNEL_WEB_URL ?? 'http://127.0.0.1:4173';
+  const previewOrigin = resolvePreviewOrigin();
   const server = new SqlTunnelTestServer(state, previewOrigin);
   await server.start();
   return server;

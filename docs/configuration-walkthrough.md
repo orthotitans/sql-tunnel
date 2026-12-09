@@ -37,14 +37,15 @@
 
 SQL Tunnel Gateway v2 establishes an end-to-end mutually authenticated TLS (`mTLS`) TCP-forwarding channel (`STG1` binary framing) from an analyst/DBA workstation (`SqlTunnel.Client`) to a remote gateway host (`SqlTunnel.Gateway`) and onward to approved SQL Server destinations.
 
-```text
-+-----------------------------------+           mTLS 1.2/1.3 (STG1)            +-----------------------------------+          Approved CIDR / Port          +------------------------+
-|  Workstation (SqlTunnel.Client)   |   TcpTls (ALPN: sqltunnel/1) or          |   Gateway Host (SqlTunnel.Gateway)|   ============================>   |  SQL Server Target     |
-|  - SSMS / App -> 127.0.0.1:14331  |   WSS (/tunnel/v1, sub: sqltunnel.v1)    |   - Listener: <private-ip>:7443   |   Egress TCP (TLS inside SQL)     |  sql-prod-01:1433      |
-|  - Management UI: 127.0.0.1:8788  |  =====================================>  |   - Management UI: 127.0.0.1:8787 |                                   |  (SQL Auth / Kerberos) |
-|  - Tray Companion: SqlTunnel.Tray |     Client Cert + Online CRL/OCSP        |   - Route & Identity Allowlists   |                                   +------------------------+
-+-----------------------------------+                                          +-----------------------------------+
-```
+![Zero-Trust SQL Tunnel Topology](images/diagrams/architecture-topology.png)
+
+> **Diagram Formats:** [Low-Bandwidth SVG (18 KB)](images/diagrams/architecture-topology.svg) · [Interactive HTML](diagrams/architecture-topology.html)
+
+### End-to-End Handshake & 7-Stage Boundary
+
+![mTLS and STG1 Handshake Sequence](images/diagrams/mtls-handshake-sequence.png)
+
+> **Diagram Formats:** [Low-Bandwidth SVG (13 KB)](images/diagrams/mtls-handshake-sequence.svg) · [Interactive HTML](diagrams/mtls-handshake-sequence.html)
 
 ### Core Security Invariants (Default-Deny)
 
@@ -199,20 +200,43 @@ When a newly installed host has no routes/mappings configured (or when reconfigu
 - When `prod` or `protected` routes are present, check **Production Change Confirmation (`SEC-12`)**.
 - Click **Validate Configuration** (`POST /api/v1/config/validate`) first. **Apply Configuration** (`PUT /api/v1/config` with `X-CSRF-Token`, `If-Match`, and `X-Confirm-Production: true` when required) stays disabled until server validation returns **Validation Passed**.
 
-### 3.4 Equivalent Declarative JSON & Named Pipe CLI Commands
+### 3.4 Complete Mock Configuration Reference (`config/*.mock.json`) & CLI Validation
 
-Every UI wizard action has a deterministic JSON and Named Pipe CLI equivalent using [config/gateway.example.json](../config/gateway.example.json) and [config/client.example.json](../config/client.example.json).
+For minimal P0 starter templates (all 17 P1 capabilities defaulted to `false`), inspect [config/gateway.example.json](../config/gateway.example.json) and [config/client.example.json](../config/client.example.json).
+
+To inspect **every P0 and P1 setting** side-by-side—matching the mock lab data rendered in every screenshot across this guide—review the validated P0+P1 showcase files [config/gateway.mock.json](../config/gateway.mock.json) and [config/client.mock.json](../config/client.mock.json):
+
+![Mock Configuration Wiring and Feature Scope](images/diagrams/mock-config-wiring.png)
+
+> **Diagram Formats:** [Low-Bandwidth SVG (14 KB)](images/diagrams/mock-config-wiring.svg) · [Interactive HTML](diagrams/mock-config-wiring.html)
+
+#### Complete Section-by-Section Configuration Breakdown
+
+| JSON Block | Gateway Mock Value (`gateway.mock.json`) | Client Mock Value (`client.mock.json`) | Rules, Ranges & Cross-Host Wiring |
+|---|---|---|---|
+| **`schemaVersion`, `revision`, `instanceId`** | `1`, `7`, `"gw-east-01"` | `1`, `4`, `"dba-workstation-04"` | `schemaVersion` must be `1`. `revision` increments atomically on every `If-Match` save. `instanceId` matches `^[a-z0-9][a-z0-9_-]{0,63}$`. |
+| **`management`** | `127.0.0.1:8787`, `SqlTunnelAdmins` / `SqlTunnelOperators` | `127.0.0.1:8788`, `SqlTunnelAdmins` / `SqlTunnelOperators` | Loopback-only (`127.0.0.1` or `::1` when `features.ipv6: true`). Separates admin mutations from read-only operators. |
+| **`limits`** | `maxSessions: 100`, `maxPending: 20`, `maxPerIdentity: 20`, `acceptBacklog: 128`, timeouts `5s/3s/10s/20s/18s`, drains `5s/10s`, keepalive `60s/15s x4` | Same explicit bounded policy | Enforces server & client ceiling protection: `maxSessions` (`1–1000`), `maxPending` (`1–100`), `maxPerIdentity` (`1–1000`), `handshakeSeconds` (`1–30`), `requestSeconds` (`1–15`), `targetConnectSeconds` (`1–60`), `clientSetupSeconds`/`gatewaySetupSeconds` (`3–120`), `halfCloseDrainSeconds` (`1–30`), `stopDrainSeconds` (`1–60`). |
+| **`logging`** | `diagnosticRetentionDays: 14`, `10 MiB x 10 files`, `auditRetentionDays: 90`, `auditMaxMiB: 1024` | Identical retention contract | Diagnostic retention (`1–90` days, `1–100` MiB, `1–100` files); tamper-evident JSONL hash-chained audit logs (`1–3650` days, `10–100000` MiB). |
+| **`features` (P0/P1/P2)** | P1 server flags `true`; Client-only flags (`multipleGateways`, `connectionStrings`, `marsQualified`, `tray`) `false`; `secondaryGateway: false` | P1 client flags `true` (`marsQualified: false` unless host opts in with `--allow-mars-qualified`); `secondaryGateway: false` | `ConfigValidator` validates enabled P1 flags against each binary's supported host capabilities. **P2** (`secondaryGateway`, `NET-06` RDP channel, `SQL-07` AG redirection) stays locked (`false`). |
+| **`listener` / `profiles[]`** | `10.20.0.10:7443`, `TcpTls`, `allowedSourceCidrs: ["10.30.0.0/24", "10.32.4.0/24"]`, leaf `7A1D...1024`, root `4F9C...A5C7`, `Online` CRL | `profiles[0]` (`gw-east-01`, `TcpTls`), `profiles[1]` (`gw-west-dr`, `WebSocket` `/tunnel/v1`), `expectedServerName` matching Gateway SAN | Client leaf `certificate.fingerprintSha256` (`2C4E...1E04`) must appear in Gateway `identities[].fingerprints`; both hosts share trusted Root CA `4F9C...A5C7` with `revocationMode: "Online"`. |
+| **`routes[]` / `mappings[]`** | `sql-prod-01` (`protected: true`, `quota: 40`, CIDR `10.20.1.0/24`), `sql-analytics-02` (`staging`, `quota: 25`, CIDR `10.20.2.0/24`), `sql-dev-sandbox` (`dev`, CIDR `10.20.3.0/24`) | Local loopback bindings `127.0.0.1:14331..14333`, mapping `routeId` -> Gateway `routes[].id`, `sqlExpectedServerName` + optional `sqlServerSpn` | `quota` is an integer cap (`1–1000` concurrent sessions per route). Client requires `localTrustAccepted: true` (`SEC-08`) because loopback ports share workstation OS visibility. |
+| **`identities[]` & `probeIntervalSeconds`** | `dba-workstation-04` -> all 3 routes; `bi-etl-runner-02` -> `sql-analytics-02` only; `probeIntervalSeconds: 60` | Authorized via Client mTLS certificate | Default-deny identity policy isolates ETL workstations from production databases even over the same gateway host. |
+
+Verify the mock configurations directly against the compiled Gateway and Client host validators (zero mocks, real schema + host capability enforcement):
 
 ```powershell
-# 1. Offline schema & policy validation (does NOT mutate state):
-.\SqlTunnel.Gateway.exe --validate-config --config C:\staging\gateway.settings.json --json
-.\SqlTunnel.Client.exe  --validate-config --config C:\staging\client.settings.json  --json
+# 1. Offline schema & host-capability validation using real host binaries:
+dotnet run --project src/SqlTunnel.Gateway -c Release -- --validate-config --config config/gateway.mock.json --json
+dotnet run --project src/SqlTunnel.Client  -c Release -- --validate-config --config config/client.mock.json --json
 
-# 2. Query live service status over the protected local Named Pipe:
+# 2. Validate production starter configs & live Named Pipe admin operations:
+.\SqlTunnel.Gateway.exe --validate-config --config config/gateway.example.json --json
+.\SqlTunnel.Client.exe  --validate-config --config config/client.example.json --json
+
+# 3. Query live service status & config revision over the protected local Named Pipe:
 .\SqlTunnel.Gateway.exe --status --json
 .\SqlTunnel.Client.exe  admin status --json
-
-# 3. Inspect current live configuration & revision:
 .\SqlTunnel.Gateway.exe admin config get --json
 
 # 4. Validate and apply an updated declarative config atomically with optimistic concurrency:
@@ -227,19 +251,23 @@ Every UI wizard action has a deterministic JSON and Named Pipe CLI equivalent us
 
 ## 4. Day-2 Operations & Help Reference (SOP)
 
-### 4.1 Gateway Overview & Health Dashboard
+### 4.1 Gateway & Client Overviews (`Overview`)
 
 ![Gateway Overview Dashboard](images/walkthrough/01-gateway-overview.png)
 
-The **Overview** view displays four live KPI cards (`Service Health`, `Active Sessions`, `Routes Reachability`, `Certificates`), proactive **Certificate Alerts** (`<=30d` notice, `<=14d` warning, `<=7d` critical, expired, or ineligible), and the **Routes / Mappings Status** summary table with one-click **Probe** links.
+![Client Workstation Overview Dashboard](images/walkthrough/01b-client-overview.png)
+
+The **Overview** view displays four live KPI cards (`Service Health`, `Active Sessions`, `Routes / Mappings Reachability`, `Certificates`), proactive **Certificate Alerts** (`<=30d` notice, `<=14d` warning, `<=7d` critical, expired, or ineligible), and the status summary table—including one-click **Copy `127.0.0.1:14331`** and **Probe** actions on Client workstations.
 - Note: **Zero active sessions** indicates idle SQL traffic—it does **not** mean a route or mapping is disabled.
 
-### 4.2 Routes & Local Mappings Management
+### 4.2 Gateway Routes & Client Local Mappings Management
+
+![Gateway Routes Management View](images/walkthrough/16-gateway-routes.png)
 
 ![Client Local Mappings View](images/walkthrough/08-client-mappings-routes.png)
 
 Navigate to **Routes** (Gateway) or **Mappings** (Client) to search by ID/label/endpoint/environment, filter by reachability (`Reachable`, `Unavailable`, `Denied`, `Circuit Open`, `Stale`, `Unknown`), group by **Environment** or **Gateway Profile**, or create/edit/disable/delete entries.
-- Each card uses **non-color-only badges** (icon + text: `✓ Reachable`, `● Bound`, `◷ Stale`, `⧗ Draining until ...`) and shows the last probe timestamp, source (`probe` vs `observed`), active session count, and `Last Error Code` if degraded.
+- Each card uses **non-color-only badges** (icon + text: `✓ Reachable`, `● Bound`, `◷ Stale`, `⧗ Draining until ...`) and displays quotas (`2 / quota 40`), allowed CIDRs (`10.20.1.0/24`), last probe source (`probe` vs `observed`), and `Last Error Code`.
 - Clicking **Copy `tcp:127.0.0.1,14331`** copies the exact SSMS server address to your clipboard.
 
 ### 4.3 Protected Routes (`CFG-08`) & Maintenance Drain (`MGT-11`)
@@ -251,6 +279,30 @@ Navigate to **Routes** (Gateway) or **Mappings** (Client) to search by ID/label/
 - **Revision Conflict Safety (`412`)**: All saves send `If-Match: "<rev>"`. If another administrator updated the config concurrently, the modal preserves your unsaved edits and offers **Refresh Latest Revision** before retrying.
 
 ### 4.4 Connecting SSMS, ADO.NET, ODBC & JDBC Securely (`SQL-05`)
+
+#### Easy, Low-Bandwidth Visual Guide: Connecting from SSMS
+
+Follow this two-screen visual blueprint to connect **SQL Server Management Studio (SSMS 19 / 20 / 21)** to your tunneled database (`sql-prod-01` in the mock configuration) without disabling certificate checks:
+
+![Connect SSMS Through SQL Tunnel in Two Screens](images/diagrams/ssms-connection-card.png)
+
+> **Low-Bandwidth Format:** [Lightweight Vector Picture Guide SVG (12 KB)](images/diagrams/ssms-connection-card.svg) · [Interactive HTML](diagrams/ssms-connection-card.html)
+
+**Step-by-Step SSMS Field Checklist:**
+
+1. Confirm your workstation's **Client Overview** or **Mappings** screen (`http://127.0.0.1:8788`) shows `Running`, `Bound`, and `Reachable` for your target mapping (`127.0.0.1:14331`).
+2. In SSMS **Connect to Server -> Login**:
+   - **Server type:** `Database Engine`
+   - **Server name:** `tcp:127.0.0.1,14331` *(Note the **comma** before the port number, not a colon. For IPv6 loopback use `tcp:[::1],14331` or `[::1],14331`.)*
+   - **Authentication:** `SQL Server Authentication` *(default recommended; if using Windows Integrated Auth, also specify Kerberos SPN `ServerSPN` on connection options).*
+   - **Login & Password:** Your normal SQL credentials *(typed only in SSMS—never stored inside SQL Tunnel config files).*
+3. **Before clicking Connect**, click **`Options >>`** -> **`Connection Properties`** tab:
+   - **Encrypt:** Check **Mandatory** / **Encrypt connection** (`Encrypt=True`).
+   - **Trust server certificate:** **LEAVE UNCHECKED** (`TrustServerCertificate=False`). Checking this defeats TLS verification against impersonation (`SEC-01`).
+   - **Host name in certificate:** Enter `sql-prod-01.corp.internal` *(exact value from `mappings[].sqlExpectedServerName` so SSMS validates the remote SQL Server TLS certificate even though it dialed `127.0.0.1:14331`).*
+4. Click **Connect** (or launch via passwordless helper command: `ssms.exe -S 127.0.0.1,14331`).
+
+#### Automated Connection Strings Modal (`SqlTunnel.Web`)
 
 ![Connection Strings and SSMS Helper Modal](images/walkthrough/09-connection-string-helper.png)
 
@@ -299,7 +351,9 @@ The **Logs** view streams newest-first redacted events with opaque cursor pagina
 - **Export Support Bundle (`OBS-05`)**: Available to Operators and Admins (`POST /api/v1/support/export`). Downloads `sqltunnel-<role>-support.zip` containing version, role, health status, sanitized config summary, bounded recent events, and certificate expiry metadata—never SQL payloads, passwords, private keys, or raw connection strings.
 - **Export Audit Bundle (`SEC-10`)**: Admin-only (`POST /api/v1/audit/export` or `admin audit export <zip>`). Exports tamper-evident JSONL audit chain records for compliance review.
 
-### 4.8 Settings, Feature Flags (P1 vs Locked P2) & Limits
+### 4.8 Settings, Limits, Feature Flags (P1 vs Locked P2) & Profile Diffs
+
+![Settings - Management, Limits and Retention Controls](images/walkthrough/14c-settings-limits.png)
 
 ![Settings - Feature Flags P1 Toggles and Locked P2 Scope](images/walkthrough/14a-settings-config.png)
 
@@ -308,7 +362,7 @@ Under **Settings -> Configuration & Limits**, administrators can edit in **Struc
 - **Connection & Timeout Limits**: Bounded ranges for `maxSessions` (`1–1000`), `maxPending` (`1–100`), `maxPerIdentity` (`1–1000`), `acceptBacklog` (`1–1024`), handshake/request/target/setup timeouts, drain timers, and TCP keepalives.
 - **Logging & Audit Retention**: Diagnostic retention (`1–90` days, file size/count) and audit retention (`1–3650` days, max storage `10–100000` MiB).
 - **Feature Flags (P1 Toggles & Locked P2 Scope)**:
-  - All **17 P1 flags** can be toggled when authorized for your environment.
+  - Host-supported **P1 flags** can be toggled when authorized for your environment (`Gateway` rejects client-only flags `multipleGateways`, `connectionStrings`, `marsQualified`, and `tray`; `Client` requires explicit host opt-in for `marsQualified`).
   - All **P2 capabilities** (`Secondary Gateway Failover`, `RDP Virtual-Channel Transport (NET-06)`, `Availability Group Listener Redirection (SQL-07)`) are permanently disabled (`P2 — NOT AUTHORIZED`) and cannot be enabled in the UI, API, or JSON config.
 
 ### 4.9 Certificate Rotation & Expiry Alerts (`SEC-12`)
@@ -326,6 +380,8 @@ Under **Settings -> Certificates** (or `admin certs list`), SQL Tunnel inspects 
 **Emergency Revocation SOP:** Remove the compromised fingerprint from `identities[]` immediately (or rotate Gateway leaf cert) and terminate active sessions (`admin sessions terminate <id>`).
 
 ### 4.10 Sanitized Profile Import & Export (`CFG-07`)
+
+![Settings - Profile Import Export and Diff Preview](images/walkthrough/14d-settings-profile-import.png)
 
 Under **Settings -> Profile Import / Export** (enabled via `features.profileImportExport`):
 1. Click **Export Profile** (`GET /api/v1/profiles/export`) to copy sanitized JSON (no private keys or passwords).
@@ -434,13 +490,13 @@ npm test
 # Full Playwright E2E suite (serves dist/ via vite preview + in-process OpenAPI contract test server):
 npm run test:e2e
 
-# Regenerate all 16 walkthrough screenshots into docs/images/walkthrough/:
+# Regenerate all 20 walkthrough screenshots into docs/images/walkthrough/:
 node scripts/capture-walkthrough-screenshots.mjs
 
 Pop-Location
 ```
 
-`scripts/capture-walkthrough-screenshots.mjs` bundles `tests/e2e/apiServer.ts` in memory via `esbuild`, launches `vite preview` on an ephemeral loopback port, drives Chromium at `deviceScaleFactor: 2` across Gateway, Client, Dark Mode, Diagnostics, Logs, Settings, Modals (tightly cropped via bounding box), and the 6-Step Setup Wizard, and writes deterministic PNGs to `docs/images/walkthrough/`.
+`scripts/capture-walkthrough-screenshots.mjs` bundles `tests/e2e/apiServer.ts` in memory via `esbuild`, launches `vite preview` on an ephemeral loopback port, drives Chromium at `deviceScaleFactor: 2` across Gateway, Client, Dark Mode, Diagnostics, Logs, Settings (Limits, Feature Flags, Certificates, Profile Diff Preview), Modals (tightly cropped via bounding box), and the 6-Step Setup Wizard, and writes deterministic PNGs to `docs/images/walkthrough/`.
 
 ### 6.4 Solution Build, .NET Tests & Release Packaging (`publish.ps1`)
 

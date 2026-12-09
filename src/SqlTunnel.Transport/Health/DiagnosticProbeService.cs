@@ -51,9 +51,11 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
     private readonly DiagnosticProbeOptions _options;
 
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastProbeByRoute = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, Task<DiagnosticResult>> _inFlightProbes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, InFlightProbe> _inFlightProbes = new(StringComparer.Ordinal);
+    private readonly HashSet<InFlightProbe> _runningProbes = [];
     private readonly Lock _throttleGate = new();
     private readonly Lock _periodicGate = new();
+    private readonly CancellationTokenSource _disposeCts = new();
     private CancellationTokenSource? _periodicCts;
     private Task? _periodicTask;
     private int _disposed;
@@ -88,6 +90,10 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(routeId);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled<DiagnosticResult>(cancellationToken);
+        }
 
         Guid effectiveCorrelationId = correlationId == Guid.Empty ? Guid.NewGuid() : correlationId;
         TunnelConfig config = _policyStore.CurrentConfig
@@ -95,30 +101,47 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
 
         ValidateRouteExistsAndEnabled(config, routeId, effectiveCorrelationId);
 
-        Task<DiagnosticResult>? existingInFlight;
+        InFlightProbe inFlight;
+        bool startProbe = false;
+
         lock (_throttleGate)
         {
-            if (_inFlightProbes.TryGetValue(routeId, out existingInFlight))
-            {
-                return existingInFlight;
-            }
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-            DateTimeOffset now = _clock.UtcNow;
-            if (_lastProbeByRoute.TryGetValue(routeId, out DateTimeOffset lastProbe) &&
-                now - lastProbe < _options.ThrottleWindow)
+            if (_inFlightProbes.TryGetValue(routeId, out InFlightProbe? existing) &&
+                !existing.IsAbandoned &&
+                !existing.IsCompleted)
             {
-                throw new DiagnosticProbeException(
-                    ErrorCode.RateLimited,
-                    effectiveCorrelationId,
-                    $"Probe for route '{routeId}' is throttled; minimum interval is {(int)_options.ThrottleWindow.TotalSeconds}s.");
+                inFlight = existing;
+                inFlight.ActiveWaiters++;
             }
+            else
+            {
+                DateTimeOffset now = _clock.UtcNow;
+                if (_lastProbeByRoute.TryGetValue(routeId, out DateTimeOffset lastProbe) &&
+                    now - lastProbe < _options.ThrottleWindow)
+                {
+                    throw new DiagnosticProbeException(
+                        ErrorCode.RateLimited,
+                        effectiveCorrelationId,
+                        $"Probe for route '{routeId}' is throttled; minimum interval is {(int)_options.ThrottleWindow.TotalSeconds}s.");
+                }
 
-            _lastProbeByRoute[routeId] = now;
-            var tcs = new TaskCompletionSource<DiagnosticResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _inFlightProbes[routeId] = tcs.Task;
-            _ = ExecuteProbeAndCleanupAsync(config, routeId, effectiveCorrelationId, tcs, cancellationToken);
-            return tcs.Task;
+                _lastProbeByRoute[routeId] = now;
+                inFlight = new InFlightProbe(_options.ProbeTimeout, _disposeCts.Token);
+                inFlight.ActiveWaiters = 1;
+                _inFlightProbes[routeId] = inFlight;
+                _runningProbes.Add(inFlight);
+                startProbe = true;
+            }
         }
+
+        if (startProbe)
+        {
+            _ = ExecuteProbeAndCleanupAsync(config, routeId, effectiveCorrelationId, inFlight);
+        }
+
+        return WaitForProbeAsync(inFlight, routeId, cancellationToken);
     }
 
     public void StartPeriodicProbing(CancellationToken cancellationToken = default)
@@ -220,43 +243,165 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
             return;
         }
 
+        try
+        {
+            await _disposeCts.CancelAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
         await StopPeriodicProbingAsync().ConfigureAwait(false);
+
+        Task<DiagnosticResult>[] activeProbes;
+        lock (_throttleGate)
+        {
+            activeProbes = [.. _runningProbes.Select(static p => p.Completion.Task)];
+        }
+
+        if (activeProbes.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(activeProbes).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        _disposeCts.Dispose();
+    }
+
+    private async Task<DiagnosticResult> WaitForProbeAsync(
+        InFlightProbe inFlight,
+        string routeId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await inFlight.Completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            CancellationTokenSource? ctsToCancel = null;
+            bool shouldDisposeCts = false;
+
+            lock (_throttleGate)
+            {
+                inFlight.ActiveWaiters--;
+                if (inFlight.ActiveWaiters == 0 && !inFlight.IsCompleted)
+                {
+                    inFlight.IsAbandoned = true;
+                    if (_inFlightProbes.TryGetValue(routeId, out InFlightProbe? current) && ReferenceEquals(current, inFlight))
+                    {
+                        _inFlightProbes.Remove(routeId);
+                    }
+
+                    inFlight.PendingCancels++;
+                    ctsToCancel = inFlight.StopCts;
+                }
+                else if (inFlight.CanDisposeCtsLocked)
+                {
+                    shouldDisposeCts = true;
+                }
+            }
+
+            if (ctsToCancel is not null)
+            {
+                try
+                {
+                    await ctsToCancel.CancelAsync().ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                finally
+                {
+                    lock (_throttleGate)
+                    {
+                        inFlight.PendingCancels--;
+                        shouldDisposeCts = inFlight.CanDisposeCtsLocked;
+                    }
+                }
+            }
+
+            if (shouldDisposeCts)
+            {
+                inFlight.DisposeCts();
+            }
+        }
     }
 
     private async Task ExecuteProbeAndCleanupAsync(
         TunnelConfig config,
         string routeId,
         Guid correlationId,
-        TaskCompletionSource<DiagnosticResult> tcs,
-        CancellationToken cancellationToken)
+        InFlightProbe inFlight)
     {
+        DiagnosticResult? result = null;
+        Exception? failure = null;
+        CancellationToken canceledToken = default;
+        bool wasCanceled = false;
+
         try
         {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            if (_options.ProbeTimeout > TimeSpan.Zero && _options.ProbeTimeout != Timeout.InfiniteTimeSpan)
+            result = config switch
             {
-                timeoutCts.CancelAfter(_options.ProbeTimeout);
-            }
-
-            DiagnosticResult result = config switch
-            {
-                GatewayConfig gw => await ProbeGatewayRouteAsync(gw, routeId, correlationId, timeoutCts.Token).ConfigureAwait(false),
-                ClientConfig cl => await ProbeClientMappingAsync(cl, routeId, correlationId, timeoutCts.Token).ConfigureAwait(false),
+                GatewayConfig gw => await ProbeGatewayRouteAsync(
+                    gw,
+                    routeId,
+                    correlationId,
+                    inFlight.TimeoutToken,
+                    inFlight.StopToken).ConfigureAwait(false),
+                ClientConfig cl => await ProbeClientMappingAsync(
+                    cl,
+                    routeId,
+                    correlationId,
+                    inFlight.TimeoutToken,
+                    inFlight.StopToken).ConfigureAwait(false),
                 _ => throw new DiagnosticProbeException(ErrorCode.InvalidConfig, correlationId, "Unsupported configuration role.")
             };
-
-            _inFlightProbes.TryRemove(routeId, out _);
-            tcs.TrySetResult(result);
         }
-        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (inFlight.StopToken.IsCancellationRequested)
         {
-            _inFlightProbes.TryRemove(routeId, out _);
-            tcs.TrySetCanceled(ex.CancellationToken);
+            wasCanceled = true;
+            canceledToken = ex.CancellationToken.IsCancellationRequested ? ex.CancellationToken : inFlight.StopToken;
         }
         catch (Exception ex)
         {
-            _inFlightProbes.TryRemove(routeId, out _);
-            tcs.TrySetException(ex);
+            failure = ex;
+        }
+
+        bool shouldDisposeCts;
+        lock (_throttleGate)
+        {
+            inFlight.IsCompleted = true;
+            if (_inFlightProbes.TryGetValue(routeId, out InFlightProbe? current) && ReferenceEquals(current, inFlight))
+            {
+                _inFlightProbes.Remove(routeId);
+            }
+
+            _runningProbes.Remove(inFlight);
+            shouldDisposeCts = inFlight.CanDisposeCtsLocked;
+        }
+
+        if (wasCanceled)
+        {
+            inFlight.Completion.TrySetCanceled(canceledToken);
+        }
+        else if (failure is not null)
+        {
+            inFlight.Completion.TrySetException(failure);
+        }
+        else
+        {
+            inFlight.Completion.TrySetResult(result!);
+        }
+
+        if (shouldDisposeCts)
+        {
+            inFlight.DisposeCts();
         }
     }
 
@@ -293,16 +438,34 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
         GatewayConfig config,
         string routeId,
         Guid correlationId,
-        CancellationToken cancellationToken)
+        CancellationToken timeoutToken,
+        CancellationToken stopToken)
     {
         RouteConfig route = config.Routes.First(r => string.Equals(r.Id, routeId, StringComparison.Ordinal));
         var stages = new List<DiagnosticStageResult>(7);
 
         // Stage 1: LocalListener (config + certificate readiness)
         long s1Start = _clock.GetTimestamp();
-        (bool localOk, ErrorCode? localErr, string localDetail) = await CheckLocalConfigAndCertAsync(
-            config.Listener.Certificate,
-            cancellationToken).ConfigureAwait(false);
+        bool localOk;
+        ErrorCode? localErr;
+        string localDetail;
+        try
+        {
+            (localOk, localErr, localDetail) = await CheckLocalConfigAndCertAsync(
+                config.Listener.Certificate,
+                timeoutToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stopToken.IsCancellationRequested || !timeoutToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            localOk = false;
+            localErr = ErrorCode.InternalError;
+            localDetail = "Local listener readiness check timed out.";
+        }
+
         long s1Ms = ToDurationMs(_clock.GetElapsedTime(s1Start));
 
         if (!localOk)
@@ -326,7 +489,24 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
 
         // Stage 5: DestinationDns + CIDR policy
         long s5Start = _clock.GetTimestamp();
-        TargetPolicyCheckResult dnsCheck = await dialer.ResolveAndValidateAsync(route.Host, route.AllowedCidrs, cancellationToken).ConfigureAwait(false);
+        TargetPolicyCheckResult dnsCheck;
+        try
+        {
+            dnsCheck = await dialer.ResolveAndValidateAsync(route.Host, route.AllowedCidrs, timeoutToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stopToken.IsCancellationRequested || !timeoutToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            dnsCheck = TargetPolicyCheckResult.Fail(
+                Stg1Status.TargetError,
+                Stg1Reason.TargetTimeout,
+                ErrorCode.TargetTimeout,
+                "Target DNS resolution timed out.");
+        }
+
         long s5Ms = ToDurationMs(_clock.GetElapsedTime(s5Start));
 
         if (!dnsCheck.Succeeded)
@@ -350,8 +530,8 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
             dnsCheck.ValidatedAddresses,
             route.Port,
             config.Limits,
-            cancellationToken,
-            cancellationToken).ConfigureAwait(false);
+            timeoutToken,
+            stopToken).ConfigureAwait(false);
         long s6Ms = ToDurationMs(_clock.GetElapsedTime(s6Start));
 
         if (!tcpResult.Succeeded || tcpResult.Socket is null)
@@ -376,7 +556,8 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
         ClientConfig config,
         string mappingId,
         Guid correlationId,
-        CancellationToken cancellationToken)
+        CancellationToken timeoutToken,
+        CancellationToken stopToken)
     {
         MappingConfig mapping = config.Mappings.First(m => string.Equals(m.Id, mappingId, StringComparison.Ordinal));
         var stages = new List<DiagnosticStageResult>(7);
@@ -410,11 +591,23 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
         }
         else
         {
-            (bool certOk, ErrorCode? certErr, string certDetail) = await CheckLocalConfigAndCertAsync(profile.Certificate, cancellationToken).ConfigureAwait(false);
-            if (!certOk)
+            try
             {
-                s1Error = certErr;
-                s1Detail = certDetail;
+                (bool certOk, ErrorCode? certErr, string certDetail) = await CheckLocalConfigAndCertAsync(profile.Certificate, timeoutToken).ConfigureAwait(false);
+                if (!certOk)
+                {
+                    s1Error = certErr;
+                    s1Detail = certDetail;
+                }
+            }
+            catch (OperationCanceledException) when (stopToken.IsCancellationRequested || !timeoutToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+            {
+                s1Error = ErrorCode.InternalError;
+                s1Detail = "Local listener certificate readiness check timed out.";
             }
         }
 
@@ -461,7 +654,7 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
             }
             else
             {
-                IPAddress[] addrs = await _dnsResolver.ResolveAsync(profile.Host.Trim().ToLowerInvariant(), cancellationToken).ConfigureAwait(false);
+                IPAddress[] addrs = await _dnsResolver.ResolveAsync(profile.Host.Trim().ToLowerInvariant(), timeoutToken).ConfigureAwait(false);
                 for (int i = 0; i < addrs.Length; i++)
                 {
                     IPAddress candidate = SourceCidrFilter.NormalizeAddress(addrs[i]);
@@ -486,6 +679,10 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
                 }
             }
         }
+        catch (OperationCanceledException) when (stopToken.IsCancellationRequested || !timeoutToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex) when (ex is SocketException or OperationCanceledException or TimeoutException)
         {
             long failMs = ToDurationMs(_clock.GetElapsedTime(s2Start));
@@ -498,7 +695,7 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
         IAuthenticatedDuplex? duplex = null;
         try
         {
-            duplex = await _connector.ConnectAsync(profile, resolvedGatewayIp, cancellationToken).ConfigureAwait(false);
+            duplex = await _connector.ConnectAsync(profile, resolvedGatewayIp, timeoutToken).ConfigureAwait(false);
             long connectMs = ToDurationMs(_clock.GetElapsedTime(s2Start));
             stages.Add(new DiagnosticStageResult(DiagnosticStageId.GatewayTcp, DiagnosticStageState.Passed, connectMs, null, "Gateway TCP endpoint reachable."));
             stages.Add(new DiagnosticStageResult(DiagnosticStageId.Tls, DiagnosticStageState.Passed, 0, null, "TLS/mTLS handshake and ALPN succeeded."));
@@ -539,6 +736,10 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
             _routeRegistry.UpdateReachability(mappingId, ReachabilityState.Unavailable, ReachabilitySource.Probe, _clock.UtcNow, ErrorCode.TlsValidationFailed);
             return new DiagnosticResult(correlationId, mappingId, _clock.UtcNow, stages);
         }
+        catch (OperationCanceledException) when (stopToken.IsCancellationRequested || !timeoutToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex) when (ex is SocketException or IOException or TimeoutException or OperationCanceledException)
         {
             long failMs = ToDurationMs(_clock.GetElapsedTime(s2Start));
@@ -553,15 +754,15 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
         try
         {
             byte[] requestBytes = Stg1WireCodec.EncodeRequest(mapping.RouteId, correlationId);
-            await duplex.Stream.WriteAsync(requestBytes, cancellationToken).ConfigureAwait(false);
-            await duplex.Stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await duplex.Stream.WriteAsync(requestBytes, timeoutToken).ConfigureAwait(false);
+            await duplex.Stream.FlushAsync(timeoutToken).ConfigureAwait(false);
 
-            (bool readOk, byte status, byte reason) = await Stg1WireCodec.ReadResponseAsync(duplex.Stream, cancellationToken).ConfigureAwait(false);
+            (bool readOk, byte status, byte reason) = await Stg1WireCodec.ReadResponseAsync(duplex.Stream, timeoutToken).ConfigureAwait(false);
             long stgMs = ToDurationMs(_clock.GetElapsedTime(s4Start));
 
             try
             {
-                await duplex.CompleteWritesAsync(cancellationToken).ConfigureAwait(false);
+                await duplex.CompleteWritesAsync(timeoutToken).ConfigureAwait(false);
             }
             catch (IOException)
             {
@@ -646,12 +847,24 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
             _routeRegistry.UpdateReachability(mappingId, ReachabilityState.Unavailable, ReachabilitySource.Probe, _clock.UtcNow, ex.ErrorCode);
             return new DiagnosticResult(correlationId, mappingId, _clock.UtcNow, stages);
         }
-        catch (Exception ex) when (ex is IOException or SocketException or TimeoutException or OperationCanceledException)
+        catch (OperationCanceledException) when (stopToken.IsCancellationRequested || !timeoutToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
         {
             long failMs = ToDurationMs(_clock.GetElapsedTime(s4Start));
-            stages.Add(new DiagnosticStageResult(DiagnosticStageId.Authorization, DiagnosticStageState.Failed, failMs, ErrorCode.ProtocolInvalid, "Gateway connection failed during STG1 probe."));
+            stages.Add(new DiagnosticStageResult(DiagnosticStageId.Authorization, DiagnosticStageState.Failed, failMs, ErrorCode.GatewayUnreachable, "Gateway STG1 probe timed out."));
             AddSkippedStages(stages, DiagnosticStageId.DestinationDns);
-            _routeRegistry.UpdateReachability(mappingId, ReachabilityState.Unavailable, ReachabilitySource.Probe, _clock.UtcNow, ErrorCode.ProtocolInvalid);
+            _routeRegistry.UpdateReachability(mappingId, ReachabilityState.Unavailable, ReachabilitySource.Probe, _clock.UtcNow, ErrorCode.GatewayUnreachable);
+            return new DiagnosticResult(correlationId, mappingId, _clock.UtcNow, stages);
+        }
+        catch (Exception ex) when (ex is IOException or SocketException)
+        {
+            long failMs = ToDurationMs(_clock.GetElapsedTime(s4Start));
+            stages.Add(new DiagnosticStageResult(DiagnosticStageId.Authorization, DiagnosticStageState.Failed, failMs, ErrorCode.GatewayUnreachable, "Gateway connection failed during STG1 probe."));
+            AddSkippedStages(stages, DiagnosticStageId.DestinationDns);
+            _routeRegistry.UpdateReachability(mappingId, ReachabilityState.Unavailable, ReachabilitySource.Probe, _clock.UtcNow, ErrorCode.GatewayUnreachable);
             return new DiagnosticResult(correlationId, mappingId, _clock.UtcNow, stages);
         }
         finally
@@ -765,4 +978,50 @@ public sealed class DiagnosticProbeService : IDiagnosticProbe, IAsyncDisposable
 
     private static long ToDurationMs(TimeSpan elapsed) =>
         Math.Max(0L, (long)elapsed.TotalMilliseconds);
+
+    private sealed class InFlightProbe
+    {
+        private readonly CancellationTokenSource _stopCts;
+        private readonly CancellationTokenSource _timeoutCts;
+        private int _ctsDisposed;
+
+        public InFlightProbe(TimeSpan probeTimeout, CancellationToken serviceShutdownToken)
+        {
+            _stopCts = CancellationTokenSource.CreateLinkedTokenSource(serviceShutdownToken);
+            _timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_stopCts.Token);
+            if (probeTimeout > TimeSpan.Zero && probeTimeout != Timeout.InfiniteTimeSpan)
+            {
+                _timeoutCts.CancelAfter(probeTimeout);
+            }
+        }
+
+        public TaskCompletionSource<DiagnosticResult> Completion { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public CancellationTokenSource StopCts => _stopCts;
+
+        public CancellationToken StopToken => _stopCts.Token;
+
+        public CancellationToken TimeoutToken => _timeoutCts.Token;
+
+        public int ActiveWaiters { get; set; }
+
+        public int PendingCancels { get; set; }
+
+        public bool IsCompleted { get; set; }
+
+        public bool IsAbandoned { get; set; }
+
+        public bool CanDisposeCtsLocked =>
+            IsCompleted && ActiveWaiters == 0 && PendingCancels == 0;
+
+        public void DisposeCts()
+        {
+            if (Interlocked.Exchange(ref _ctsDisposed, 1) == 0)
+            {
+                _timeoutCts.Dispose();
+                _stopCts.Dispose();
+            }
+        }
+    }
 }

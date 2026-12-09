@@ -1,5 +1,6 @@
 namespace SqlTunnel.Transport.Relay;
 
+using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using SqlTunnel.Core.Abstractions;
@@ -7,7 +8,9 @@ using SqlTunnel.Core.Audit;
 using SqlTunnel.Core.Configuration.Models;
 using SqlTunnel.Core.Contracts;
 using SqlTunnel.Core.Errors;
+using SqlTunnel.Core.Policy;
 using SqlTunnel.Core.Protocol;
+using SqlTunnel.Core.Sessions;
 using SqlTunnel.Transport.Tls;
 
 public sealed record GatewayForwardingOptions
@@ -103,6 +106,9 @@ public sealed class GatewayForwardingEngine
         Socket? targetSocket = null;
         string? routeId = null;
         Guid correlationId = Guid.Empty;
+        long? halfOpenTrialId = null;
+        bool breakerTrialClaimed = false;
+        bool breakerTrialSettled = false;
 
         try
         {
@@ -196,23 +202,48 @@ public sealed class GatewayForwardingEngine
                     return;
                 }
 
-                if (circuitBreakerEnabled && !_circuitBreakerRegistry.AllowAttempt(routeId, _clock.UtcNow))
+                if (circuitBreakerEnabled)
                 {
-                    _routeRegistry.UpdateReachability(routeId, ReachabilityState.CircuitOpen, ReachabilitySource.Observed, _clock.UtcNow, ErrorCode.CircuitOpen);
-                    await TryWriteResponseAsync(duplex.Stream, (byte)Stg1Status.CapacityOrCircuit, (byte)Stg1Reason.CircuitOpen, setupCts.Token).ConfigureAwait(false);
-                    Log(LogSeverity.Warning, "GW_CIRCUIT_OPEN", "Gateway rejected admission because circuit breaker is open.", routeId, correlationId, ErrorCode.CircuitOpen);
-                    return;
+                    bool attemptAllowed = _circuitBreakerRegistry is CircuitBreakerRegistry concreteBreaker
+                        ? concreteBreaker.TryAllowAttempt(routeId, _clock.UtcNow, out halfOpenTrialId)
+                        : _circuitBreakerRegistry.AllowAttempt(routeId, _clock.UtcNow);
+
+                    if (!attemptAllowed)
+                    {
+                        _routeRegistry.UpdateReachability(routeId, ReachabilityState.CircuitOpen, ReachabilitySource.Observed, _clock.UtcNow, ErrorCode.CircuitOpen);
+                        await TryWriteResponseAsync(duplex.Stream, (byte)Stg1Status.CapacityOrCircuit, (byte)Stg1Reason.CircuitOpen, setupCts.Token).ConfigureAwait(false);
+                        Log(LogSeverity.Warning, "GW_CIRCUIT_OPEN", "Gateway rejected admission because circuit breaker is open.", routeId, correlationId, ErrorCode.CircuitOpen);
+                        return;
+                    }
+
+                    breakerTrialClaimed = halfOpenTrialId.HasValue;
                 }
 
-                if (!_sessionRegistry.TryReserveSession(
-                    sessionId,
-                    correlationId,
-                    routeId,
-                    identityId,
-                    normalizedFingerprint,
-                    reservedPolicyGeneration,
-                    targetSnapshot.Quota,
-                    out sessionLease) || sessionLease is null)
+                string targetEndpoint = FormatTargetEndpoint(targetSnapshot);
+                bool reserved = _sessionRegistry is SessionRegistry concreteSessions
+                    ? concreteSessions.TryReserveSession(
+                        sessionId,
+                        correlationId,
+                        routeId,
+                        identityId,
+                        normalizedFingerprint,
+                        reservedPolicyGeneration,
+                        targetSnapshot.Quota,
+                        duplex.RemoteAddress,
+                        targetEndpoint,
+                        out sessionLease,
+                        out _)
+                    : _sessionRegistry.TryReserveSession(
+                        sessionId,
+                        correlationId,
+                        routeId,
+                        identityId,
+                        normalizedFingerprint,
+                        reservedPolicyGeneration,
+                        targetSnapshot.Quota,
+                        out sessionLease);
+
+                if (!reserved || sessionLease is null)
                 {
                     await TryWriteResponseAsync(duplex.Stream, (byte)Stg1Status.CapacityOrCircuit, (byte)Stg1Reason.Busy, setupCts.Token).ConfigureAwait(false);
                     Log(LogSeverity.Warning, "GW_CAPACITY_EXCEEDED", "Gateway rejected admission due to session capacity limit.", routeId, correlationId, ErrorCode.CapacityExceeded);
@@ -257,6 +288,7 @@ public sealed class GatewayForwardingEngine
                 if (circuitBreakerEnabled && IsTransientDialFailure(failCode))
                 {
                     _circuitBreakerRegistry.RecordTransientFailure(routeId, _clock.UtcNow);
+                    breakerTrialSettled = true;
                 }
 
                 ReachabilityState reachability = failCode == ErrorCode.TargetPolicyFailed
@@ -292,6 +324,7 @@ public sealed class GatewayForwardingEngine
                 if (circuitBreakerEnabled)
                 {
                     _circuitBreakerRegistry.RecordSuccess(routeId, _clock.UtcNow);
+                    breakerTrialSettled = true;
                 }
 
                 _routeRegistry.UpdateReachability(routeId, ReachabilityState.Reachable, ReachabilitySource.Observed, _clock.UtcNow);
@@ -353,6 +386,15 @@ public sealed class GatewayForwardingEngine
         finally
         {
             targetSocket?.Dispose();
+            if (breakerTrialClaimed &&
+                !breakerTrialSettled &&
+                halfOpenTrialId.HasValue &&
+                routeId is not null &&
+                _circuitBreakerRegistry is CircuitBreakerRegistry concreteBreaker)
+            {
+                concreteBreaker.ReleaseHalfOpenTrial(routeId, halfOpenTrialId.Value);
+            }
+
             if (sessionLease is not null)
             {
                 await sessionLease.DisposeAsync().ConfigureAwait(false);
@@ -425,6 +467,18 @@ public sealed class GatewayForwardingEngine
             or ErrorCode.TargetRefused
             or ErrorCode.TargetTimeout
             or ErrorCode.TargetUnavailable;
+
+    private static string FormatTargetEndpoint(RouteTargetSnapshot target)
+    {
+        string trimmedHost = target.Host.Trim();
+        if (IPAddress.TryParse(trimmedHost, out IPAddress? ip))
+        {
+            IPAddress normalized = ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip;
+            return new IPEndPoint(normalized, target.Port).ToString();
+        }
+
+        return $"{trimmedHost}:{target.Port}";
+    }
 
     private static async Task<bool> TryWriteResponseAsync(Stream stream, byte status, byte reason, CancellationToken cancellationToken)
     {
